@@ -122,6 +122,52 @@ jobs:
 
           echo "Versions match: $script_version"
 
+  review-regressions:
+    name: Review regressions (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: validation
+            files: |-
+              tests/unit/test_lint.bats
+              tests/unit/test_doctor.bats
+              tests/unit/test_exit_codes.bats
+          - group: execution
+            files: |-
+              tests/unit/test_preflight.bats
+              tests/unit/test_queue.bats
+          - group: provenance
+            files: |-
+              tests/unit/test_ledger.bats
+              tests/unit/test_replay.bats
+              tests/e2e/test_full_workflow.bats
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Run offline Bats regressions
+        shell: bash
+        env:
+          NO_COLOR: "1"
+          TEST_FILES: ${{ matrix.files }}
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          mapfile -t files <<< "$TEST_FILES"
+          tests/lib/bats-core/bin/bats --tap "${files[@]}" | tee review-tests.tap
+      - name: Save failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-regressions-${{ matrix.group }}
+          path: |
+            review-tests.tap
+            tests/logs
+            ${{ runner.temp }}/apr_test_logs
+          retention-days: 7
+
   functional-test:
     name: Functional Tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
