@@ -1285,7 +1285,7 @@ prompt_quality_check() {
 
         cfg_hits=""
         if [[ -n "$config_path" && -f "$config_path" ]]; then
-            cfg_hits=$(awk 'hits < 8 && (index($0,"{{") || index($0,"}}")) { printf "  %s:%d: %s\n", FILENAME, NR, $0; hits++ }' "$config_path")
+            cfg_hits=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK"'hits < 8 && (index($0,"{{") || index($0,"}}")) { printf "  %s:%d: %s\n", FILENAME, NR, $0; hits++ }' "$config_path")
         fi
 
         PROMPT_QC_DETAILS=$(
@@ -2030,11 +2030,30 @@ load_config() {
     echo "$config_path"
 }
 
+# APR reads a small set of named mappings as well as legacy flat settings.
+# Keep other mappings opaque in every reader, including replay capture. Use
+# the original input stream so source line numbers and template bytes survive.
+WORKFLOW_MAPPING_SCOPE_AWK='
+    BEGIN { opaque_indent = -1; scalar_indent = -1 }
+    {
+        match($0, /^[[:space:]]*/)
+        mapping_indent = RLENGTH
+        if (opaque_indent >= 0 && mapping_indent > opaque_indent) next
+        if ($0 !~ /^[[:space:]]*(#|$)/ && (scalar_indent < 0 || mapping_indent <= scalar_indent)) {
+            opaque_indent = scalar_indent = -1
+            if ($0 ~ /^[[:space:]]*[[:alnum:]_.-]+:[[:space:]]*[|>][-+]?[[:space:]]*(#.*)?$/)
+                scalar_indent = mapping_indent
+            else if ($0 ~ /^[[:space:]]*[[:alnum:]_.-]+:[[:space:]]*(#.*)?$/ &&
+                     $0 !~ /^[[:space:]]*(documents|oracle|rounds|lint):/)
+                opaque_indent = mapping_indent
+        }
+    }'
+
 get_config_value() {
     local key="$1"
     local config_file="$2"
     # Handle both top-level and nested YAML keys while ignoring block scalar content.
-    awk -v key="$key" '
+    awk -v key="$key" "$WORKFLOW_MAPPING_SCOPE_AWK"'
         function indent_len(line) { match(line, /^[[:space:]]*/); return RLENGTH }
         BEGIN { in_block = 0; block_indent = 0 }
         {
@@ -2119,7 +2138,7 @@ get_yaml_block() {
     local key="$1"
     local config_file="$2"
 
-    awk -v key="$key" '
+    awk -v key="$key" "$WORKFLOW_MAPPING_SCOPE_AWK"'
         /^[[:space:]]*$/ { if (selected) print ""; next }
         {
             match($0, /^[[:space:]]*/)
@@ -2335,7 +2354,7 @@ validation_add_finding() {
     local finding source_line="${8:-null}"
     [[ -n "$details" ]] || details='{}'
     if [[ "$source_line" == null && -f "$file" && -r "$file" ]]; then
-        source_line=$(awk -v key="$label" '
+        source_line=$(awk -v key="$label" "$WORKFLOW_MAPPING_SCOPE_AWK"'
             function indent(s){match(s,/^[[:space:]]*/);return RLENGTH}
             block {if($0~/^[[:space:]]*$/ || indent($0)>level)next;block=0}
             $0~/^[[:space:]]*[^#][^:]*:[[:space:]]*[|>][-+]?[[:space:]]*(#.*)?$/ {
@@ -2360,7 +2379,7 @@ validation_add_finding() {
 # settings are valid. Never inspect prompt prose or log scalar values here.
 validate_workflow_keys() {
     local config="$1" findings kind key line expected
-    findings=$(awk '
+    findings=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK"'
         BEGIN {
             split("name description documents oracle rounds lint template template_with_impl", root)
             for (i in root) group[root[i]] = "root"

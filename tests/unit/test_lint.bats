@@ -417,6 +417,28 @@ YAML
         and any(.errors[]; .source.label=="template_with_impl" and .source.line==13)' <<< "$CAPTURED_STDOUT"
 }
 
+@test "workflow schema: private mappings cannot override active fields or enter replay capture" {
+    lint_fixture
+    cat > "$TEST_DIR/extra.yaml" <<'YAML'
+credentials:
+  model: PRIVATE_MARKER
+  template: |
+    PRIVATE_MARKER {{SECRET}}
+  nested:
+    rounds:
+      output_dir: PRIVATE_MARKER
+YAML
+    cat .apr/workflows/default.yaml >> "$TEST_DIR/extra.yaml"
+    cp "$TEST_DIR/extra.yaml" .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" robot workflow explain --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" != *PRIVATE_MARKER* && "$CAPTURED_STDERR" != *PRIVATE_MARKER* ]]
+    jq -e '.ok and (.data.warnings | length==1 and .[0].source.label=="credentials")
+        and (.data.resolved | .model=="5.2 Thinking" and .template_source=="template" and .output_dir==".apr/rounds/default")' <<< "$CAPTURED_STDOUT"
+    apr_capture_config .apr/workflows/default.yaml "$TEST_DIR/captured.yaml"
+    [[ $(cat "$TEST_DIR/captured.yaml") != *PRIVATE_MARKER* ]]
+    [[ "$(get_yaml_block template "$TEST_DIR/captured.yaml")" == 'Review the attached complete source documents carefully.' ]]
+}
+
 @test "workflow explain: cadence and nondefault output agree with the completed run" {
     lint_fixture
     mkdir -p 'my reviews'

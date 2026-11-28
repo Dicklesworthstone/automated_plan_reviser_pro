@@ -1230,6 +1230,8 @@ and legacy flat settings. Duplicate declarations of a recognized setting
 fail validation, including a flat key repeated inside a section. Put custom
 instructions in a `template: |` or `template_with_impl: |` block. YAML-like
 examples inside those blocks stay part of the instructions.
+APR warns once for an unknown mapping and ignores its contents when
+selecting settings or retaining configuration for replay.
 
 QC rejects unfilled mustache markers, `${VAR}`/uppercase `$VAR`, high-signal
 `<REPLACE_ME>`/`<INSERT>`/`<FILL_ME>`/`<YOUR_NAME>` markers, `TODO:` and `TBD`.
