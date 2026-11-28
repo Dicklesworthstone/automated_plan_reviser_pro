@@ -856,6 +856,10 @@ Extended reasoning sessions can take 30-60 minutes. APR includes multiple featur
 
 ### Pre-Flight Validation
 
+Run `apr doctor` to check the Oracle installation before starting a review. It works outside a project. Use `apr doctor --json` for a list of checks with stable IDs, or `apr robot doctor` for the robot response envelope.
+
+With `ORACLE_REMOTE_HOST` and `ORACLE_REMOTE_TOKEN` configured, doctor sends a single authenticated GET to Oracle's `/health` endpoint with a five-second timeout. It distinguishes connection failures, rejected tokens, incompatible responses, and occupied execution slots. A server without capacity counters reports capacity as unknown. A successful check is a snapshot, so availability can change before a run starts. The command never submits documents or starts a browser review.
+
 Before sending anything to Oracle, APR validates that all preconditions are met:
 
 ```bash

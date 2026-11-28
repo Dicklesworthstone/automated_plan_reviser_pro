@@ -935,6 +935,136 @@ warn_legacy_oracle_stability_knobs() {
     return 1
 }
 
+# Each probe emits one finding per check. Only fixed messages and validated
+# versions/host names may enter the report, never credentials or raw replies.
+doctor_check() {
+    jq -nc --arg id "$1" --arg status "$2" --arg code "$3" --arg detail "$4" --arg hint "${5:-}" \
+        '{id:$id,status:$status,code:$code,detail:$detail} + (if $hint=="" then {} else {hint:$hint} end)'
+}
+
+doctor_local_checks() {
+    doctor_check bash ok ok "Bash $BASH_VERSION"
+    doctor_check jq ok ok "$(jq --version)"
+    local version help flag missing=() node_major
+    if ! check_oracle; then
+        doctor_check oracle error dependency_missing "Oracle CLI unavailable" "Install with npm install -g @steipete/oracle"
+    elif [[ "${ORACLE_CMD[0]}" == npx ]]; then
+        node_major=$(oracle_node_major "$(oracle_node_version || true)" || true)
+        if [[ -z "$node_major" || "$node_major" -lt "$ORACLE_MIN_NODE_MAJOR" ]]; then
+            doctor_check oracle error dependency_missing "The npx fallback requires Node.js $ORACLE_MIN_NODE_MAJOR+ for current Oracle" "Upgrade Node.js and install @steipete/oracle"
+        else
+            doctor_check oracle warning ok "npx is available; package resolution was not exercised" "Install @steipete/oracle globally to verify its version and flags offline"
+        fi
+    elif ! version=$("${ORACLE_CMD[@]}" --version </dev/null 2>/dev/null) || [[ ! "$version" =~ ([0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*) ]]; then
+        doctor_check oracle error dependency_missing "Could not read the Oracle CLI version" "Check oracle --version and your Node.js installation"
+    else
+        doctor_local_version=${BASH_REMATCH[1]}
+        doctor_check oracle ok ok "Local Oracle $doctor_local_version"
+        if help=$("${ORACLE_CMD[@]}" --help --verbose </dev/null 2>/dev/null); then
+            for flag in --engine --browser-attachments --write-output --files-report; do
+                [[ "$help" == *"$flag"* ]] || missing+=("$flag")
+            done
+            if ((${#missing[@]})); then
+                doctor_check oracle_flags error dependency_missing "Oracle help lacks required flags: ${missing[*]}" "Upgrade @steipete/oracle and repeat apr doctor"
+            else
+                doctor_check oracle_flags ok ok "CLI advertises APR's browser, attachment and output options"
+            fi
+        else
+            doctor_check oracle_flags warning ok "Oracle CLI help was unavailable" "Run oracle --help --verbose to inspect supported options"
+        fi
+    fi
+}
+
+doctor_remote_checks() {
+    local host="${ORACLE_REMOTE_HOST:-}" token="${ORACLE_REMOTE_TOKEN:-}" response http body summary
+    local address_re='^([[:alnum:]_.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})$'
+    if [[ -z "$host" && -z "$token" ]]; then
+        doctor_check remote skipped ok "No Oracle remote configured in the environment"
+        return
+    fi
+    if [[ ! "$host" =~ $address_re ]] || ((10#${BASH_REMATCH[2]} < 1 || 10#${BASH_REMATCH[2]} > 65535)); then
+        doctor_check remote error config_error "Invalid or missing Oracle remote address" "Set ORACLE_REMOTE_HOST to host:port or [IPv6]:port"
+        return
+    fi
+    if [[ -z "$token" || "$token" == *[[:cntrl:]]* ]]; then
+        doctor_check remote error config_error "Missing or invalid Oracle remote token" "Set ORACLE_REMOTE_TOKEN to the token used by oracle serve"
+        return
+    fi
+    if ! command -v curl >/dev/null; then
+        doctor_check remote error dependency_missing "Remote diagnosis requires curl" "Install curl and repeat apr doctor"
+        return
+    fi
+    # Match Oracle's direct HTTP transport. Keep the token out of argv and
+    # never send it to a configured proxy or follow an HTTP redirect.
+    if ! response=$(printf 'Authorization: Bearer %s\n' "$token" | curl -q --silent --noproxy '*' --globoff \
+        --connect-timeout 2 --max-time 5 --max-filesize 65536 --header @- --header 'Accept: application/json' \
+        --write-out $'\n%{http_code}' "http://$host/health" 2>/dev/null); then
+        doctor_check remote error network_error "Could not read the remote health endpoint" "Check oracle serve, the host and port, and your tunnel or network"
+        return
+    fi
+    http=${response##*$'\n'}
+    body=${response%$'\n'*}
+    case "$http" in
+        200) ;;
+        401|403)
+            doctor_check remote error config_error "Oracle remote rejected the token (HTTP $http)" "Match ORACLE_REMOTE_TOKEN to the running server token"
+            return ;;
+        *)
+            doctor_check remote error network_error "Remote /health returned HTTP $http" "Verify the port and upgrade oracle serve if it lacks /health"
+            return ;;
+    esac
+    if ! summary=$(jq -cse '
+        def count: type=="number" and .>=0 and .==floor;
+        if length!=1 then error("invalid response") else .[0] end |
+        select(.ok==true and (.version|type=="string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z.+-]*\\z")) and (.uptimeSeconds|count)) |
+        {version, capacity:(if (.activeRuns|count) and (.maxConcurrentRuns|count and .>0) then
+          (if .activeRuns>=.maxConcurrentRuns then "busy" else "available" end) else "unknown" end)}
+        ' <<< "$body" 2>/dev/null); then
+        doctor_check remote error config_error "Endpoint returned an unrecognized Oracle health response" "Verify ORACLE_REMOTE_HOST points to oracle serve and check its version"
+        return
+    fi
+    local version capacity
+    version=$(jq -r .version <<< "$summary")
+    capacity=$(jq -r .capacity <<< "$summary")
+    doctor_check remote ok ok "Authenticated to Oracle $version at $host"
+    if [[ -n "${doctor_local_version:-}" && "$doctor_local_version" != "$version" ]]; then
+        doctor_check remote_version warning ok "Local Oracle $doctor_local_version and remote Oracle $version differ" "Align versions if browser runs fail"
+    fi
+    case "$capacity" in
+        busy) doctor_check remote_capacity error busy "All reported Oracle execution slots are occupied" "Queue the round or retry when a slot is free" ;;
+        available) doctor_check remote_capacity ok ok "The server reported an available execution slot" ;;
+        unknown) doctor_check remote_capacity warning ok "This server does not report execution capacity" "Check active reviews on the server before starting another" ;;
+    esac
+}
+
+cmd_doctor() {
+    if [[ "$#" -ne 0 ]]; then
+        if [[ "$ROBOT_MODE" == true ]]; then robot_fail usage_error '{}' "Use apr robot doctor"; return $?; fi
+        print_error "Usage: apr doctor [--json]"; apr_emit_error_code_tag usage_error; return "$EXIT_USAGE_ERROR"
+    fi
+    if ! command -v jq >/dev/null; then
+        print_error "Install jq to run APR diagnostics"; apr_emit_error_code_tag dependency_missing
+        if [[ "${STATS_JSON:-false}" == true ]]; then
+            printf '%s\n' '{"ok":false,"code":"dependency_missing","checks":[{"id":"jq","status":"error","code":"dependency_missing","detail":"Install jq to run APR diagnostics"}]}'
+        fi
+        return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    local checks code result doctor_local_version=''
+    checks=$(doctor_local_checks && doctor_remote_checks) || return "$EXIT_CONFIG_ERROR"
+    result=$(jq -sc '{checks:.,code:(map(select(.status=="error"))[0].code // "ok")} | .ok=(.code=="ok")' <<< "$checks") || return "$EXIT_CONFIG_ERROR"
+    code=$(jq -r .code <<< "$result")
+    if [[ "$ROBOT_MODE" == true ]]; then
+        if [[ "$code" != ok ]]; then robot_fail "$code" "$result" "Review the failing checks and their remediation"; return $?; fi
+        robot_json true ok "$result"
+    elif [[ "${STATS_JSON:-false}" == true ]]; then
+        printf '%s\n' "$result"
+    else
+        jq -r '.checks[] | "[\(.status)] \(.id): \(.detail)", (select(.hint) | "  \(.hint)")' <<< "$result" >&2
+    fi
+    [[ "$code" == ok ]] || apr_emit_error_code_tag "$code"
+    return "$(apr_exit_code_for_code "$code")"
+}
+
 # -----------------------------------------------------------------------------
 # Pre-flight Oracle Validation
 # -----------------------------------------------------------------------------
@@ -2791,7 +2921,7 @@ queue_try_reuse() (
 )
 
 queue_run_data() (
-    local workflow="$1" maximum="$2" status entries entry id round include runner result=0 processed=0 failures=0 code=ok
+    local workflow="$1" maximum="$2" status entry id round include runner result=0 processed=0 failures=0 code=ok
     local launch launch_exit stderr_file observed recovery
     umask 077
     mkdir -p "$CONFIG_DIR/.locks" "$CONFIG_DIR/queue/.runners/$workflow" || return "$EXIT_CONFIG_ERROR"
@@ -8418,6 +8548,7 @@ robot_help() {
             lint: "Offline local workflow validation (apr robot lint [round])",
             workflow: "Resolve the effective run settings offline (apr robot workflow explain --round N)",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
+            doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
             queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
@@ -8561,6 +8692,9 @@ cmd_robot() {
     robot_cmd="${robot_cmd:-help}"
 
     case "$robot_cmd" in
+        doctor)
+            cmd_doctor "${robot_args[@]}"
+            ;;
         status)
             robot_status
             ;;
@@ -8634,6 +8768,7 @@ show_help() {
 
         gum style --foreground 214 --bold "COMMANDS" >&2
         gum style --foreground 39 "  Core Workflow" >&2
+        echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
@@ -8752,6 +8887,7 @@ show_help() {
         echo "" >&2
         echo -e "${BOLD}${YELLOW}COMMANDS${NC}" >&2
         echo -e "  ${CYAN}Core Workflow${NC}" >&2
+        echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
@@ -8873,7 +9009,7 @@ main() {
 
     # Check for updates (opt-in, non-blocking)
     case "${1:-}" in
-        lint|queue|replay|robot|workflow) ;;
+        doctor|lint|queue|replay|robot|workflow) ;;
         *) check_for_updates ;;
     esac
 
@@ -9153,6 +9289,9 @@ main() {
 
     # Execute command
     case "$command" in
+        doctor)
+            cmd_doctor "${positional_args[@]}"
+            ;;
         lint)
             cmd_lint "${LINT_ROUND:-${positional_args[0]:-1}}"
             ;;
