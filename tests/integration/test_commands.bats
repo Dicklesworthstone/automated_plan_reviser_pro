@@ -386,6 +386,54 @@ teardown() {
     [[ -f ".apr/analytics/workflow-a/metrics.json" ]] || [[ "$output" == *"workflow"* ]]
 }
 
+@test "custom output directory: analysis commands read the workflow's completed reviews" {
+    mkdir -p 'custom reviews'
+    cat > .apr/workflows/default.yaml <<'YAML'
+documents:
+  spec: SPECIFICATION.md
+oracle:
+  model: "5.2 Thinking"
+rounds:
+  output_dir: "custom reviews"
+YAML
+    printf 'First configured review.\n' > 'custom reviews/round_1.md'
+    printf 'Second configured review.\n' > 'custom reviews/round_2.md'
+    printf 'Wrong directory.\n' > .apr/rounds/default/round_2.md
+    run "$APR_SCRIPT" show 2
+    assert_success
+    assert_output 'Second configured review.'
+    run "$APR_SCRIPT" integrate 2
+    assert_success
+    [[ "$output" == *'Second configured review.'* && "$output" != *'Wrong directory.'* ]]
+    run "$APR_SCRIPT" history
+    assert_success
+    [[ "$output" == *'Round 1'* && "$output" == *'Round 2'* ]]
+    run "$APR_SCRIPT" diff 2
+    assert_success
+    [[ "$output" == *'First configured review.'* && "$output" == *'Second configured review.'* ]]
+    capture_streams "$APR_SCRIPT" robot show 2 --compact
+    jq -e '.ok and .data.path=="custom reviews/round_2.md" and .data.content=="Second configured review."' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot history --compact
+    jq -e '.ok and .data.count==2 and .data.rounds[0].file=="custom reviews/round_1.md"' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot integrate 2 --compact
+    jq -e '.ok and (.data.prompt|contains("Second configured review."))' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot diff 2 --compact
+    jq -e '.ok and (.data.diff|contains("Second configured review."))' <<< "$CAPTURED_STDOUT"
+    run "$APR_SCRIPT" backfill
+    assert_success
+    capture_streams "$APR_SCRIPT" stats --json
+    jq -e '[.rounds[].round]==[1,2]' <<< "$CAPTURED_STDOUT"
+}
+
+@test "legacy archive: history and show resolve the original default when output_dir is absent" {
+    printf 'description: archived workflow\n' > .apr/workflows/default.yaml
+    create_mock_round 2
+    capture_streams "$APR_SCRIPT" robot history --compact
+    jq -e '.ok and .data.rounds[0].file==".apr/rounds/default/round_2.md"' <<< "$CAPTURED_STDOUT"
+    run "$APR_SCRIPT" show 2
+    assert_success
+}
+
 @test "apr backfill: skips existing metrics without --force" {
     create_mock_round 1
 

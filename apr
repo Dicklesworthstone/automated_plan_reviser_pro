@@ -2172,6 +2172,17 @@ round_output_path() {
     printf '%s/round_%s.md' "$1" "$2"
 }
 
+# Older projects can have archived rounds without an output_dir setting.
+# Read their historical default while honoring the same YAML paths as run.
+workflow_output_dir() {
+    local workflow="$1" config="$CONFIG_DIR/workflows/$1.yaml" output=""
+    if [[ -f "$config" ]]; then
+        output=$(get_config_value output_dir "$config") || return "$EXIT_CONFIG_ERROR"
+        output=$(yaml_unquote "$output")
+    fi
+    printf '%s' "${output:-$CONFIG_DIR/rounds/$workflow}"
+}
+
 # JSON-quote a document name for prompt text. Braces, '$', angle brackets and
 # TODO/TBD markers are escaped so a legitimate file name can never masquerade as
 # an unfilled template placeholder; prompt QC stays strict.
@@ -4441,7 +4452,9 @@ collect_round_document_metrics() {
     verbose "  Impl:   ${impl_path:-<none>}"
 
     if [[ -z "$output_path" ]]; then
-        output_path="$CONFIG_DIR/rounds/$workflow/round_${round_num}.md"
+        local output_dir
+        output_dir=$(workflow_output_dir "$workflow") || return $?
+        output_path=$(round_output_path "$output_dir" "$round_num")
     fi
     verbose "  Output: $output_path"
 
@@ -4633,7 +4646,7 @@ calculate_round_changes() {
     # The spec changes are made by the USER after each round
     # We track GPT output changes to detect convergence
     if [[ -z "$output_dir" ]]; then
-        output_dir="$CONFIG_DIR/rounds/$workflow"
+        output_dir=$(workflow_output_dir "$workflow") || return $?
     fi
 
     local prev_output="$output_dir/round_${prev_round}.md"
@@ -5897,7 +5910,8 @@ show_history() {
     print_header "REVISION HISTORY: $workflow"
     echo "" >&2
 
-    local rounds_dir="$CONFIG_DIR/rounds/$workflow"
+    local rounds_dir
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
     if [[ ! -d "$rounds_dir" ]]; then
         print_warning "No rounds recorded yet for workflow '$workflow'"
         print_info "Run 'apr run 1' to start your first revision round"
@@ -5983,7 +5997,9 @@ show_round() {
         exit $EXIT_CONFIG_ERROR
     fi
 
-    local output_file="$CONFIG_DIR/rounds/$workflow/round_${round_num}.md"
+    local rounds_dir output_file
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
+    output_file=$(round_output_path "$rounds_dir" "$round_num")
 
     if [[ ! -f "$output_file" ]]; then
         print_error "Round $round_num not found for workflow '$workflow'"
@@ -6024,7 +6040,8 @@ diff_rounds() {
         exit $EXIT_CONFIG_ERROR
     fi
 
-    local rounds_dir="$CONFIG_DIR/rounds/$workflow"
+    local rounds_dir
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
     local round_old
     local round_new
 
@@ -6141,7 +6158,9 @@ generate_integration() {
     local reviewer
     reviewer=$(integration_reviewer_label "$workflow_file")
 
-    local round_file="$CONFIG_DIR/rounds/$workflow/round_${round_num}.md"
+    local rounds_dir round_file
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
+    round_file=$(round_output_path "$rounds_dir" "$round_num")
     if [[ ! -f "$round_file" ]]; then
         print_error "Round $round_num not found for workflow '$workflow'"
         print_info "Run 'apr history' to see available rounds"
@@ -6786,7 +6805,8 @@ show_stats() {
         return 0
     fi
 
-    local rounds_dir="$CONFIG_DIR/rounds/$workflow"
+    local rounds_dir
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
     if [[ ! -d "$rounds_dir" ]]; then
         print_warning "No rounds recorded yet for workflow '$workflow'"
         print_info "Run 'apr run 1' to start your first revision round"
@@ -7409,7 +7429,8 @@ backfill_workflow() {
     local force="$2"
     local dry_run="$3"
 
-    local rounds_dir="$CONFIG_DIR/rounds/$workflow"
+    local rounds_dir
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
     local workflow_file="$CONFIG_DIR/workflows/${workflow}.yaml"
 
     if [[ ! -d "$rounds_dir" ]]; then
@@ -8209,7 +8230,8 @@ robot_run() (
 # Robot: History - List revision rounds
 robot_history() {
     local workflow="${WORKFLOW:-default}"
-    local rounds_dir="$CONFIG_DIR/rounds/$workflow"
+    local rounds_dir
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
 
     if [[ ! -d "$rounds_dir" ]]; then
         robot_fail "validation_failed" "$(jq -nc --arg wf "$workflow" '{resource: "rounds", workflow: $wf}')" "No rounds found for workflow"
@@ -8325,7 +8347,9 @@ robot_show() {
         return $?
     fi
 
-    local round_file="$CONFIG_DIR/rounds/$workflow/round_${round_num}.md"
+    local rounds_dir round_file
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
+    round_file=$(round_output_path "$rounds_dir" "$round_num")
     if [[ ! -f "$round_file" ]]; then
         robot_fail "usage_error" "$(jq -nc --arg r "$round_num" --arg wf "$workflow" '{argument: "round", value: $r, workflow: $wf}')" "Round not found"
         return $?
@@ -8392,7 +8416,8 @@ robot_diff() {
         return $?
     fi
 
-    local rounds_dir="$CONFIG_DIR/rounds/$workflow"
+    local rounds_dir
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
     local round_old
     local round_new
 
@@ -8500,7 +8525,9 @@ robot_integrate() {
     local reviewer
     reviewer=$(integration_reviewer_label "$workflow_file")
 
-    local round_file="$CONFIG_DIR/rounds/$workflow/round_${round_num}.md"
+    local rounds_dir round_file
+    rounds_dir=$(workflow_output_dir "$workflow") || return $?
+    round_file=$(round_output_path "$rounds_dir" "$round_num")
     if [[ ! -f "$round_file" ]]; then
         robot_fail "usage_error" "$(jq -nc --arg r "$round_num" --arg wf "$workflow" '{argument: "round", value: $r, workflow: $wf}')" "Round not found"
         return $?

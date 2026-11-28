@@ -1199,6 +1199,11 @@ slug and the output file. This uses local inputs and can run offline. Add
 `--json` and `apr robot workflow explain` expose the settings under `resolved`
 in the local validation result, along with any errors and warnings.
 
+History, show, diff, integrate, statistics and backfill read reviews from the
+workflow's `rounds.output_dir`. Archived workflows without this setting use
+`.apr/rounds/<workflow>`. Run ledgers and replay records have their own paths
+under `.apr`.
+
 ```bash
 apr lint --round 1 --json
 apr robot validate 1 --compact
