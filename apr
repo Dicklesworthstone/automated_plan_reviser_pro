@@ -2151,7 +2151,33 @@ build_revision_prompt() {
         print_error "Cannot assemble document metadata into prompt"
         return "$EXIT_CONFIG_ERROR"
     fi
-    printf '%s\n\n---\n\n%s\n' "$metadata" "$template"
+    printf '%s\n' "$metadata"
+    if [[ "${APR_REQUIRE_ACK:-0}" == 1 ]]; then
+        printf '\nBegin your answer by copying this document acknowledgement exactly, then give your review.\nACK\n'
+        jq -r '.files[] | select(.included) | "- \(.role) sha256=\(.sha256) bytes=\(.bytes)"' <<< "$manifest" || return "$EXIT_CONFIG_ERROR"
+        printf 'END_ACK\n'
+    fi
+    printf '\n---\n\n%s\n' "$template"
+}
+
+# Role identifiers stay unambiguous even when several inputs have the same
+# basename. Parse only the first block, and never store arbitrary answer text.
+check_manifest_ack() {
+    local record="$1" output="$2"
+    head -n 50 < "$output" | jq -Rsc --slurpfile ledger "$record" '
+        ($ledger[0].inputs.manifest.files | map(select(.included) |
+            {role,sha256,bytes:(.bytes|tostring)}) | sort_by(.role)) as $expected |
+        (split("\n") | map(gsub("^[[:space:]]+|[[:space:]]+$"; ""))) as $lines |
+        ($lines | index("ACK")) as $begin |
+        (if $begin == null then [] else $lines[($begin + 1):] end) as $body |
+        ($body | index("END_ACK")) as $end |
+        ($body[:$end] | map(select(length > 0) |
+            [capture("^-\\s+(?<role>readme|spec|implementation)\\s+sha256=(?<sha256>[a-fA-F0-9]{64})\\s+bytes=(?<bytes>[0-9]+)$")]
+            | first // {role:null} | if .sha256 then .sha256 |= ascii_downcase else . end)) as $rows |
+        ($begin != null) as $present |
+        ($end != null and (($expected | map(.role)) - ($rows | map(.role)) | length == 0)) as $complete |
+        {ack_present:$present,ack_complete:$complete,
+         ack_matches_manifest:($complete and ($rows | sort_by(.role)) == $expected)}'
 }
 
 # One local validator for lint and queued execution. It never probes Oracle or
@@ -2810,6 +2836,13 @@ ledger_validate() {
         (.config.sha256 | .==null or digest) and
         (.inputs | type=="object" and has("status") and has("files") and has("manifest") and has("prompt_hash")) and
         (.inputs.status | IN("pending","complete","failed")) and
+        ((.inputs | has("ack_requested") | not) or (.inputs.ack_requested | type=="boolean")) and
+        (if .trust.ack != null then
+            .inputs.ack_requested==true and
+            (.trust.ack | type=="object" and
+                ([.ack_present,.ack_complete,.ack_matches_manifest] | all(.[];type=="boolean")) and
+                (.ack_present or (.ack_complete|not)) and (.ack_complete or (.ack_matches_manifest|not)))
+         else (.inputs.ack_requested!=true or .state!="finished") end) and
         (.inputs.files | type=="array") and
         (all(.inputs.files[];
             (type=="object" and has("role") and has("path") and has("basename") and has("bytes") and
@@ -3227,9 +3260,10 @@ ledger_bind_inputs() {
     authority=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-update.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -c --arg config_hash "$config_hash" --arg prompt_hash "$prompt_hash" --argjson manifest "$manifest" \
+        --arg ack "${APR_REQUIRE_ACK:-0}" \
         --arg readme "$readme" --arg spec "$spec" --arg impl "$implementation" --arg model "$model" \
         --arg thinking "$thinking" --arg authority "$authority" --argjson invocation "$invocation" \
-        '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,
+        '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,ack_requested:($ack=="1"),
           files:($manifest.files | map(.display_path=.path | .path=(if .role=="readme" then $readme elif .role=="spec" then $spec else $impl end) |
             .inclusion_reason=.reason | del(.reason)))} |
          .invocation=($invocation+{engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
@@ -3264,14 +3298,22 @@ ledger_write_finish() {
 }
 
 ledger_write_finish_success() {
-    local output="$1" metadata
+    local output="$1" metadata ack=null
     validate_output_file "$output" || return "$EXIT_CONFIG_ERROR"
     metadata=$(document_file_metadata "$output" readme required) || return $?
     # Bind successful output bytes before publishing the terminal record. This
     # lets queue restart recovery distinguish the answer from a changed file.
     local candidate
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-output.XXXXXX") || return "$EXIT_CONFIG_ERROR"
-    jq -c --argjson metadata "$metadata" '.output_observation={sha256:$metadata.sha256,bytes:$metadata.bytes}' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    if jq -e '.inputs.ack_requested' "$APR_LEDGER_RECORD" >/dev/null; then
+        ack=$(check_manifest_ack "$APR_LEDGER_RECORD" "$output") || return "$EXIT_CONFIG_ERROR"
+        if ! jq -e '.ack_matches_manifest' <<< "$ack" >/dev/null; then
+            print_warning "Review acknowledgement is missing or does not match the input manifest. Inspect the answer before integrating it."
+        fi
+    fi
+    jq -c --argjson metadata "$metadata" --argjson ack "$ack" '
+        .output_observation={sha256:$metadata.sha256,bytes:$metadata.bytes} |
+        .trust.ack=$ack' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || return $?
     APR_LEDGER_RECORD="$candidate"
     ledger_write_finish finished ok 0 "$output" "${ORACLE_EXIT_CODE:-0}"

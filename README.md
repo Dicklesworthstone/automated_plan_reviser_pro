@@ -994,6 +994,18 @@ not establish immutable transmitted bytes or model acknowledgement. Human,
 robot and queue execution record these observations and the final prompt hash
 in the persistent run ledger.
 
+Set `APR_REQUIRE_ACK=1` on a run or queue worker to ask the model to start its
+answer with an acknowledgement of each selected document's role, SHA256, and
+byte count. The dry run and retained prompt show the exact block. Roles
+distinguish files with identical basenames. APR checks for a complete block
+within the first 50 lines, accepts reordered rows and extra whitespace, and
+flags missing, extra, duplicated, or mismatched entries. The ledger records
+`inputs.ack_requested` and the completed answer's `trust.ack` fields
+(`ack_present`, `ack_complete`, and `ack_matches_manifest`). A missing or
+mismatched acknowledgement warns and preserves the review. A matching block
+shows that the answer repeated the expected metadata. This policy is opt-in
+and applies to human and robot runs.
+
 ### Run Ledger Contract
 
 The ledger contract is version `1.0.0`. Its canonical path is

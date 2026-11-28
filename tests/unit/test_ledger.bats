@@ -424,7 +424,12 @@ case "$APR_CLI_MODE" in
         fi
         ;;
 esac
-for ((i=0;i<100;i++)); do printf 'A complete deterministic useful review response.\n'; done > "$output"
+{
+    if [[ "$APR_CLI_MODE" == ack ]]; then
+        sed -n '/^ACK$/,/^END_ACK$/p' "$APR_CLI_COUNT.prompt"
+    fi
+    for ((i=0;i<100;i++)); do printf 'A complete deterministic useful review response.\n'; done
+} > "$output"
 [[ "$APR_CLI_MODE" != native_partial ]] || exit 19
 EOF
     chmod +x "$TEST_DIR/oracle-bin/oracle"
@@ -698,4 +703,48 @@ EOF
     cmp "$ledger" "$directory/terminal.meta.json"
     ledger_validate < "$ledger"
     jq -e '.state=="finished" and .execution.attempts_count==1 and .outcome.oracle_exit_code==0' "$ledger"
+}
+
+@test "manifest ACK: selected roles hash and size must match exactly within first 50 lines" {
+    start_runtime_ledger
+    export APR_REQUIRE_ACK=1
+    bind_runtime_ledger
+    local manifest block output_file="$TEST_DIR/answer" ack
+    manifest=$(jq -c '.inputs.manifest' "$APR_LEDGER_FILE")
+    block=$(build_revision_prompt false .apr/workflows/default.yaml "$manifest" | sed -n '/^ACK$/,/^END_ACK$/p')
+    [[ "$block" == *"- readme sha256="* && "$block" == *"- spec sha256="* && "$block" != *implementation* ]]
+    printf 'ACK\r\n' > "$output_file"
+    sed -n '/^- /p' <<< "$block" | sort -r | sed 's/ sha256=/   sha256=/' >> "$output_file"
+    printf ' END_ACK  \r\n' >> "$output_file"
+    check_manifest_ack "$APR_LEDGER_FILE" "$output_file" | jq -e '.ack_present and .ack_complete and .ack_matches_manifest'
+    sed -e 's/bytes=[0-9]*/bytes=0/' <<< "$block" > "$output_file"
+    check_manifest_ack "$APR_LEDGER_FILE" "$output_file" | jq -e '.ack_present and .ack_complete and (.ack_matches_manifest|not)'
+    sed '/^- spec/d' <<< "$block" > "$output_file"
+    check_manifest_ack "$APR_LEDGER_FILE" "$output_file" | jq -e '.ack_present and (.ack_complete|not) and (.ack_matches_manifest|not)'
+    for ack in "$(sed '/^- spec/p' <<< "$block")" "$(sed 's/^END_ACK$/extra input\nEND_ACK/' <<< "$block")" "${block%END_ACK}"; do
+        printf '%s\n' "$ack" > "$output_file"
+        check_manifest_ack "$APR_LEDGER_FILE" "$output_file" | jq -e '.ack_present and (.ack_matches_manifest|not)'
+    done
+    { printf 'Review prose\n%.0s' {1..50}; printf '%s\n' "$block"; } > "$output_file"
+    check_manifest_ack "$APR_LEDGER_FILE" "$output_file" | jq -e '(.ack_present or .ack_complete or .ack_matches_manifest)|not'
+}
+
+@test "manifest ACK: round requested policy binds to the exact prompt and verified output" {
+    runtime_cli_fixture ack
+    export APR_REQUIRE_ACK=1
+    capture_streams bash "$APR_SCRIPT" run 1 --include-impl --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local record=.apr/rounds/default/round_1.meta.json
+    jq -e '.inputs.ack_requested and .state=="finished" and .trust.ack.ack_matches_manifest' "$record"
+    grep -q '^- implementation sha256=' "$APR_CLI_COUNT.prompt"
+    jq -e '.inputs.ack_requested and .state=="started"' "$APR_CLI_COUNT.started"
+}
+
+@test "manifest ACK: a missing requested receipt warns and retains the completed answer" {
+    runtime_cli_fixture
+    export APR_REQUIRE_ACK=1
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"Review acknowledgement is missing"* ]]
+    jq -e '.state=="finished" and .inputs.ack_requested and .trust.ack ==
+        {ack_present:false,ack_complete:false,ack_matches_manifest:false}' .apr/rounds/default/round_1.meta.json
 }
