@@ -353,6 +353,29 @@ EOF
     [[ ! -f "$APR_QUEUE_PROBES" && ! -f "$APR_QUEUE_NETWORK" && ! -d .apr/runs ]]
 }
 
+@test "queue CLI: retained history larger than an OS argument still accepts and drains new work" {
+    queue_test_workflow
+    mkdir -p .apr/queue
+    jq -nc --arg stamp "$(iso_timestamp)" '
+        range(0;400) as $i | {schema_version:"1.0.0",ts:$stamp,workflow:"default",entry_id:("request-"+($i|tostring))} as $base |
+        ($base+{event:"enqueue",event_id:("add-"+($i|tostring)),sequence:(2*$i+1),round:$i,include_impl:false}),
+        ($base+{event:"cancel",event_id:("cancel-"+($i|tostring)),sequence:(2*$i+2),canceled_at:$stamp,
+            reason:("Superseded after operator review. "+("archived "*20))})
+    ' > .apr/queue/default.events.jsonl
+    (( $(wc -c < .apr/queue/default.events.jsonl) > 131072 ))
+
+    bash "$APR_SCRIPT" robot queue status --compact > "$TEST_DIR/status.json"
+    jq -e '.ok and .data.counts.canceled==400 and (.data.entries|length)==400' "$TEST_DIR/status.json"
+    (( $(wc -c < "$TEST_DIR/status.json") > 131072 ))
+    bash "$APR_SCRIPT" queue add 401 --json > "$TEST_DIR/next.json"
+    : > SPECIFICATION.md
+    local result=0
+    bash "$APR_SCRIPT" robot queue run --until-empty --compact > "$TEST_DIR/drained.json" || result=$?
+    [[ "$result" -eq 4 && ! -f "$APR_QUEUE_PROBES" ]]
+    jq -e '.code=="validation_failed" and .data.processed==1 and .data.failures==1 and
+        .data.counts=={queued:0,running:0,done:0,failed:1,canceled:400}' "$TEST_DIR/drained.json"
+}
+
 @test "queue runner: actual public FIFO execution produces two bound useful answers and ledgers" {
     queue_test_producer
     bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/first-enqueue.json"

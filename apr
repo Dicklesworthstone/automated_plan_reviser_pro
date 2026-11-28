@@ -2533,12 +2533,14 @@ queue_append_event() (
 )
 
 queue_status_data() {
-    local workflow="$1" loaded entries
+    local workflow="$1" loaded partial
     loaded=$(queue_load "$workflow") || return $?
-    entries=$(queue_fold <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
-    jq -nc --arg workflow "$workflow" --argjson loaded "$loaded" --argjson entries "$entries" \
-        '{workflow:$workflow,entries:$entries,counts:(reduce $entries[] as $entry ({queued:0,running:0,done:0,failed:0,canceled:0};.[$entry.status]+=1)),
-          warnings:(if $loaded.partial_tail==null then [] else [{code:"config_error",message:"Trailing queue record is retained and ignored until safely recovered"}] end)}'
+    partial=$(jq '.partial_tail!=null' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
+    # The append-only log and the folded state can both outgrow the OS limit
+    # for a single command-line argument. Keep both on stdin.
+    queue_fold <<< "$loaded" | jq -c --arg workflow "$workflow" --argjson partial "$partial" \
+        '{workflow:$workflow,entries:.,counts:(reduce .[] as $entry ({queued:0,running:0,done:0,failed:0,canceled:0};.[$entry.status]+=1)),
+          warnings:(if $partial then [{code:"config_error",message:"Trailing queue record is retained and ignored until safely recovered"}] else [] end)}' || return "$EXIT_CONFIG_ERROR"
 }
 
 # Retrying a short queue-lock acquisition never retries a producer. If a
@@ -2698,7 +2700,8 @@ queue_run_data() (
                     '{waiting_code:"busy",waiting_since:$stamp,execution:$execution}')" >/dev/null || return $?
             fi
             status=$(queue_status_data "$workflow") || return $?
-            jq -nc --argjson status "$status" --argjson processed "$processed" '$status+{processed:$processed,failures:0,code:"busy"}'
+            jq -c --argjson processed "$processed" --argjson failures "$failures" \
+                '.+{processed:$processed,failures:$failures,code:"busy"}' <<< "$status" || return "$EXIT_CONFIG_ERROR"
             return "$EXIT_BUSY_ERROR"
         fi
         queue_record_outcome "$workflow" "$entry" "$observed" "$stderr_file" || return $?
@@ -2712,8 +2715,8 @@ queue_run_data() (
         processed=$((processed+1))
     done
     status=$(queue_status_data "$workflow") || return $?
-    jq -nc --argjson status "$status" --argjson processed "$processed" --argjson failures "$failures" --arg code "$code" \
-        '$status+{processed:$processed,failures:$failures,code:$code}'
+    jq -c --argjson processed "$processed" --argjson failures "$failures" --arg code "$code" \
+        '.+{processed:$processed,failures:$failures,code:$code}' <<< "$status" || return "$EXIT_CONFIG_ERROR"
     return "$result"
 )
 
