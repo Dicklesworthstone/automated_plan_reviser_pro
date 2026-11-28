@@ -1502,6 +1502,21 @@ If validation fails:
 - Oracle is available
 - Previous round exists (if round > 1)
 
+#### `apr robot render <round>`
+
+Preview the exact text APR would pass as Oracle’s `-p` argument for the
+selected workflow, round and implementation cadence. The response includes
+the prompt, its SHA-256, the manifest preamble, structured document metadata
+and any lint warnings. A later run observes the inputs again.
+
+```bash
+apr robot render 4 -w myspec --compact | jq -j '.data.prompt'
+apr robot render 1 -w myspec -i --compact | jq '.data.manifest'
+```
+
+Use `jq -j` to preserve the prompt’s exact bytes. Render checks local inputs
+without starting Oracle, contacting the update service or creating run records.
+
 #### `apr robot run <round>`
 
 Executes a revision round and returns structured status:

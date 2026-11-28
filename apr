@@ -7905,6 +7905,34 @@ robot_validate() {
     else robot_fail "$code" "$data" "Fix local workflow findings before running";fi
 }
 
+# Preview the exact -p bytes with the same local checks and assembly as run.
+robot_render() {
+    local workflow="${WORKFLOW:-default}" round="${LINT_ROUND:-${1:-}}" validation code manifest include prompt digest data
+    if [[ "$#" -gt 1 || ( -n "${LINT_ROUND:-}" && "$#" -gt 0 ) ]]; then
+        robot_fail usage_error '{}' "Supply a single round number for render"; return $?
+    fi
+    validation=$(validate_workflow_local "$workflow" "$round" "${INCLUDE_IMPL:-false}") || return $?
+    code=$(jq -r .code <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    if [[ "$code" != ok ]]; then
+        robot_fail "$code" "$validation" "Fix local workflow findings before rendering"; return $?
+    fi
+    manifest=$(jq -c .resolved.manifest <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    include=$(jq -r .resolved.include_impl_effective <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    prompt=$(build_revision_prompt "$include" "$CONFIG_DIR/workflows/$workflow.yaml" "$manifest") || {
+        robot_fail config_error '{}' "Cannot assemble the selected workflow prompt"; return $?
+    }
+    digest=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    if [[ "$digest" != "$(jq -r .resolved.prompt_hash <<< "$validation")" ]]; then
+        robot_fail attachment_mismatch '{"kind":"template_drift"}' "Workflow changed during preview; render again"; return $?
+    fi
+    data=$(jq -c --rawfile prompt <(printf '%s' "$prompt") '
+        . as $validation | .resolved |
+        {workflow,round,include_impl_requested,include_impl_effective,manifest,
+         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,warnings:$validation.warnings}
+    ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    robot_json true ok "$data"
+}
+
 # Robot: Run - Execute a revision round
 robot_run() (
     local round_num="${1:-}"
@@ -8599,6 +8627,7 @@ robot_help() {
             init: "Initialize .apr directory",
             validate: "Pre-run validation (apr robot validate <round>)",
             lint: "Offline local workflow validation (apr robot lint [round])",
+            render: "Preview exact Oracle prompt bytes, SHA-256 and selected document manifest offline (apr robot render <round>)",
             workflow: "Resolve the effective run settings offline (apr robot workflow explain --round N)",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
@@ -8614,7 +8643,7 @@ robot_help() {
         options: {
             "-w, --workflow NAME": "Workflow name (default: from config)",
             "-i, --include-impl": "Include implementation document",
-            "--round N": "Round for lint, validate or workflow explain",
+            "--round N": "Round for lint, validate, render or workflow explain",
             "--fail-on-warn": "Promote local policy warnings and scan fenced prompt examples",
             "--no-lint": "Explicitly bypass local lint for run; recorded in ledger",
             "-f, --format FORMAT": "Robot output format: json or toon (env: APR_OUTPUT_FORMAT, TOON_DEFAULT_FORMAT)",
@@ -8625,6 +8654,7 @@ robot_help() {
             "apr robot status",
             "apr robot workflows",
             "apr robot validate 1 -w myspec",
+            "apr robot render 1 -w myspec",
             "apr robot run 1",
             "apr robot show 3 -w myspec",
             "apr robot diff 3 -w myspec",
@@ -8759,6 +8789,9 @@ cmd_robot() {
             ;;
         validate)
             robot_validate "${LINT_ROUND:-${robot_args[0]:-}}"
+            ;;
+        render)
+            robot_render "${robot_args[@]}"
             ;;
         lint)
             cmd_lint "${LINT_ROUND:-${robot_args[0]:-1}}"

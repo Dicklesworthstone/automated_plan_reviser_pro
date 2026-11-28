@@ -46,6 +46,7 @@ EOF
     cat > "$TEST_DIR/bin/oracle" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+printf '%s\n' "${1:-}" >> "$APR_REPLAY_CAPTURE/oracle-invocations"
 case "${1:-}" in
     --version) printf 'oracle 1.0.0\n'; exit 0 ;;
     --help) printf '%s\n' '--notify --browser-attachments --write-output'; exit 0 ;;
@@ -135,6 +136,33 @@ EOF
     capture_streams bash "$APR_SCRIPT" robot replay "$record" --compact
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     jq -e '.ok and (.data.prompt|has("base64")|not) and all(.data.files[];has("base64")|not)' <<< "$CAPTURED_STDOUT"
+}
+
+@test "robot render: offline prompt matches the exact producer argument and cadence manifest" {
+    replay_fixture
+    APR_CHECK_UPDATES=1 bash "$APR_SCRIPT" robot render 4 -w default --compact > "$TEST_DIR/preview.json"
+    jq -e '.ok and .data.round==4 and .data.include_impl_effective and (.data.include_impl_requested|not) and
+        any(.data.manifest.files[];.role=="implementation" and .included and .reason=="impl_every_n") and
+        (.data|.manifest_text as $p|($p|startswith("Observed local input metadata")) and (.prompt|startswith($p)))' "$TEST_DIR/preview.json"
+    jq -j .data.prompt "$TEST_DIR/preview.json" > "$TEST_DIR/preview-prompt"
+    [[ "$(document_sha256_stdin < "$TEST_DIR/preview-prompt")" == "$(jq -r .data.prompt_hash "$TEST_DIR/preview.json")" ]]
+    bash "$APR_SCRIPT" robot render --round 1 -i --compact | jq -e '.data.include_impl_requested and .data.include_impl_effective'
+    [[ ! -e "$APR_REPLAY_CAPTURE/oracle-invocations" && ! -e "$APR_REPLAY_CAPTURE/network" ]]
+    [[ ! -e .apr/runs && ! -e .apr/.locks && ! -e .apr/rounds ]]
+    bash "$APR_SCRIPT" run 4 --wait --no-preflight
+    cmp "$TEST_DIR/preview-prompt" "$APR_REPLAY_CAPTURE/prompt-1"
+}
+
+@test "robot render: QC and invalid arguments fail offline with machine-readable errors" {
+    replay_fixture
+    sed 's/Keep this exact original custom review instruction./Review {{README}}./' "$TEST_DIR/seeds/config.yaml" > .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" robot render 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="validation_failed" and (.data.errors|length)>0 and (.data|has("prompt")|not)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot render 1 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 2 ]]
+    jq -e '.ok==false and .code=="usage_error"' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_REPLAY_CAPTURE/oracle-invocations" && ! -e .apr/runs ]]
 }
 
 @test "replay: queued cadence preserves duplicate basenames and exact selected snapshots" {
