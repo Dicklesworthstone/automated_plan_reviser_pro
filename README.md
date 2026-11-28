@@ -1179,6 +1179,13 @@ requests; use `lint` or `run --show-manifest` for an offline preview.
 
 #### Local validation policies
 
+Use `apr workflow explain --workflow NAME --round N` to see which documents
+and template a round selects, the model and thinking time, the Oracle session
+slug and the output file. This uses local inputs and can run offline. Add
+`--include-impl` to preview an explicit implementation request. For automation,
+`--json` and `apr robot workflow explain` expose the settings under `resolved`
+in the local validation result, along with any errors and warnings.
+
 ```bash
 apr lint --round 1 --json
 apr robot validate 1 --compact

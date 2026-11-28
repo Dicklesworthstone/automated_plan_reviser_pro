@@ -416,3 +416,50 @@ YAML
         and any(.errors[]; .source.label=="model" and .source.line==12 and (.message|contains("line 6")))
         and any(.errors[]; .source.label=="template_with_impl" and .source.line==13)' <<< "$CAPTURED_STDOUT"
 }
+
+@test "workflow explain: cadence and nondefault output agree with the completed run" {
+    lint_fixture
+    mkdir -p 'my reviews'
+    printf 'Previous review\n' > 'my reviews/round_3.md'
+    cat > .apr/workflows/default.yaml <<'YAML'
+readme: README.md
+spec: SPEC.md
+implementation: IMPL.md
+model: "5.2 Thinking"
+thinking_time: heavy
+rounds:
+  output_dir: my reviews
+  impl_every_n: 4
+template_with_impl: |
+  Review the plan alongside its implementation.
+YAML
+    capture_streams bash "$APR_SCRIPT" workflow explain --workflow default --round 0004 --fail-on-warn --json
+    [[ "$CAPTURED_STATUS" -eq 0 && ! -f "$APR_LINT_PRODUCERS" && ! -d .apr/rounds ]]
+    local preview="$CAPTURED_STDOUT"
+    jq -e '.resolved | .round==4 and .engine=="browser" and .template_source=="template_with_impl"
+        and .include_impl_effective and .impl_reason=="impl_every_n" and .slug=="apr-default-round-4-with-impl"
+        and .model=="5.2 Thinking" and .thinking_time=="heavy" and .output_path=="my reviews/round_4.md"' <<< "$preview"
+    capture_streams bash "$APR_SCRIPT" workflow explain --round 4
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" && "$CAPTURED_STDERR" == *'my reviews/round_4.md'* ]]
+    [[ "$CAPTURED_STDERR" == *'template_with_impl'* && "$CAPTURED_STDERR" == *'implementation: "IMPL.md" (included)'* ]]
+    capture_streams bash "$APR_SCRIPT" robot run 4 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_LINT_PRODUCERS") -eq 1 ]]
+    jq -e --argjson preview "$preview" '.slug==$preview.resolved.slug and .outcome.output_path==$preview.resolved.output_path
+        and .invocation.model==$preview.resolved.model and .invocation.engine==$preview.resolved.engine' .apr/rounds/default/round_4.meta.json
+}
+
+@test "workflow explain: fallback template and skipped documents match the effective selection" {
+    lint_fixture
+    mv IMPL.md not-in-workflow.md
+    capture_streams bash "$APR_SCRIPT" robot workflow explain --include-impl --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && ! -f "$APR_LINT_PRODUCERS" ]]
+    jq -e '.ok and (.data.resolved | .include_impl_requested and (.include_impl_effective|not)
+        and .slug=="apr-default-round-1" and .template_source=="template"
+        and any(.manifest.files[]; .role=="implementation" and .skip_reason=="missing_optional"))' <<< "$CAPTURED_STDOUT"
+    default_template_fixture
+    capture_streams bash "$APR_SCRIPT" workflow explain --json
+    jq -e '.valid and .resolved.template_source=="builtin"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot workflow garbage --compact
+    [[ "$CAPTURED_STATUS" -eq 2 ]]
+    jq -e '(.ok|not) and .code=="usage_error"' <<< "$CAPTURED_STDOUT"
+}

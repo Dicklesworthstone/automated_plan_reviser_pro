@@ -2005,7 +2005,7 @@ get_yaml_block() {
 load_prompt_template() {
     local include_impl="$1"
     local config_file="$2"
-    local template=""
+    local template="" source="builtin"
 
     if [[ -z "$config_file" ]]; then
         return 0
@@ -2017,13 +2017,26 @@ load_prompt_template() {
 
     if [[ "$include_impl" == "true" ]]; then
         template=$(get_yaml_block "template_with_impl" "$config_file") || return "$EXIT_CONFIG_ERROR"
+        [[ -z "$template" ]] || source=template_with_impl
     fi
 
     if [[ -z "$template" ]]; then
         template=$(get_yaml_block "template" "$config_file") || return "$EXIT_CONFIG_ERROR"
+        [[ -z "$template" ]] || source=template
     fi
 
+    if [[ "${3:-}" == source ]]; then printf '%s' "$source"; return; fi
     printf '%s' "$template"
+}
+
+round_slug() {
+    local slug="apr-${1}-round-${2}"
+    [[ "$3" != true ]] || slug+="-with-impl"
+    printf '%s' "$slug"
+}
+
+round_output_path() {
+    printf '%s/round_%s.md' "$1" "$2"
 }
 
 # JSON-quote a document name for prompt text. Braces, '$', angle brackets and
@@ -2382,17 +2395,22 @@ validate_workflow_local() {
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON (assembled prompt)" "Remove unexpanded placeholders" "$config" prompt
                     fi
                 fi
-                local prompt_hash=''
+                local prompt_hash='' template_source slug output_path=''
                 [[ -z "$prompt" ]] || prompt_hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+                template_source=$(load_prompt_template "$effective" "$config" source) || return "$EXIT_CONFIG_ERROR"
+                slug=$(round_slug "$workflow" "$round" "$effective")
+                [[ -z "$output" ]] || output_path=$(round_output_path "$output" "$round")
                 resolved=$(jq -nc --arg workflow "$workflow" --argjson round "$round" --arg config "$config" \
                     --arg readme "$readme" --arg spec "$spec" --arg impl "$impl" --arg model "$model" --arg thinking "$thinking" --arg output "$output" \
+                    --arg template "$template_source" --arg slug "$slug" --arg output_path "$output_path" \
                     --argjson requested "$requested" --argjson effective "$effective" --arg reason "$reason" --argjson manifest "$manifest" --arg hash "$prompt_hash" --arg cadence "$raw_cadence" \
                     '{workflow:$workflow,round:$round,config_path:$config,readme_path:$readme,spec_path:$spec,implementation_path:$impl,model:$model,thinking_time:$thinking,
+                      engine:"browser",template_source:$template,slug:$slug,output_path:$output_path,
                       output_dir:$output,impl_every_n:$cadence,include_impl_requested:$requested,include_impl_effective:$effective,impl_reason:$reason,manifest:$manifest,
                       prompt_hash:(if $hash=="" then null else $hash end)}') || return "$EXIT_CONFIG_ERROR"
-                if ((10#$round > 1)); then
+                if ((10#$round > 1)) && [[ -n "$output" ]]; then
                     local previous=$((10#$round-1)) previous_file
-                    previous_file="$CONFIG_DIR/rounds/$workflow/round_${previous}.md"
+                    previous_file=$(round_output_path "$output" "$previous")
                     if [[ ! -f "$previous_file" ]]; then
                         validation_add_finding warning validation_failed "Previous round $previous not found - starting fresh?" "Confirm the intended round or retain the previous review" "$previous_file" previous_round
                     fi
@@ -2427,7 +2445,7 @@ render_local_validation() {
 }
 
 cmd_lint() {
-    local round="${1:-1}" result code
+    local round="${1:-1}" view="${2:-lint}" result code
     if ! command -v jq >/dev/null 2>&1; then
         apr_emit_error_code_tag dependency_missing
         print_error "Local validation requires jq"
@@ -2443,10 +2461,31 @@ cmd_lint() {
         [[ "$code" == ok ]] || apr_emit_error_code_tag "$code"
     else
         render_local_validation "$result"
+        if [[ "$view" == explain ]]; then
+            jq -r '.resolved | select(.workflow) |
+                "Workflow \(.workflow), round \(.round)",
+                "  Config: \(.config_path|@json)",
+                "  Engine: \(.engine)   Model: \(.model|@json)   Thinking time: \(if .thinking_time=="" then "Oracle default" else .thinking_time|@json end)",
+                "  Template: \(.template_source)",
+                "  Implementation: requested=\(.include_impl_requested), cadence=\(if .impl_every_n=="" then "disabled" else .impl_every_n end), included=\(.include_impl_effective)",
+                (.manifest.files // [] | sort_by(if .role=="readme" then 0 elif .role=="implementation" then 1 else 2 end)[] |
+                    "  \(.role): \(.path|@json) (\(if .included then "included" else .skip_reason end))"),
+                "  Session: \(.slug)",
+                "  Output: \(.output_path|@json)"' <<< "$result" >&2 || return "$EXIT_CONFIG_ERROR"
+        fi
         if [[ "$code" == ok ]]; then print_success "Local workflow validation passed";
         else apr_emit_error_code_tag "$code"; fi
     fi
     return "$(apr_exit_code_for_code "$code")"
+}
+
+cmd_workflow() {
+    if [[ "${1:-}" != explain || "$#" -ne 1 ]]; then
+        local usage="Usage: apr workflow explain [--workflow NAME] [--round N] [--include-impl]"
+        if [[ "$ROBOT_MODE" == true ]]; then robot_fail usage_error '{}' "$usage"; return $?; fi
+        print_error "$usage"; apr_emit_error_code_tag usage_error; return "$EXIT_USAGE_ERROR"
+    fi
+    cmd_lint "${LINT_ROUND:-1}" explain
 }
 
 # Queue history is append-only. Reads tolerate only a trailing partial/invalid
@@ -5060,12 +5099,9 @@ run_round() (
     fi
 
     # Display round info
-    local slug="apr-${workflow}-round-${round_num}"
-    local output_file="${output_dir}/round_${round_num}.md"
-
-    if [[ "$include_impl" == "true" && -n "$impl_path" ]]; then
-        slug="${slug}-with-impl"
-    fi
+    local slug output_file
+    slug=$(round_slug "$workflow" "$round_num" "$include_impl")
+    output_file=$(round_output_path "$output_dir" "$round_num")
 
     # Warn if output file already exists
     if [[ -f "$output_file" && "$dry_run" != "true" && "$render" != "true" ]]; then
@@ -7760,12 +7796,9 @@ robot_run() (
     include_impl=$(jq -r '.files[] | select(.role=="implementation") | .included' <<< "$manifest") || return "$EXIT_CONFIG_ERROR"
 
     # Build session info
-    local slug="apr-${workflow}-round-${round_num}"
-    local output_file="${output_dir}/round_${round_num}.md"
-
-    if [[ "$include_impl" == "true" && -n "$impl_path" ]]; then
-        slug="${slug}-with-impl"
-    fi
+    local slug output_file
+    slug=$(round_slug "$workflow" "$round_num" "$include_impl")
+    output_file=$(round_output_path "$output_dir" "$round_num")
 
     # Check if output file already exists (Robot mode safety)
     if [[ -e "$output_file" || -L "$output_file" ]]; then
@@ -8332,6 +8365,7 @@ robot_help() {
             init: "Initialize .apr directory",
             validate: "Pre-run validation (apr robot validate <round>)",
             lint: "Offline local workflow validation (apr robot lint [round])",
+            workflow: "Resolve the effective run settings offline (apr robot workflow explain --round N)",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
             queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
@@ -8345,7 +8379,7 @@ robot_help() {
         options: {
             "-w, --workflow NAME": "Workflow name (default: from config)",
             "-i, --include-impl": "Include implementation document",
-            "--round N": "Round for lint/validate",
+            "--round N": "Round for lint, validate or workflow explain",
             "--fail-on-warn": "Promote local policy warnings and scan fenced prompt examples",
             "--no-lint": "Explicitly bypass local lint for run; recorded in ledger",
             "-f, --format FORMAT": "Robot output format: json or toon (env: APR_OUTPUT_FORMAT, TOON_DEFAULT_FORMAT)",
@@ -8491,6 +8525,9 @@ cmd_robot() {
         lint)
             cmd_lint "${LINT_ROUND:-${robot_args[0]:-1}}"
             ;;
+        workflow)
+            cmd_workflow "${robot_args[@]}"
+            ;;
         replay)
             cmd_replay "${robot_args[@]}"
             ;;
@@ -8548,6 +8585,7 @@ show_help() {
         gum style --foreground 39 "  Core Workflow" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
+        echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    queue <action>       Add/status/cancel/run/doctor persistent work" >&2
         echo "    $(gum style --foreground 82 'run <round>')        Run a revision round" >&2
         echo "    $(gum style --foreground 82 'setup')              Interactive workflow setup wizard" >&2
@@ -8584,7 +8622,7 @@ show_help() {
         gum style --faint "  --login              Manual login mode (first-time setup)" >&2
         gum style --faint "  --keep-browser       Keep browser open after completion" >&2
         gum style --faint "  --no-preflight       Skip Oracle readiness checks; local lint still applies" >&2
-        gum style --faint "  --round N            Round for lint (default 1)" >&2
+        gum style --faint "  --round N            Round for lint or workflow explain (default 1)" >&2
         gum style --faint "  --fail-on-warn       Strict local policy; includes fenced prompt examples" >&2
         gum style --faint "  --no-lint            Explicit direct-run bypass, recorded in ledger" >&2
         gum style --faint "  --retry/--no-retry   Enable/disable auto-retry (default: enabled)" >&2
@@ -8665,6 +8703,7 @@ show_help() {
         echo -e "  ${CYAN}Core Workflow${NC}" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
+        echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    queue <action>       Add/status/cancel/run/doctor persistent work" >&2
         echo -e "    ${GREEN}run <round>${NC}        Run a revision round" >&2
         echo -e "    ${GREEN}setup${NC}              Interactive workflow setup wizard" >&2
@@ -8700,7 +8739,7 @@ show_help() {
         echo "  --login              Manual login mode (first-time setup)" >&2
         echo "  --keep-browser       Keep browser open after completion" >&2
         echo "  --no-preflight       Skip Oracle readiness checks; local lint still applies" >&2
-        echo "  --round N            Round for lint (default 1)" >&2
+        echo "  --round N            Round for lint or workflow explain (default 1)" >&2
         echo "  --fail-on-warn       Strict local policy; includes fenced prompt examples" >&2
         echo "  --no-lint            Explicit direct-run bypass, recorded in ledger" >&2
         echo "  --retry/--no-retry   Enable/disable auto-retry (default: enabled)" >&2
@@ -8783,7 +8822,7 @@ main() {
 
     # Check for updates (opt-in, non-blocking)
     case "${1:-}" in
-        lint|queue|replay|robot) ;;
+        lint|queue|replay|robot|workflow) ;;
         *) check_for_updates ;;
     esac
 
@@ -8845,7 +8884,7 @@ main() {
             --no-lint)
                 export APR_NO_LINT=1;shift ;;
             --round)
-                [[ "$command" == lint && -n "${2:-}" ]] || { print_error "--round requires lint and an integer";return "$EXIT_USAGE_ERROR"; }
+                [[ ( "$command" == lint || "$command" == workflow ) && -n "${2:-}" ]] || { print_error "--round requires lint or workflow explain and an integer";return "$EXIT_USAGE_ERROR"; }
                 LINT_ROUND="$2";shift 2 ;;
             -w|--workflow)
                 if [[ -z "${2:-}" || "$2" == -* ]]; then
@@ -9065,6 +9104,9 @@ main() {
     case "$command" in
         lint)
             cmd_lint "${LINT_ROUND:-${positional_args[0]:-1}}"
+            ;;
+        workflow)
+            cmd_workflow "${positional_args[@]}"
             ;;
         replay)
             cmd_replay "${positional_args[@]}"
