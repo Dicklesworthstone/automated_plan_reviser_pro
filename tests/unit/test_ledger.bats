@@ -385,6 +385,11 @@ case "${1:-}" in
         fi
         exit 19 ;;
 esac
+if [[ "$APR_CLI_MODE" == legacy_files_report ]]; then
+    for arg in "$@"; do
+        if [[ "$arg" == --files-report ]]; then printf "unknown option '%s'\\n" "$arg" >&2; exit 2; fi
+    done
+fi
 for arg in "$@"; do [[ "$arg" != --render ]] || exit 0; done
 count=0
 [[ ! -f "$APR_CLI_COUNT" ]] || count=$(cat "$APR_CLI_COUNT")
@@ -739,6 +744,7 @@ EOF
     jq -e '.inputs.ack_requested and .state=="finished" and .trust.ack.ack_matches_manifest' "$record"
     grep -q '^- implementation sha256=' "$APR_CLI_COUNT.prompt"
     jq -e '.inputs.ack_requested and .state=="started"' "$APR_CLI_COUNT.started"
+    jq -e '.invocation.oracle_flags_used | index("--files-report") != null' "$record"
 }
 
 @test "manifest ACK: a missing requested receipt warns and retains the completed answer" {
@@ -779,4 +785,15 @@ EOF
     capture_streams bash "$APR_SCRIPT" backfill --force
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     jq -e '.rounds[0] | .backfilled and .trust==null and .run_id==null' "$metrics"
+}
+
+@test "Oracle files report: a parser without optional token accounting can run human and robot reviews" {
+    runtime_cli_fixture legacy_files_report
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.state=="finished" and (.invocation.oracle_flags_used|index("--files-report")==null)' .apr/rounds/default/round_1.meta.json
+    capture_streams bash "$APR_SCRIPT" robot run 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok' <<< "$CAPTURED_STDOUT"
+    jq -e '.inputs.status=="complete" and (.invocation.oracle_flags_used|index("--files-report")==null)' .apr/rounds/default/round_2.meta.json
 }

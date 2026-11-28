@@ -157,6 +157,7 @@ readonly ORACLE_MIN_NODE_MAJOR=24
 
 # Oracle feature detection (best-effort, set during preflight and other entrypoints)
 ORACLE_SUPPORTS_NOTIFY=false
+ORACLE_SUPPORTS_FILES_REPORT=false
 ORACLE_FEATURES_DETECTED=false
 ORACLE_FEATURES_THINKING_TIME=""
 ORACLE_THINKING_TIME_ERROR=""
@@ -843,6 +844,7 @@ oracle_detect_features() {
     fi
 
     ORACLE_SUPPORTS_NOTIFY=false
+    ORACLE_SUPPORTS_FILES_REPORT=false
     ORACLE_THINKING_TIME_ERROR=""
     ORACLE_THINKING_TIME_HINT=""
     ORACLE_THINKING_TIME_ALLOWED=""
@@ -903,6 +905,12 @@ oracle_detect_features() {
         verbose "oracle_detect_features: Oracle supports --notify"
     fi
 
+    # Some versions omit optional file token accounting. Ask the local
+    # renderer so an unsupported diagnostic cannot abort an actual review.
+    if "${ORACLE_CMD[@]}" --render --files-report -p "test" >/dev/null 2>&1; then
+        ORACLE_SUPPORTS_FILES_REPORT=true
+    fi
+
     ORACLE_FEATURES_DETECTED=true
     if [[ "$mode" != "fast" ]]; then
         ORACLE_FEATURES_THINKING_TIME="$thinking_time"
@@ -961,7 +969,7 @@ doctor_local_checks() {
         doctor_local_version=${BASH_REMATCH[1]}
         doctor_check oracle ok ok "Local Oracle $doctor_local_version"
         if help=$("${ORACLE_CMD[@]}" --help --verbose </dev/null 2>/dev/null); then
-            for flag in --engine --browser-attachments --write-output --files-report; do
+            for flag in --engine --browser-attachments --write-output; do
                 [[ "$help" == *"$flag"* ]] || missing+=("$flag")
             done
             if ((${#missing[@]})); then
@@ -5462,6 +5470,7 @@ run_round() (
         [[ "$manual_login" == "true" ]] && echo "    --browser-manual-login \\" >&2
         [[ "$keep_browser" == "true" ]] && echo "    --browser-keep-browser \\" >&2
         [[ "$ORACLE_SUPPORTS_NOTIFY" == "true" ]] && echo "    --notify \\" >&2
+        [[ "$ORACLE_SUPPORTS_FILES_REPORT" == "true" ]] && echo "    --files-report \\" >&2
         [[ -n "$thinking_time" ]] && echo "    --browser-thinking-time \"$thinking_time\" \\" >&2
         echo "    --heartbeat 30 \\" >&2
         echo "    -p (assembled prompt below)" >&2
@@ -5520,11 +5529,11 @@ run_round() (
         --browser-attachments never  # Paste inline, never upload as files
         --slug "$slug"
         --write-output "$APR_RUN_OUTPUT"
-        --files-report
         --heartbeat 30
     )
 
     [[ "$ORACLE_SUPPORTS_NOTIFY" == "true" ]] && oracle_args+=(--notify)
+    [[ "$ORACLE_SUPPORTS_FILES_REPORT" == "true" ]] && oracle_args+=(--files-report)
     [[ "$manual_login" == "true" ]] && oracle_args+=(--browser-manual-login)
     [[ "$keep_browser" == "true" ]] && oracle_args+=(--browser-keep-browser)
     [[ -n "$thinking_time" ]] && oracle_args+=(--browser-thinking-time "$thinking_time")
@@ -8054,13 +8063,6 @@ robot_run() (
     fi
     output_file="$APR_RUN_OUTPUT_PATH"
 
-    # Build file arguments
-    local file_args=(--file "$readme_path")
-    if [[ "$include_impl" == "true" && -n "$impl_path" ]]; then
-        file_args+=(--file "$impl_path")
-    fi
-    file_args+=(--file "$spec_path")
-
     # Build prompt using shared function
     local prompt
     if ! prompt=$(build_revision_prompt "$include_impl" "$config_path" "$manifest") || [[ -z "$prompt" ]]; then
@@ -8090,19 +8092,6 @@ robot_run() (
         return $?
     fi
 
-    # Build Oracle command
-    local oracle_args=(
-        --engine browser
-        -m "$model"
-        "${file_args[@]}"
-        --browser-attachments never  # Paste inline, never upload as files
-        --slug "$slug"
-        --write-output "$APR_RUN_OUTPUT"
-        --files-report
-        --heartbeat 30
-        -p "$prompt"
-    )
-
     local replay_expected replay_result=0
     replay_expected=$(jq -nc --arg readme "$readme_path" --arg spec "$spec_path" --arg implementation "$impl_path" \
         --arg model "$model" --arg thinking_time "$thinking_time" --arg output_dir "$output_dir" --arg impl_every_n "$impl_every_n" \
@@ -8113,10 +8102,11 @@ robot_run() (
         robot_fail attachment_mismatch '{"kind":"input_capture"}' "Accepted inputs changed or could not be retained; inspect the private attempt before retrying"
         return $?
     fi
-    oracle_args=(--engine browser -m "$model" "${APR_REPLAY_FILE_ARGS[@]}" --browser-attachments never --slug "$slug" \
-        --write-output "$APR_RUN_OUTPUT" --files-report --heartbeat 30 -p "$prompt")
+    local oracle_args=(--engine browser -m "$model" "${APR_REPLAY_FILE_ARGS[@]}" --browser-attachments never --slug "$slug" \
+        --write-output "$APR_RUN_OUTPUT" --heartbeat 30 -p "$prompt")
 
     [[ "$ORACLE_SUPPORTS_NOTIFY" == "true" ]] && oracle_args+=(--notify)
+    [[ "$ORACLE_SUPPORTS_FILES_REPORT" == "true" ]] && oracle_args+=(--files-report)
     [[ -z "$thinking_time" ]] || oracle_args+=(--browser-thinking-time "$thinking_time")
     ledger_bind_inputs "$manifest" "$prompt" "$readme_path" "$spec_path" "$impl_path" "$model" "$thinking_time" "${oracle_args[@]}" || return $?
 
