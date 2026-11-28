@@ -380,3 +380,39 @@ YAML
     done
     [[ "$(build_revision_template true "$PROJECT_ROOT/workflows/fcp-example.yaml")" == *'fcp_model_connectors_rust.md'* ]]
 }
+
+@test "workflow schema: unknown and misplaced keys point to the declaration and fail strict mode" {
+    lint_fixture
+    cat >> .apr/workflows/default.yaml <<'YAML'
+  The following example is prose:
+    example_key: test
+    template_with_impl: |
+      This is an example, not the selected template.
+lint:
+  implementation_warn_bytes: 64
+  impl_every_n: 4
+  misspelled_threshold: private-value
+YAML
+    capture_streams bash "$APR_SCRIPT" robot lint --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" != *"private-value"* ]]
+    jq -e '.data.warnings | length==2 and any(.[]; .source.label=="impl_every_n" and .source.line==18)
+        and any(.[]; .source.label=="misspelled_threshold" and .source.line==19)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --fail-on-warn --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_LINT_PRODUCERS" ]]
+    jq -e '.code=="config_error"' <<< "$CAPTURED_STDOUT"
+    [[ "$(load_prompt_template true .apr/workflows/default.yaml)" == "$(load_prompt_template false .apr/workflows/default.yaml)" ]]
+}
+
+@test "workflow schema: duplicate effective settings and ignored inline templates block execution" {
+    lint_fixture
+    cat >> .apr/workflows/default.yaml <<'YAML'
+model: second-model
+template_with_impl: This is an accidentally ignored instruction.
+YAML
+    capture_streams bash "$APR_SCRIPT" run 1 --wait
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_LINT_PRODUCERS" ]]
+    capture_streams bash "$APR_SCRIPT" lint --json
+    jq -e '.code=="config_error"
+        and any(.errors[]; .source.label=="model" and .source.line==12 and (.message|contains("line 6")))
+        and any(.errors[]; .source.label=="template_with_impl" and .source.line==13)' <<< "$CAPTURED_STDOUT"
+}

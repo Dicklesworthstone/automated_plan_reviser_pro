@@ -1979,41 +1979,24 @@ get_yaml_block() {
     local config_file="$2"
 
     awk -v key="$key" '
-        BEGIN {
-            found = 0
-            indent_len = 0
-            indent = ""
-        }
+        /^[[:space:]]*$/ { if (selected) print ""; next }
         {
-            if (!found) {
-                if ($0 ~ "^[[:space:]]*" key ":[[:space:]]*[|>][-+]?[[:space:]]*(#.*)?$") {
-                    found = 1
-                    next
+            match($0, /^[[:space:]]*/)
+            indent = RLENGTH
+            if (in_block && indent > header_indent) {
+                if (selected) {
+                    if (!content_indent) content_indent = indent
+                    if (indent < content_indent) exit
+                    print substr($0, content_indent + 1)
                 }
-            } else {
-                if ($0 ~ /^[[:space:]]*$/) {
-                    print ""
-                    next
-                }
-                if (indent_len == 0) {
-                    if ($0 ~ /^[[:space:]]*$/) {
-                        print ""
-                        next
-                    }
-                    match($0, /^[[:space:]]+/)
-                    if (RLENGTH == 0) {
-                        exit
-                    }
-                    indent_len = RLENGTH
-                    indent = substr($0, 1, indent_len)
-                }
-                match($0, /^[[:space:]]+/)
-                if (RLENGTH < indent_len) {
-                    exit
-                }
-                line = $0
-                sub("^" indent, "", line)
-                print line
+                next
+            }
+            if (selected) exit
+            in_block = 0
+            if ($0 ~ /^[[:space:]]*[[:alnum:]_.-]+:[[:space:]]*[|>][-+]?[[:space:]]*(#.*)?$/) {
+                in_block = 1
+                header_indent = indent
+                selected = ($0 ~ "^[[:space:]]*" key ":[[:space:]]*")
             }
         }
     ' "$config_file"
@@ -2184,9 +2167,9 @@ check_manifest_ack() {
 # updates software. Findings are data; renderers choose stderr or robot JSON.
 validation_add_finding() {
     local severity="$1" code="$2" message="$3" hint="$4" file="$5" label="$6" details="${7:-}"
-    local finding source_line=null
+    local finding source_line="${8:-null}"
     [[ -n "$details" ]] || details='{}'
-    if [[ -f "$file" && -r "$file" ]]; then
+    if [[ "$source_line" == null && -f "$file" && -r "$file" ]]; then
         source_line=$(awk -v key="$label" '
             function indent(s){match(s,/^[[:space:]]*/);return RLENGTH}
             block {if($0~/^[[:space:]]*$/ || indent($0)>level)next;block=0}
@@ -2206,6 +2189,59 @@ validation_add_finding() {
     else
         VALIDATION_WARNINGS=$(jq -nc --argjson findings "$VALIDATION_WARNINGS" --argjson finding "$finding" '$findings+[$finding]')
     fi
+}
+
+# Inspect declarations in the simple workflow mapping APR reads. Legacy flat
+# settings are valid. Never inspect prompt prose or log scalar values here.
+validate_workflow_keys() {
+    local config="$1" findings kind key line expected
+    findings=$(awk '
+        BEGIN {
+            split("name description documents oracle rounds lint template template_with_impl", root)
+            for (i in root) group[root[i]] = "root"
+            group["readme"] = group["spec"] = group["implementation"] = "documents"
+            group["model"] = group["thinking_time"] = "oracle"
+            group["output_dir"] = group["impl_every_n"] = "rounds"
+            split("readme spec implementation", roles)
+            for (i in roles) {
+                group[roles[i] "_warn_bytes"] = group[roles[i] "_strict_bytes"] = "lint"
+            }
+        }
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            match($0, /^[[:space:]]*/)
+            indent = RLENGTH
+            if (block && indent > block_indent) next
+            block = 0
+            text = substr($0, indent + 1)
+            if (!match(text, /^[[:alnum:]_.-]+:/)) next
+            key = substr(text, 1, RLENGTH - 1)
+            value = substr(text, RLENGTH + 1)
+            sub(/^[[:space:]]*/, "", value)
+            while (depth && indent <= levels[depth]) depth--
+            parent = depth ? parents[depth] : "root"
+            if (value ~ /^[|>][-+]?[[:space:]]*(#.*)?$/) { block = 1; block_indent = indent }
+            if (!(key in group)) print "unknown", key, NR, "-"
+            else {
+                if (key in seen) print "duplicate", key, NR, seen[key]
+                else seen[key] = NR
+                if (parent != "root" && parent != group[key]) print "misplaced", key, NR, group[key]
+                if (key ~ /^template(_with_impl)?$/ && !block) print "template", key, NR, "-"
+            }
+            if (value == "" || value ~ /^#/) {
+                levels[++depth] = indent
+                parents[depth] = key
+            }
+        }
+    ' "$config") || return "$EXIT_CONFIG_ERROR"
+    while read -r kind key line expected; do
+        case "$kind" in
+            unknown) validation_add_finding warning config_error "Unknown workflow key '$key'" "Check the spelling against the workflow settings" "$config" "$key" '{}' "$line" ;;
+            duplicate) validation_add_finding error config_error "Duplicate workflow key '$key' (first declared on line $expected)" "Keep one declaration for this setting" "$config" "$key" '{}' "$line" ;;
+            misplaced) validation_add_finding warning config_error "Unexpected section for workflow key '$key'" "Move the key to $expected in the workflow" "$config" "$key" '{}' "$line" ;;
+            template) validation_add_finding error config_error "Workflow '$key' requires a text block" "Use $key: | followed by indented instructions" "$config" "$key" '{}' "$line" ;;
+        esac
+    done <<< "$findings"
 }
 
 validate_workflow_local() {
@@ -2236,6 +2272,7 @@ validate_workflow_local() {
         elif [[ ! -f "$config" || ! -r "$config" ]]; then
             validation_add_finding error config_error "Workflow '$workflow' not found or not readable" "Create or repair the workflow configuration" "$config" config
         else
+            validate_workflow_keys "$config" || return $?
             local fields=(readme spec implementation model thinking_time output_dir impl_every_n)
             local values=() field value read_failed=false
             for field in "${fields[@]}"; do
@@ -2295,10 +2332,14 @@ validate_workflow_local() {
                     previous_template="$template"
                 done
                 local manifest='null' prompt='' effective=false manifest_result=0
-                if [[ -z "$readme" || ! -f "$readme" ]]; then
+                if [[ -z "$readme" ]]; then
+                    validation_add_finding error config_error "README path not configured in workflow" "Set documents.readme to the project README path" "$config" readme
+                elif [[ ! -f "$readme" ]]; then
                     validation_add_finding error config_error "README not found: $readme" "Provide the required README or fix documents.readme" "$readme" readme
                 fi
-                if [[ -z "$spec" || ! -f "$spec" ]]; then
+                if [[ -z "$spec" ]]; then
+                    validation_add_finding error config_error "Specification path not configured in workflow" "Set documents.spec to the plan path" "$config" spec
+                elif [[ ! -f "$spec" ]]; then
                     validation_add_finding error config_error "Spec not found: $spec" "Provide the required specification or fix documents.spec" "$spec" spec
                 fi
                 manifest=$(build_document_manifest "$readme" "$spec" "$impl" "$include" "$reason") || manifest_result=$?

@@ -1199,6 +1199,13 @@ digits. Invalid policy values are errors even for an unselected document role.
 `--fail-on-warn` or `APR_FAIL_ON_WARN=1` promotes every remaining warning to a
 fatal finding, including a missing prior review.
 
+Lint reports unknown or misplaced workflow settings at their YAML line. APR
+accepts the documented `documents`, `oracle`, `rounds`, and `lint` sections
+and legacy flat settings. Duplicate declarations of a recognized setting
+fail validation, including a flat key repeated inside a section. Put custom
+instructions in a `template: |` or `template_with_impl: |` block. YAML-like
+examples inside those blocks stay part of the instructions.
+
 QC rejects unfilled mustache markers, `${VAR}`/uppercase `$VAR`, high-signal
 `<REPLACE_ME>`/`<INSERT>`/`<FILL_ME>`/`<YOUR_NAME>` markers, `TODO:` and `TBD`.
 Default QC ignores actual backtick/tilde fenced examples; strict mode scans
