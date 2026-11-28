@@ -8363,10 +8363,9 @@ robot_show() {
     mtime=$(stat -c %Y "$round_file" 2>/dev/null || stat -f %m "$round_file" 2>/dev/null || echo "0")
 
     local data
-    data=$(jq -nc \
+    data=$(printf '%s' "$content" | jq -Rsc \
         --arg workflow "$workflow" \
         --argjson round "$round_num" \
-        --arg content "$content" \
         --argjson char_count "$char_count" \
         --argjson line_count "$line_count" \
         --argjson word_count "$word_count" \
@@ -8375,7 +8374,7 @@ robot_show() {
         '{
             workflow: $workflow,
             round: $round,
-            content: $content,
+            content: .,
             stats: {
                 chars: $char_count,
                 lines: $line_count,
@@ -8468,7 +8467,7 @@ robot_diff() {
     deletions=$(printf '%s\n' "$diff_output" | grep -c '^-[^-]' || true)
 
     local data
-    data=$(jq -nc \
+    data=$(printf '%s' "$diff_output" | jq -Rsc \
         --arg workflow "$workflow" \
         --argjson round_old "$round_old" \
         --argjson round_new "$round_new" \
@@ -8478,7 +8477,6 @@ robot_diff() {
         --argjson lines_new "$lines_new" \
         --argjson additions "$additions" \
         --argjson deletions "$deletions" \
-        --arg diff "$diff_output" \
         '{
             workflow: $workflow,
             comparing: {from: $round_old, to: $round_new},
@@ -8487,7 +8485,7 @@ robot_diff() {
                 after: {bytes: $size_new, lines: $lines_new},
                 changes: {additions: $additions, deletions: $deletions}
             },
-            diff: $diff
+            diff: .
         }')
 
     robot_json true "ok" "$data"
@@ -8560,18 +8558,17 @@ Be meticulous and use ultrathink.
 $round_content"
 
     local data
-    data=$(jq -nc \
+    data=$(printf '%s' "$prompt" | jq -Rsc \
         --arg workflow "$workflow" \
         --argjson round "$round_num" \
         --arg spec_path "$spec_path" \
-        --arg prompt "$prompt" \
         --argjson round_size "$round_size" \
         --argjson prompt_size "${#prompt}" \
         '{
             workflow: $workflow,
             round: $round,
             spec_path: $spec_path,
-            prompt: $prompt,
+            prompt: .,
             stats: {
                 round_chars: $round_size,
                 prompt_chars: $prompt_size

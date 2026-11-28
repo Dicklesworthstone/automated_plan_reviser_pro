@@ -434,6 +434,25 @@ YAML
     assert_success
 }
 
+@test "robot review retrieval: large reviews, diffs and integration prompts survive JSON encoding" {
+    local first=.apr/rounds/default/round_1.md second=.apr/rounds/default/round_2.md
+    printf 'Initial plan.\n' > "$first"
+    awk 'BEGIN {for(i=1;i<=5000;i++) printf "Review %05d: keep the quoted path \"a/b\" intact.\n", i}' > "$second"
+    printf 'Final review marker.' >> "$second"
+    [[ $(wc -c < "$second") -gt 131072 ]]
+    "$APR_SCRIPT" robot show 2 --compact > "$TEST_DIR/shown.json"
+    jq -e '.ok and (.data.content|length)==.data.stats.chars' "$TEST_DIR/shown.json"
+    jq -jr '.data.content' "$TEST_DIR/shown.json" | cmp - "$second"
+    "$APR_SCRIPT" robot diff 2 --compact > "$TEST_DIR/diff.json"
+    local status=0
+    diff -u "$first" "$second" > "$TEST_DIR/expected.diff" || status=$?
+    [[ "$status" -eq 1 ]]
+    jq -r '.data.diff' "$TEST_DIR/diff.json" | cmp - "$TEST_DIR/expected.diff"
+    "$APR_SCRIPT" robot integrate 2 --compact > "$TEST_DIR/integrate.json"
+    jq -e --rawfile review "$second" '.ok and (.data.prompt|endswith($review)) and
+        (.data.prompt|length)==.data.stats.prompt_chars and ($review|length)==.data.stats.round_chars' "$TEST_DIR/integrate.json"
+}
+
 @test "apr backfill: skips existing metrics without --force" {
     create_mock_round 1
 
