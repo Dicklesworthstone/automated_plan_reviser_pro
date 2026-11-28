@@ -552,6 +552,54 @@ EOF
     cmp "$TEST_DIR/prior-answer" .apr/rounds/default/round_1.md
 }
 
+@test "queue runner: a repeated request reuses the verified result offline and preserves its ledger" {
+    queue_test_producer
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/first.json"
+    bash "$APR_SCRIPT" robot queue run --compact > "$TEST_DIR/first-run.json"
+    local canonical=.apr/rounds/default/round_1.meta.json
+    cp "$canonical" "$TEST_DIR/paid-ledger"
+    local previous_id; previous_id=$(jq -r .run_id "$canonical")
+    # Any provider discovery or execution on the second request is a failure.
+    cat > "$TEST_DIR/probe-bin/oracle" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected discovery or execution\n' >> "$APR_QUEUE_PROBES"
+exit 99
+EOF
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/duplicate.json"
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && ! -f "$APR_QUEUE_PROBES" && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e --arg id "$previous_id" '.ok and .data.counts.done==2 and .data.processed==1 and
+        (.data.entries[1]|.status=="done" and .event=="reuse" and .reused and
+        .run_id==$id and .execution.attempts_count==0 and .output_path==".apr/rounds/default/round_1.md")' <<< "$CAPTURED_STDOUT"
+    cmp "$canonical" "$TEST_DIR/paid-ledger"
+    jq -se --arg id "$(jq -r .entry_id "$TEST_DIR/duplicate.json")" \
+        'map(select(.entry_id==$id)|.event)==["enqueue","reuse"]' .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" queue run --json | jq -e '.processed==0 and .counts.done==2'
+}
+
+@test "queue runner: existing output cannot satisfy a different selected bundle or changed bytes" {
+    queue_test_producer
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/first.json"
+    bash "$APR_SCRIPT" robot queue run --compact > "$TEST_DIR/first-run.json"
+    bash "$APR_SCRIPT" queue add 1 --include-impl --json > "$TEST_DIR/different.json"
+    local next; next=$(jq -r .entry_id "$TEST_DIR/different.json")
+    # A valid answer by itself cannot prove that the requested inputs were used.
+    run queue_try_reuse default "$next" 1 true
+    [[ "$status" -eq 1 ]]
+    cp .apr/rounds/default/round_1.md "$TEST_DIR/original-output"
+    printf 'Edited review.\n' >> .apr/rounds/default/round_1.md
+    run queue_try_reuse default "$next" 1 false
+    [[ "$status" -eq 1 ]]
+    cp "$TEST_DIR/original-output" .apr/rounds/default/round_1.md
+    printf 'Additional requirement.\n' >> SPECIFICATION.md
+    run queue_try_reuse default "$next" 1 false
+    [[ "$status" -eq 1 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.code=="validation_failed" and .data.counts.failed==1 and .data.counts.done==1' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/original-output" .apr/rounds/default/round_1.md
+}
+
 @test "queue runner: recovery rejects changed output bytes without paying or overwriting them" {
     queue_test_producer
     queue_append_event default enqueue changed '{"round":1,"include_impl":false}'

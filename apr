@@ -2506,6 +2506,10 @@ queue_validate_events() {
              elif .event=="bind" then (.run_id|type=="string" and length>0) and
                 (.ledger_path|type=="string" and length>0) and (.run_record_path|type=="string" and length>0)
              elif .event=="wait" then .waiting_code=="busy" and (.waiting_since|stamp) and (.execution|type=="object")
+             elif .event=="reuse" then .ok==true and .code=="ok" and .exit_code==0 and
+                (.output_path|type=="string" and length>0) and (.slug|type=="string" and length>0) and (.finished_at|stamp) and
+                (.run_id|type=="string" and length>0) and (.run_record_path|type=="string" and length>0) and
+                (.ledger_path|type=="string" and length>0) and .execution.attempts_count==0
              elif .event=="finish" then .ok==true and .code=="ok" and .exit_code==0 and
                 (.output_path|type=="string" and length>0) and (.slug|type=="string" and length>0) and (.finished_at|stamp)
              elif .event=="fail" then .ok==false and (.code|code and .!="ok") and
@@ -2558,6 +2562,9 @@ queue_fold() {
             elif .[$index].status=="done" or .[$index].status=="failed" or .[$index].execution_status!=null then error("event after terminal outcome")
             elif $event.event=="start" then
                 if .[$index].status!="queued" then error("duplicate start") else .[$index]+=$event|.[$index].status="running" end
+            elif $event.event=="reuse" then
+                if .[$index].status!="queued" then error("reuse requires queued entry")
+                else .[$index]+=$event+{status:"done",execution_status:"done",reused:true} end
             elif $event.event=="bind" then
                 if .[$index].started_at==null or (same_binding(.[$index];$event)|not) then error("conflicting binding or binding without start")
                 else .[$index]+=$event end
@@ -2611,7 +2618,7 @@ queue_append_event() (
     current=$(jq -r --arg id "$entry_id" '.[]|select(.entry_id==$id)|.status' <<< "$state") || return "$EXIT_CONFIG_ERROR"
     case "$event" in
         enqueue) [[ -z "$current" ]] || return "$EXIT_BUSY_ERROR" ;;
-        start) [[ "$current" == queued ]] || return "$EXIT_BUSY_ERROR" ;;
+        start|reuse) [[ "$current" == queued ]] || return "$EXIT_BUSY_ERROR" ;;
         bind|finish|fail|wait)
             [[ "$current" == running ]] || jq -e --arg id "$entry_id" 'any(.[];.entry_id==$id and .status=="canceled" and .started_at!=null and .execution_status==null)' <<< "$state" >/dev/null || return "$EXIT_BUSY_ERROR" ;;
         cancel) [[ "$current" == queued || "$current" == running ]] || return "$EXIT_BUSY_ERROR" ;;
@@ -2624,7 +2631,7 @@ queue_append_event() (
         elif $event=="start" then {runner_id,started_at,runner_pid}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
         elif $event=="wait" then {waiting_code,waiting_since,execution}
-        elif $event=="finish" then {ok,code,exit_code,output_path,slug,finished_at,run_id,run_record_path,ledger_path,execution,stderr_sha256}
+        elif $event=="finish" or $event=="reuse" then {ok,code,exit_code,output_path,slug,finished_at,run_id,run_record_path,ledger_path,execution,stderr_sha256}
         elif $event=="fail" then {ok,code,exit_code,finished_at,run_id,run_record_path,ledger_path,execution,stderr_sha256}
         else {canceled_at,reason} end | with_entries(select(.value!=null))
     ' <<< "$payload") || return "$EXIT_CONFIG_ERROR"
@@ -2746,6 +2753,43 @@ queue_record_outcome() {
     queue_mutate "$workflow" "$event" "$id" "$payload" >/dev/null
 }
 
+# Reconcile an independent queued request only against the current successful
+# round and its private terminal record. A bare or edited answer still follows
+# the ordinary occupied-output guard. Exit 1 means no proven reusable result.
+queue_try_reuse() (
+    local workflow="$1" id="$2" round="$3" include="$4"
+    local canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    local run_id private validation output hash metadata payload remote
+    [[ -f "$canonical" && ! -L "$canonical" ]] || return 1
+    run_id=$(jq -er --arg wf "$workflow" --argjson round "$round" \
+        'select(.workflow==$wf and .round==$round and .state=="finished")|.run_id' "$canonical") || return 1
+    [[ "$run_id" =~ ^round_${round}\.[[:alnum:]]+$ ]] || return 1
+    private="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
+    [[ -f "$private" && ! -L "$private" ]] || return 1
+    acquire_lock "$workflow" "$round" || return $?
+    cmp -s "$private" "$canonical" && ledger_validate < "$private" || return 1
+    validation=$(APR_NO_LINT=0 validate_workflow_local "$workflow" "$round" "$include") || return $?
+    jq -e '.valid' <<< "$validation" >/dev/null || return 1
+    output=$(jq -r --arg round "$round" '.resolved.output_dir+"/round_"+$round+".md"' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    [[ -f "$output" && ! -L "$output" ]] && validate_output_file "$output" || return 1
+    metadata=$(document_file_metadata "$output" readme required) || return $?
+    hash=$(document_sha256_stdin < "$CONFIG_DIR/workflows/$workflow.yaml") || return "$EXIT_CONFIG_ERROR"
+    remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
+    jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" \
+        --arg config "$hash" --arg remote "$remote" --argjson metadata "$metadata" '
+        .inputs.manifest==$current.manifest and .inputs.prompt_hash==$current.prompt_hash and
+        .config.sha256==$config and .invocation.model==$current.model and
+        (.invocation.thinking_time // "")==$current.thinking_time and (.invocation.remote_host // "")==$remote and
+        .outcome.output_path==$output and .output_observation.sha256==$metadata.sha256 and .output_observation.bytes==$metadata.bytes
+    ' "$private" >/dev/null || return 1
+    payload=$(jq -c --arg ledger "$canonical" --arg private "$private" --arg stamp "$(iso_timestamp)" '
+        {ok:true,code:"ok",exit_code:0,output_path:.outcome.output_path,slug,finished_at:$stamp,run_id,
+         run_record_path:$private,ledger_path:$ledger,
+         execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]}}
+    ' "$private") || return "$EXIT_CONFIG_ERROR"
+    queue_mutate "$workflow" reuse "$id" "$payload" >/dev/null
+)
+
 queue_run_data() (
     local workflow="$1" maximum="$2" status entries entry id round include runner result=0 processed=0 failures=0 code=ok
     local launch launch_exit stderr_file observed recovery
@@ -2770,6 +2814,13 @@ queue_run_data() (
         id=$(jq -r .entry_id <<< "$entry"); round=$(jq -r .round <<< "$entry"); include=$(jq -r .include_impl <<< "$entry")
         stderr_file="$runner/$id.stderr"
         if [[ "$recovery" == false ]]; then
+            if queue_try_reuse "$workflow" "$id" "$round" "$include"; then
+                processed=$((processed+1))
+                continue
+            else
+                local reuse_status=$?
+                [[ "$reuse_status" -eq 1 ]] || return "$reuse_status"
+            fi
             queue_mutate "$workflow" start "$id" "$(jq -nc --arg runner "${runner##*/}" --arg stamp "$(iso_timestamp)" --argjson pid "${BASHPID:-$$}" \
                 '{runner_id:$runner,started_at:$stamp,runner_pid:$pid}')" >/dev/null || return $?
             # The shared robot run gates local validation before Oracle and

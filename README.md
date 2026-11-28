@@ -1259,8 +1259,13 @@ The runner waits for a validated private terminal record, not launch
 acknowledgement. Restart reconciles the same completed queue-bound run and
 checks successful output bytes against its digest without another producer.
 Unresolved started executions or altered completed output block later work
-and preserve useful files. A new request for an already occupied output fails
-before producer execution, preserving the earlier answer.
+and preserve useful files. A new request can reuse the current successful round
+offline. APR checks local lint, the selected document manifest, prompt and
+workflow hashes, model settings, remote host and the published answer's byte
+count and SHA-256 against its private terminal record. A matching request moves
+straight from queued to done with a `reuse` event, the original run ID and zero
+new attempts. An occupied output without matching evidence keeps the existing
+validation failure and preserves the answer.
 
 Queue busy waits default to `infinite`; ordinary human/robot defaults remain
 unchanged. An explicit finite `APR_BUSY_WAIT_SECONDS` exhaustion records a
