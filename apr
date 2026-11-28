@@ -2684,11 +2684,14 @@ queue_fold() {
         def same_binding($prior;$event):
             all(["run_id","run_record_path","ledger_path"][]; . as $key |
                 ($event[$key]==null or $prior[$key]==null or $event[$key]==$prior[$key]));
-        reduce .events[] as $event ([];
-            ([.[].entry_id]|index($event.entry_id)) as $index |
+        # Track each request by ID during replay; restore original enqueue
+        # order once when producing the public array.
+        [.events[] | select(.event=="enqueue").entry_id] as $fifo |
+        reduce .events[] as $event ({};
+            $event.entry_id as $index |
             if $event.event=="enqueue" then
-                if $index!=null then error("duplicate queue entry") else .+[$event+{status:"queued",run_id:null,run_record_path:null}] end
-            elif $index==null then error("queue event has no enqueue")
+                if has($index) then error("duplicate queue entry") else .[$index]=$event+{status:"queued",run_id:null,run_record_path:null} end
+            elif (has($index)|not) then error("queue event has no enqueue")
             elif $event.event=="cancel" then
                 if (.[$index].status|IN("queued","running")) then .[$index]+=$event|.[$index].status="canceled"
                 else error("cancel after terminal outcome") end
@@ -2709,7 +2712,8 @@ queue_fold() {
             elif $event.event=="fail" then
                 if .[$index].started_at==null or (same_binding(.[$index];$event)|not) then error("conflicting failure or failure without start")
                 else .[$index]+=$event|.[$index].execution_status="failed"|if .[$index].status!="canceled" then .[$index].status="failed" else . end end
-            else error("unknown queue event") end)
+            else error("unknown queue event") end) |
+        [$fifo[] as $id | .[$id]]
     '
 }
 
