@@ -3681,6 +3681,11 @@ apr_run_finish() {
         ledger_write_finish_success "$APR_RUN_OUTPUT_PATH" || return $?
         ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || return "$EXIT_CONFIG_ERROR"
         APR_RUN_ACTIVE=false
+        # The metrics index represents one canonical answer per round. A
+        # separately named rerun retains its own observation in its ledger.
+        if [[ -z "$APR_RUN_PRIOR_OUTPUT" ]]; then
+            record_completed_round_metrics || print_warning "Could not write analytics for round $APR_RUN_ROUND; its run ledger is available"
+        fi
         return 0
     fi
     [[ "$failure_exit" -ne 0 ]] || failure_exit=1
@@ -4080,7 +4085,10 @@ metrics_write_round() {
         return 1
     fi
 
-    metrics_write_file "$workflow" "$merged"
+    if ! metrics_write_file "$workflow" "$merged"; then
+        metrics_unlock "$workflow"
+        return 1
+    fi
     metrics_unlock "$workflow"
     verbose "metrics_write_round: wrote round $round_num for workflow '$workflow'"
 }
@@ -4121,7 +4129,10 @@ metrics_write_convergence() {
         return 1
     fi
 
-    metrics_write_file "$workflow" "$merged"
+    if ! metrics_write_file "$workflow" "$merged"; then
+        metrics_unlock "$workflow"
+        return 1
+    fi
     metrics_unlock "$workflow"
     verbose "metrics_write_convergence: updated convergence for workflow '$workflow'"
 }
@@ -4457,6 +4468,42 @@ collect_round_document_metrics() {
             implementation: $impl,
             output: $output
         }'
+}
+
+metrics_run_provenance() {
+    jq -c '{run_id,trust:((.trust // {}) + {ledger_schema_version:.schema_version,
+        prompt_sha256:.inputs.prompt_hash,ack_requested:.inputs.ack_requested,
+        files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes}]})}' "$1"
+}
+
+# Derive observed input statistics from the same snapshots passed to Oracle.
+# Use the configured display paths in exports, even after a source is edited.
+record_completed_round_metrics() {
+    local workflow="$APR_RUN_WORKFLOW" round="$APR_RUN_ROUND" output="$APR_RUN_OUTPUT_PATH"
+    local readme spec implementation='' docs changes record confidence provenance
+    # apr_capture_replay_bundle orders --file/path pairs as README, optional
+    # implementation, spec. These are this producer's retained inputs.
+    case "${#APR_REPLAY_FILE_ARGS[@]}" in
+        4) spec="${APR_REPLAY_FILE_ARGS[3]}" ;;
+        6) implementation="${APR_REPLAY_FILE_ARGS[3]}"; spec="${APR_REPLAY_FILE_ARGS[5]}" ;;
+        *) return 1 ;;
+    esac
+    readme="${APR_REPLAY_FILE_ARGS[1]}"
+    docs=$(collect_round_document_metrics "$workflow" "$round" "$readme" "$spec" "$implementation" "$output") || return 1
+    changes=$(calculate_round_changes "$workflow" "$round" "${output%/*}") || changes=null
+    provenance=$(metrics_run_provenance "$APR_LEDGER_RECORD") || return 1
+    record=$(jq -c --argjson docs "$docs" --argjson changes "$changes" --argjson provenance "$provenance" '
+        $provenance + {round,timestamp:.finished_at,output:$docs.output,changes_from_previous:$changes,
+        documents:(reduce .inputs.files[] as $file ($docs|del(.output);
+            if .[$file.role] != null then .[$file.role].path=$file.path else . end))}' "$APR_LEDGER_RECORD") || return 1
+    metrics_write_round "$workflow" "$round" "$record" || return 1
+    update_convergence_metrics "$workflow" || return 1
+    confidence=$(metrics_read "$workflow" | jq -r '.convergence.confidence // 0') || return 1
+    if awk -v c="$confidence" 'BEGIN {exit !(c >= 0.75)}'; then
+        print_success "Specification appears to be converging (confidence: $confidence)"
+    else
+        print_dim "Convergence confidence: $confidence"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -5606,77 +5653,6 @@ run_round() (
                 print_info "Output saved to: $output_file"
             fi
 
-            # Best-effort metrics collection (skip if output is invalid)
-            if [[ -n "$OUTPUT_VALIDATION_REASON" ]]; then
-                print_warning "Skipping metrics collection due to invalid output"
-            elif command -v jq &>/dev/null; then
-                local doc_metrics round_record
-                doc_metrics=$(collect_round_document_metrics "$workflow" "$round_num" \
-                    "$readme_path" "$spec_path" "$impl_path" "$output_file") || {
-                    print_warning "Metrics collection failed; continuing without analytics"
-                }
-
-                if [[ -n "${doc_metrics:-}" ]]; then
-                    round_record=$(jq -nc \
-                        --argjson num "$round_num" \
-                        --arg ts "$(iso_timestamp)" \
-                        --argjson docs "$doc_metrics" \
-                        '{
-                            round: $num,
-                            timestamp: $ts,
-                            documents: {
-                                readme: $docs.readme,
-                                spec: $docs.spec,
-                                implementation: $docs.implementation
-                            },
-                            output: $docs.output,
-                            changes_from_previous: null
-                        }') || {
-                        print_warning "Failed to build round metrics record"
-                    }
-
-                    if [[ -n "${round_record:-}" ]]; then
-                        local change_metrics
-                        change_metrics=$(calculate_round_changes "$workflow" "$round_num" "$output_dir") || {
-                            print_warning "Failed to calculate change metrics"
-                            change_metrics="null"
-                        }
-
-                        if [[ -n "${change_metrics:-}" ]]; then
-                            round_record=$(echo "$round_record" | jq -c --argjson changes "$change_metrics" \
-                                '.changes_from_previous = $changes') || {
-                                print_warning "Failed to attach change metrics"
-                            }
-                        fi
-
-                        if metrics_write_round "$workflow" "$round_num" "$round_record"; then
-                            verbose "Metrics written for round $round_num"
-                        else
-                            print_warning "Failed to write round metrics"
-                        fi
-
-                        if update_convergence_metrics "$workflow"; then
-                            local confidence is_high
-                            if confidence=$(metrics_read "$workflow" | jq -r '.convergence.confidence // 0' 2>/dev/null); then
-                                if command -v bc &>/dev/null; then
-                                    is_high=$(echo "$confidence >= 0.75" | bc 2>/dev/null || echo "0")
-                                    if [[ "$is_high" -eq 1 ]]; then
-                                        print_success "Specification appears to be converging (confidence: $confidence)"
-                                    else
-                                        print_dim "Convergence confidence: $confidence"
-                                    fi
-                                fi
-                            else
-                                print_warning "Failed to read convergence metrics"
-                            fi
-                        else
-                            print_warning "Failed to update convergence metrics"
-                        fi
-                    fi
-                fi
-            else
-                print_warning "jq not available; skipping metrics collection"
-            fi
         else
             apr_run_finish "$oracle_exit" || true
             if [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
@@ -6416,6 +6392,14 @@ format_changes() {
     echo "+${added}-${deleted}"
 }
 
+show_ack_warnings() {
+    local rounds
+    rounds=$(jq -r '[.rounds[] | select(.trust.ack.ack_matches_manifest == false) | (.round | tostring)] | join(", ")' <<< "$1") || return 1
+    if [[ -n "$rounds" ]]; then
+        print_warning "Missing or incorrect document acknowledgement in rounds: $rounds"
+    fi
+}
+
 show_stats_full() {
     local workflow="$1"
 
@@ -6460,6 +6444,7 @@ show_stats_full() {
 
     print_banner
     print_header "REVISION STATISTICS: $workflow"
+    show_ack_warnings "$metrics"
     echo "" >&2
     if [[ "$has_backfilled" == "true" ]]; then
         print_dim "Note: Some metrics were backfilled and may be less precise"
@@ -6647,7 +6632,7 @@ export_csv() {
     local csv_output
     csv_output=$(echo "$metrics" | jq -r '
         (.convergence.confidence // "") as $conv
-        | (["round","timestamp","output_chars","output_words","output_lines","lines_added","lines_deleted","similarity","convergence_score"] | @csv),
+        | (["round","timestamp","output_chars","output_words","output_lines","lines_added","lines_deleted","similarity","convergence_score","ack_present","ack_complete","ack_matches_manifest"] | @csv),
           (.rounds[] | [
               .round,
               .timestamp,
@@ -6657,7 +6642,7 @@ export_csv() {
               (.changes_from_previous.lines_added // ""),
               (.changes_from_previous.lines_deleted // ""),
               (.changes_from_previous.similarity_score // ""),
-              $conv
+              $conv,.trust.ack.ack_present,.trust.ack.ack_complete,.trust.ack.ack_matches_manifest
           ] | @csv)
     ')
 
@@ -6695,6 +6680,8 @@ export_markdown() {
         .rounds | sort_by(.round) | .[] |
         "### Round \(.round) - \(.timestamp // "N/A")\n" +
         "- Output: \(.output.char_count // "N/A") chars, \(.output.line_count // "N/A") lines\n" +
+        (if .trust.ack == null then "" elif .trust.ack.ack_matches_manifest then "- Document acknowledgement: matched\n"
+         elif .trust.ack.ack_present then "- Document acknowledgement: mismatch\n" else "- Document acknowledgement: missing\n" end) +
         (if .changes_from_previous == null then
             "- Changes: N/A\n- Similarity: N/A\n"
          else
@@ -7264,6 +7251,7 @@ dashboard_render() {
 
     dashboard_clear
     dashboard_render_header "$workflow"
+    show_ack_warnings "$metrics"
     dashboard_render_convergence "$metrics"
     dashboard_render_quick_stats "$metrics"
     dashboard_render_bar_chart "${DASHBOARD_ROUND_SIZES[@]}"
@@ -7396,6 +7384,26 @@ cmd_backfill() {
     fi
 }
 
+# A later attempt can own the current ledger while the original canonical
+# answer is preserved. Bind historical trust only to the matching output.
+backfill_output_provenance() {
+    local workflow="$1" round="$2" output="$3" record bound_output digest=''
+    for record in "$CONFIG_DIR/rounds/$workflow/round_$round.meta.json" \
+        "$CONFIG_DIR/runs/$workflow/round_$round".*/terminal.meta.json; do
+        [[ -f "$record" && ! -L "$record" ]] || continue
+        bound_output=$(jq -er --arg wf "$workflow" --argjson round "$round" '
+            select(.workflow==$wf and .round==$round and .state=="finished" and .output_observation.sha256) |
+            .outcome.output_path' "$record" 2>/dev/null) || continue
+        [[ "$bound_output" -ef "$output" ]] || continue
+        [[ -n "$digest" ]] || digest=$(document_sha256_stdin < "$output") || return 1
+        jq -e --arg digest "$digest" '.output_observation.sha256==$digest' "$record" >/dev/null || continue
+        ledger_validate < "$record" || continue
+        metrics_run_provenance "$record"
+        return $?
+    done
+    printf '{}\n'
+}
+
 backfill_workflow() {
     local workflow="$1"
     local force="$2"
@@ -7483,13 +7491,15 @@ backfill_workflow() {
             change_metrics=$(calculate_change_metrics "$prev_output" "$round_file") || change_metrics="null"
         fi
 
-        local round_record
+        local round_record provenance
+        provenance=$(backfill_output_provenance "$workflow" "$round_num" "$round_file") || return 1
         round_record=$(jq -nc \
             --argjson round "$round_num" \
             --arg timestamp "$timestamp" \
             --argjson output "$output_metrics" \
             --argjson changes "$change_metrics" \
-            '{
+            --argjson provenance "$provenance" \
+            '$provenance + {
                 round: $round,
                 timestamp: $timestamp,
                 documents: null,
@@ -8021,6 +8031,7 @@ robot_run() (
         robot_fail "$([[ "$begin_result" -eq 12 ]] && printf busy || printf config_error)" '{"kind":"ledger_start"}' "Cannot acquire run-record ownership"
         return $?
     fi
+    output_file="$APR_RUN_OUTPUT_PATH"
 
     # Build file arguments
     local file_args=(--file "$readme_path")

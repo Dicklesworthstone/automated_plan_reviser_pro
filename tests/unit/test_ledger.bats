@@ -604,6 +604,7 @@ EOF
     local output ledger=.apr/rounds/default/round_1.meta.json id
     output=$(jq -r .outcome.output_path "$ledger")
     [[ "$output" != .apr/rounds/default/round_1.md ]]
+    [[ "$CAPTURED_STDERR" == *"Output saved to: $output"* ]]
     validate_output_file "$output"
     id=$(jq -r .run_id "$ledger")
     cmp "$ledger" ".apr/runs/default/$id/terminal.meta.json"
@@ -747,4 +748,35 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"Review acknowledgement is missing"* ]]
     jq -e '.state=="finished" and .inputs.ack_requested and .trust.ack ==
         {ack_present:false,ack_complete:false,ack_matches_manifest:false}' .apr/rounds/default/round_1.meta.json
+    local metrics=.apr/analytics/default/metrics.json
+    jq -e '.rounds[0] | .trust.prompt_sha256 != null and .trust.ack.ack_present==false and .trust.ack_requested and (.trust.files|length==2)' "$metrics"
+    capture_streams bash "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"incorrect document acknowledgement in rounds: 1"* ]]
+    capture_streams bash "$APR_SCRIPT" stats --export csv
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *",false,false,false"* ]]
+    capture_streams bash "$APR_SCRIPT" stats --export md
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *"Document acknowledgement: missing"* ]]
+}
+
+@test "manifest ACK: robot metrics survive backfill only while the answer matches the finished run" {
+    runtime_cli_fixture ack
+    export APR_REQUIRE_ACK=1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { echo "$CAPTURED_STDOUT $CAPTURED_STDERR"; return 1; }
+    local metrics=.apr/analytics/default/metrics.json id i
+    id=$(jq -er '.data.run_id' <<< "$CAPTURED_STDOUT")
+    for ((i=0; i<150; i++)); do
+        if [[ -s "$metrics" ]] && jq -e --arg id "$id" '.rounds[0].run_id==$id' "$metrics" >/dev/null; then break; fi
+        sleep .1
+    done
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$id" '.data.rounds[0] | .run_id==$id and .trust.ack.ack_matches_manifest and .documents.implementation==null' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$id" '.rounds[0] | .run_id==$id and .trust.ack.ack_matches_manifest and .backfilled' "$metrics"
+    printf 'Changed canonical output.\n' >> .apr/rounds/default/round_1.md
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.rounds[0] | .backfilled and .trust==null and .run_id==null' "$metrics"
 }

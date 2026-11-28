@@ -1012,6 +1012,13 @@ mismatched acknowledgement warns and preserves the review. A matching block
 shows that the answer repeated the expected metadata. This policy is opt-in
 and applies to human and robot runs.
 
+`apr stats` and the dashboard list the rounds with missing or incorrect
+acknowledgements. `apr robot stats` and JSON exports include each canonical
+answer's run ID, input digests, prompt hash, and acknowledgement result.
+CSV and Markdown exports also include the acknowledgement result. Detached
+runs write analytics when they finish. Backfill restores trust fields when a
+finished ledger matches the historical output file and its digest.
+
 ### Run Ledger Contract
 
 The ledger contract is version `1.0.0`. Its canonical path is
