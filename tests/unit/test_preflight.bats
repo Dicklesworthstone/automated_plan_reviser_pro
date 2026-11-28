@@ -78,6 +78,7 @@ printf '%s\n' "$count" > "$APR_FIXTURE_COUNT"
 case "$APR_FIXTURE_MODE" in
     busy) printf '%s\n' 'ERROR: busy: another review is active' >&2; exit 1 ;;
     browser_busy) printf '%s\n' 'User error (browser-automation): busy' >&2; exit 7 ;;
+    queue_full) printf '%s\n' 'User error (browser-automation): queue_full' >&2; exit 7 ;;
     busy_for|busy_hanging_status)
         if [[ "$count" -le "${APR_FIXTURE_BUSY_RESPONSES:-4}" ]]; then
             printf '%s\n' 'ERROR: busy: another review is active' >&2
@@ -580,7 +581,7 @@ assert_json_array_contains() {
 @test "Oracle busy classifier accepts explicit failing stderr signatures only" {
     local diagnostic="$TEST_DIR/diagnostic"
     local text
-    for text in 'ERROR: busy' ' ERROR: busy: another review is active' 'User error (browser-automation): busy' 'error: BUSY' $'\033[31mERROR: busy\033[0m'; do
+    for text in 'ERROR: busy' ' ERROR: busy: another review is active' 'User error (browser-automation): busy' 'error: BUSY' $'\033[31mERROR: busy\033[0m' 'ERROR: queue_full' 'User error (browser-automation): queue_full'; do
         printf '%s\n' "$text" > "$diagnostic"
         run oracle_failure_kind 1 "$diagnostic"
         [[ "$status" -eq 0 && "$output" == busy ]]
@@ -592,13 +593,24 @@ assert_json_array_contains() {
 @test "Oracle busy classifier rejects unrelated errors and word-boundary near misses" {
     local diagnostic="$TEST_DIR/diagnostic"
     local text
-    for text in 'ERROR: device or resource busy' 'ERROR: busybox missing' 'ERROR: business rule failed' 'User error (browser-automation): business failure' 'A document quotes ERROR: busy' 'ERROR: authentication failed' 'ERROR: busy_retry_unavailable'; do
+    for text in 'ERROR: device or resource busy' 'ERROR: busybox missing' 'ERROR: business rule failed' 'User error (browser-automation): business failure' 'A document quotes ERROR: busy' 'ERROR: authentication failed' 'ERROR: busy_retry_unavailable' 'ERROR: queue_fullness' 'A document quotes ERROR: queue_full'; do
         printf '%s\n' "$text" > "$diagnostic"
         run oracle_failure_kind 12 "$diagnostic"
         [[ "$status" -eq 0 && "$output" == oracle_error ]]
     done
     run oracle_failure_kind 1 "$TEST_DIR/missing"
     [[ "$status" -eq 0 && "$output" == oracle_error ]]
+}
+
+@test "robot run reports remote queue saturation as busy and identifies the server" {
+    create_docs
+    write_workflow_config "$TEST_PROJECT/README.md" "$TEST_PROJECT/SPEC.md"
+    create_oracle_failure_fixture queue_full
+    export APR_MAX_RETRIES=1 APR_INITIAL_BACKOFF=0 ORACLE_REMOTE_HOST='review.local:9333'
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.code=="busy" and .data.busy and .data.oracle_exit==7 and
+        .data.remote_host=="review.local:9333" and .data.retry_after_ms==null' <<< "$CAPTURED_STDOUT"
 }
 
 @test "Oracle success preserves exact stdout stderr and one real process invocation" {

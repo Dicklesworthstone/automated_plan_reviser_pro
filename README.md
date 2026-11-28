@@ -906,7 +906,9 @@ export APR_INITIAL_BACKOFF=15
 The exponential backoff (multiplier of 3) prevents hammering the service while giving transient issues time to resolve.
 
 APR recognizes Oracle's failing stderr diagnostics `ERROR: busy` and
-`User error (browser-automation): busy` as single-flight contention. Foreground
+`User error (browser-automation): busy` as single-flight contention. Hosts
+with queued admission can return `queue_full` when every slot in their queue
+is occupied. APR applies the same bounded busy policy to that response. Foreground
 runs that exhaust their busy budget return exit 12 with `APR_ERROR_CODE=busy`;
 a robot worker that exhausts its configured policy before the launch check
 returns the JSON `busy` code with `data.busy: true` and `data.policy`. A worker still

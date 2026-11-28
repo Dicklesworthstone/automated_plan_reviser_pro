@@ -1009,6 +1009,9 @@ doctor_remote_checks() {
         401|403)
             doctor_check remote error config_error "Oracle remote rejected the token (HTTP $http)" "Match ORACLE_REMOTE_TOKEN to the running server token"
             return ;;
+        404|405)
+            doctor_check remote error config_error "Remote endpoint does not expose Oracle /health (HTTP $http)" "Verify the port and upgrade oracle serve on the remote host"
+            return ;;
         *)
             doctor_check remote error network_error "Remote /health returned HTTP $http" "Verify the port and upgrade oracle serve if it lacks /health"
             return ;;
@@ -1388,7 +1391,7 @@ oracle_failure_kind() {
         printf '%s\n' "ok"
     elif [[ -r "$stderr_file" ]] &&
         LC_ALL=C sed -E $'s/\033\\[[0-9;]*m//g' "$stderr_file" |
-        LC_ALL=C grep -Ei '^[[:space:]]*(ERROR:[[:space:]]*busy|User error[[:space:]]*\(browser-automation\):[[:space:]]*busy)([[:space:]:;.,()]|$)' >/dev/null; then
+        LC_ALL=C grep -Ei '^[[:space:]]*(ERROR:|User error[[:space:]]*\(browser-automation\):)[[:space:]]*(busy|queue_full)([[:space:]:;.,()]|$)' >/dev/null; then
         printf '%s\n' "busy"
     else
         printf '%s\n' "oracle_error"
@@ -8132,7 +8135,9 @@ robot_run() (
             launch_status="completed"
         elif [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
             robot_fail "busy" "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
-                '{reason:"oracle_busy", busy:true, policy:$policy, log_file:$log, oracle_exit:($exit | tonumber)}')" \
+                --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
+                '{reason:"oracle_busy", busy:true, policy:$policy, remote_host:($remote|select(length>0) // null),
+                  retry_after_ms:null, log_file:$log, oracle_exit:($exit | tonumber)}')" \
                 "Oracle is busy; retry when the active review completes"
             return $?
         elif [[ "$result_exit" -eq 12 && -r "$APR_LEDGER_DIR/terminal.meta.json" ]] &&
