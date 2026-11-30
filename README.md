@@ -1091,6 +1091,17 @@ Every directive requires a readable regular text file. Missing, unreadable,
 binary or invalid UTF-8 inputs fail before Oracle starts. `EXCERPT` bounds the
 amount of context included; APR does not silently trim an oversized inclusion.
 
+The complete assembled prompt has a local budget of **120,000 bytes** by default.
+Set `APR_MAX_PROMPT_BYTES` to a positive decimal byte count of at most nine digits
+to change it. This counts the manifest and expanded instructions in the final
+`-p` argument; separately attached document bytes are not included. Lint's
+`resolved` object and robot render's `data` object report `prompt_bytes` and
+`max_prompt_bytes`. Oversized prompts fail local validation before provider
+discovery. Use `EXCERPT` or shorten the instructions to reduce them. APR does not
+automatically trim content, and this local budget does not guarantee acceptance
+by every provider or operating system. The existing explicit `--no-lint` policy
+bypass also bypasses this budget.
+
 Expansion is a single pass over authored template text. Included contents are
 never interpreted as more directives. An unknown or malformed directive, a
 reserved `[[APR:` token left in the final prompt, or a directive used while the

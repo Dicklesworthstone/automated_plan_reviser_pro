@@ -626,6 +626,59 @@ EOF
     [[ ! -e .apr/rounds/default/round_1.md && $(cat "$APR_CLI_COUNT") -eq 1 ]]
 }
 
+@test "ledger recovery: queue and round ownership survive producer exit until harvest publication" {
+    runtime_cli_fixture harvest_success
+    export APR_CLI_HARVEST_RELEASE_FILE="$TEST_DIR/release-queue-harvest"
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    (
+        queue_exit=0
+        bash "$APR_SCRIPT" robot queue run --once --compact > "$TEST_DIR/queue-harvest.json" 2> "$TEST_DIR/queue-harvest.err" || queue_exit=$?
+        printf '%s\n' "$queue_exit" > "$TEST_DIR/queue-harvest.exit"
+    ) 3>&- &
+    local runner=$! count ledger=.apr/rounds/default/round_1.meta.json id attempt result_files
+    for count in {1..150}; do
+        [[ ! -f "$APR_CLI_COUNT.harvesting" && ! -f "$TEST_DIR/queue-harvest.exit" ]] || break
+        sleep 0.05
+    done
+    [[ -f "$APR_CLI_COUNT.harvesting" ]]
+    id=$(jq -r .run_id "$ledger")
+    result_files=(.apr/logs/*.result.*)
+    [[ ${#result_files[@]} -eq 1 && $(cat "${result_files[0]}") == $'0\nok' ]]
+    jq -e '.state=="started" and .outcome.ok==null' "$ledger"
+    [[ ! -e ".apr/runs/default/$id/terminal.meta.json" && ! -e .apr/rounds/default/round_1.md ]]
+
+    # Both contenders arrive after the producer has exited successfully, while
+    # recovery still owns the paid review and must not admit another producer.
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash -c 'source "$1"; acquire_lock default 1' _ "$TEST_DIR/apr_functions.bash"
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot queue status --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.counts.running==1 and .data.counts.done==0 and .data.counts.failed==0' <<< "$CAPTURED_STDOUT"
+    [[ $(jq -r .run_id "$ledger") == "$id" && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    [[ ! -f "$TEST_DIR/queue-harvest.exit" && ! -e ".apr/runs/default/$id/terminal.meta.json" ]]
+
+    touch "$APR_CLI_HARVEST_RELEASE_FILE"
+    wait "$runner"
+    [[ $(cat "$TEST_DIR/queue-harvest.exit") -eq 0 ]]
+    jq -e --arg id "$id" '.ok and .data.processed==1 and .data.counts.done==1 and
+        .data.counts.failed==0 and .data.entries[0].run_id==$id' "$TEST_DIR/queue-harvest.json"
+    ledger_validate < "$ledger"
+    jq -e '.state=="finished" and .execution.attempts_count==1 and .recovery.status=="recovered" and
+        .recovery.output_sha256==.output_observation.sha256' "$ledger"
+    attempt=$(jq -r .recovery.attempt_path "$ledger")
+    [[ $(cat ".apr/runs/default/$id/output.md") == 'Incomplete response.' ]]
+    cmp "$attempt/output.md" .apr/rounds/default/round_1.md
+    cmp "$ledger" ".apr/runs/default/$id/terminal.meta.json"
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
 @test "ledger integration: robot completed result and terminal record agree on owned output and run identity" {
     runtime_cli_fixture
     capture_streams bash "$APR_SCRIPT" robot run 1 --compact

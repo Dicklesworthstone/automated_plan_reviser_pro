@@ -2852,6 +2852,7 @@ validate_workflow_local() {
     local workflow="$1" round="${2-1}" requested="${3:-false}"
     local VALIDATION_ERRORS='[]' VALIDATION_WARNINGS='[]' resolved='{}' policy_warnings='[]' policy_overrides='[]'
     local config="$CONFIG_DIR/workflows/$workflow.yaml" code=ok
+    local max_prompt_bytes="${APR_MAX_PROMPT_BYTES-120000}" prompt_bytes=null
     if ! is_valid_workflow_name "$workflow"; then
         validation_add_finding error usage_error "Invalid workflow name" "Use letters, digits, dots, hyphens and underscores" "" workflow
     fi
@@ -2865,6 +2866,11 @@ validate_workflow_local() {
     fi
     if [[ "$requested" != true && "$requested" != false ]]; then
         validation_add_finding error usage_error "Implementation selection must be boolean" "Use --include-impl to select it" "" include_impl
+    fi
+    if [[ ! "$max_prompt_bytes" =~ ^[0-9]{1,9}$ ]] || ((10#$max_prompt_bytes == 0)); then
+        validation_add_finding error config_error "APR_MAX_PROMPT_BYTES must be a positive decimal integer of at most nine digits" "Unset APR_MAX_PROMPT_BYTES to use 120000 bytes, or set it to a positive byte count" "" APR_MAX_PROMPT_BYTES
+    else
+        max_prompt_bytes=$((10#$max_prompt_bytes))
     fi
     if [[ "$VALIDATION_ERRORS" == '[]' ]]; then
         while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
@@ -2995,6 +3001,16 @@ validate_workflow_local() {
                     elif ! prompt_quality_check "$prompt" "$config" "assembled prompt"; then
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON (assembled prompt)" "Remove unexpanded placeholders" "$config" prompt
                     fi
+                    if [[ "$template_result" -eq 0 && -n "$prompt" ]]; then
+                        # Count the exact final -p bytes, including UTF-8 and trailing
+                        # newlines. Attached document bytes remain in the manifest.
+                        prompt_bytes=$(printf '%s' "$prompt" | LC_ALL=C wc -c) || return "$EXIT_CONFIG_ERROR"
+                        prompt_bytes="${prompt_bytes//[[:space:]]/}"
+                        if ((prompt_bytes > max_prompt_bytes)); then
+                            validation_add_finding error validation_failed "Assembled prompt is ${prompt_bytes} bytes, exceeding the ${max_prompt_bytes}-byte APR prompt budget" "Shorten the template or use EXCERPT for large FILE includes; intentionally override with APR_MAX_PROMPT_BYTES" "$config" prompt \
+                                "$(jq -nc --argjson bytes "$prompt_bytes" --argjson limit "$max_prompt_bytes" '{kind:"prompt_budget",prompt_bytes:$bytes,max_prompt_bytes:$limit}')"
+                        fi
+                    fi
                 fi
                 local prompt_hash='' template_source slug output_path=''
                 [[ -z "$prompt" ]] || prompt_hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
@@ -3005,10 +3021,11 @@ validate_workflow_local() {
                     --arg readme "$readme" --arg spec "$spec" --arg impl "$impl" --arg model "$model" --arg thinking "$thinking" --arg output "$output" \
                     --arg template "$template_source" --arg slug "$slug" --arg output_path "$output_path" --arg directives "$directives" \
                     --argjson requested "$requested" --argjson effective "$effective" --arg reason "$reason" --argjson manifest "$manifest" --arg hash "$prompt_hash" --arg cadence "$raw_cadence" \
+                    --argjson prompt_bytes "$prompt_bytes" --argjson max_prompt_bytes "$max_prompt_bytes" \
                     '{workflow:$workflow,round:$round,config_path:$config,readme_path:$readme,spec_path:$spec,implementation_path:$impl,model:$model,thinking_time:$thinking,
                       engine:"browser",template_source:$template,template_directives:($directives=="true"),slug:$slug,output_path:$output_path,
                       output_dir:$output,impl_every_n:$cadence,include_impl_requested:$requested,include_impl_effective:$effective,impl_reason:$reason,manifest:$manifest,
-                      prompt_hash:(if $hash=="" then null else $hash end)}') || return "$EXIT_CONFIG_ERROR"
+                      prompt_hash:(if $hash=="" then null else $hash end),prompt_bytes:$prompt_bytes,max_prompt_bytes:$max_prompt_bytes}') || return "$EXIT_CONFIG_ERROR"
                 if ((10#$round > 1)) && [[ -n "$output" ]]; then
                     local previous=$((10#$round-1)) previous_file
                     previous_file=$(round_output_path "$output" "$previous")
@@ -8719,7 +8736,7 @@ robot_render() {
     data=$(jq -c --rawfile prompt <(printf '%s' "$prompt") '
         . as $validation | .resolved |
         {workflow,round,include_impl_requested,include_impl_effective,template_directives,manifest,
-         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,warnings:$validation.warnings}
+         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,prompt_bytes,max_prompt_bytes,warnings:$validation.warnings}
     ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
     robot_json true ok "$data"
 }
