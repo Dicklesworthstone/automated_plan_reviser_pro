@@ -1385,6 +1385,57 @@ local producer inputs, including binary bytes and trailing newlines, rather
 than promising identical future model responses, browser/model ACK, authenticated
 custody against an owner rewriting hashes, or power-loss durability.
 
+### Private Diagnostic Bundles
+
+Export the retained evidence for one exact run without contacting Oracle:
+
+```bash
+apr bundle run:default:round_5.ABC123
+apr bundle run:default:round_5.ABC123 --json
+apr robot bundle run:default:round_5.ABC123 --compact
+```
+
+Use the actual `attach_target` returned by the run. APR writes a private directory
+under `.apr/bundles/<workflow>/<run_id>/<ledger-sha256>/`, builds it away
+from the published path, and publishes it only after checking every file.
+Repeated requests verify and reuse that snapshot; later ledger versions receive
+different directories. A snapshot of an active run remains a snapshot of that
+moment. Use `apr run-status` to query its current state.
+
+Each bundle contains the manifest, applied configuration, sanitized Oracle
+arguments, a ledger projection, outcome/timing/counter metadata, a log inventory,
+and a `bundle.json` index of payload byte counts and SHA-256 values. When
+`input_snapshot` is `complete`, it also includes the exact verified retained
+`prompt.txt` and selected document bytes under `documents/`. The original
+paths and any input transformations remain in `inputs.meta.json`.
+Unavailable or altered retained inputs produce a clearly marked metadata-only
+bundle; APR never substitutes today's project files.
+
+Logs come only from APR's own known capture files. `stderr.log` contains
+bounded diagnostic excerpts and `combined.log` contains retained robot output
+when available. Foreground stdout was not retained, so `stdout.log` is empty
+and the inventory states that limitation. Excerpts remove recognized credential
+lines and private-key blocks before keeping the final 64 lines per capture
+(up to 1,000 bytes per line). No environment dump, browser cookie files, or
+Oracle internal session files are copied.
+
+**Keep these bundles private.** Prompt and document bytes are intentionally
+exact, and other project secrets may appear in inputs or logs. Log filtering
+is best effort; inspect every file before sharing. Bundles provide local
+integrity checks, not authenticated evidence of browser delivery.
+
+To request a diagnostic snapshot when a retained run fails:
+
+```bash
+APR_BUNDLE_ON_FAIL=1 apr run 5 --wait
+APR_BUNDLE_ON_FAIL=1 apr robot run 5 --compact
+```
+
+The failure hook runs after APR retains the failure record and prints the bundle
+path to stderr. If capture fails, APR keeps the original run outcome and evidence.
+Successful runs do not create automatic bundles. Failures that occur before a
+usable run record exists may have no exportable diagnostic snapshot.
+
 ### Verified Resume and Reruns
 
 Use `--resume` when restarting an interrupted command or requesting a round

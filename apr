@@ -4774,6 +4774,316 @@ cmd_replay() {
     fi
 }
 
+# Export only APR-owned diagnostic streams. Redact complete credential-bearing
+# lines before taking a bounded excerpt; never parse browser/session files.
+# Retained prompt/documents are deliberately exact and are not secret-scanned.
+apr_bundle_log_excerpt() {
+    LC_ALL=C awk '
+        BEGIN {
+            limit=64; width=1000
+            names[1]="ORACLE_REMOTE_TOKEN"; names[2]="OPENAI_API_KEY"
+            names[3]="ANTHROPIC_API_KEY"; names[4]="GH_TOKEN"; names[5]="GITHUB_TOKEN"
+        }
+        {
+            line=$0
+            gsub(/\033\[[0-9;]*[[:alpha:]]/, "", line)
+            if (line ~ /-----BEGIN .*PRIVATE KEY-----/) {
+                private_key=1; line="[redacted private key block]"
+            } else if (private_key) {
+                if (line ~ /-----END .*PRIVATE KEY-----/) private_key=0
+                next
+            }
+            lower=tolower(line); sensitive=0
+            for (key in names) {
+                token=ENVIRON[names[key]]
+                if (length(token)>0 && index(line,token)>0) sensitive=1
+            }
+            if (lower ~ /authorization[[:space:]]*[:=]|bearer[[:space:]]+|(^|[^a-z])(cookie|set-cookie)[[:space:]]*[:=]/ ||
+                lower ~ /(remote[-_]?token|api[-_]?key|access[-_]?token|password|secret)[^a-z0-9]*[:=]/ ||
+                lower ~ /--(remote-token|api-key|access-token|password|secret)([[:space:]=]|$)/ ||
+                line ~ /(ghp_|gho_|ghu_|ghs_|github_pat_|xox[baprs]-|sk-)[A-Za-z0-9_-]{12,}/ ||
+                line ~ /(AKIA|ASIA)[A-Z0-9]{16}/ ||
+                lower ~ /https?:\/\/[^[:space:]\/]+@/) sensitive=1
+            if (sensitive) line="[redacted credential-bearing diagnostic]"
+            if (length(line)>width) line=substr(line,1,width) " [line truncated]"
+            lines[count%limit]=line; count++
+        }
+        END {
+            if (count>limit) print "[earlier diagnostic lines omitted]"
+            start=(count>limit ? count-limit : 0)
+            for (index_line=start; index_line<count; index_line++) print lines[index_line%limit]
+        }
+    '
+}
+
+apr_bundle_file_entry() {
+    local root="$1" path="$2" observation
+    [[ -f "$root/$path" && -r "$root/$path" ]] && metrics_execution_path_safe "$root/$path" || return "$EXIT_CONFIG_ERROR"
+    observation=$(apr_observe_stream "$root/$path") || return $?
+    jq -c --arg path "$path" '.+{path:$path}' <<< "$observation"
+}
+
+# Every published file must be listed, and every listed file must still match.
+# Unknown/symlinked entries are refused rather than silently included in a
+# directory an operator might later share.
+apr_bundle_verify() (
+    local root="$1" reference="$2" record_hash="$3" descriptor entry path row observed actual='[]' expected
+    [[ -d "$root" && -f "$root/bundle.json" ]] && metrics_execution_path_safe "$root/bundle.json" || return "$EXIT_CONFIG_ERROR"
+    descriptor=$(jq -sce --arg reference "$reference" --arg hash "$record_hash" '
+        select(length==1)|.[0]|
+        select(.schema_version=="1.0.0" and .reference==$reference and .record_sha256==$hash and
+          (.created_at|type=="string") and (.input_snapshot|IN("complete","unavailable","unverified")) and
+          (.files|type=="array" and length>0) and
+          ([.files[].path]|unique|length)==(.files|length) and
+          all(.files[];(.path|type=="string" and
+              test("^(prompt[.]txt|manifest[.]json|config[.]resolved[.]json|oracle[.]args[.]json|result[.]meta[.]json|ledger[.]meta[.]json|inputs[.]meta[.]json|logs[.]meta[.]json|stderr[.]log|stdout[.]log|combined[.]log|README[.]txt|documents/(readme|spec|implementation))$")) and
+            (.sha256|type=="string" and test("^[a-f0-9]{64}$")) and
+            (.bytes|type=="number" and .>=0 and floor==.)) and
+          ((["manifest.json","config.resolved.json","oracle.args.json","result.meta.json","ledger.meta.json",
+             "inputs.meta.json","logs.meta.json","stderr.log","stdout.log","combined.log","README.txt"] - [.files[].path])|length)==0 and
+          (if .input_snapshot=="complete" then
+              ((["prompt.txt","documents/readme","documents/spec"] - [.files[].path])|length)==0
+           else all(.files[];.path!="prompt.txt" and (.path|startswith("documents/")|not)) end))
+    ' "$root/bundle.json") || return "$EXIT_CONFIG_ERROR"
+    shopt -s nullglob dotglob
+    for entry in "$root"/* "$root"/documents/*; do
+        [[ ! -L "$entry" ]] || return "$EXIT_CONFIG_ERROR"
+        path="${entry#"$root"/}"
+        if [[ -d "$entry" ]]; then
+            [[ "$path" == documents ]] || return "$EXIT_CONFIG_ERROR"
+            continue
+        fi
+        [[ -f "$entry" && -r "$entry" ]] || return "$EXIT_CONFIG_ERROR"
+        actual=$(jq -nc --argjson actual "$actual" --arg path "$path" '$actual+[$path]') || return "$EXIT_CONFIG_ERROR"
+    done
+    expected=$(jq -c '[.files[].path]+["bundle.json"]|sort' <<< "$descriptor") || return "$EXIT_CONFIG_ERROR"
+    [[ $(jq -c 'sort' <<< "$actual") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    while IFS= read -r row; do
+        path=$(jq -r .path <<< "$row") || return "$EXIT_CONFIG_ERROR"
+        observed=$(apr_bundle_file_entry "$root" "$path") || return $?
+        jq -ne --argjson expected "$row" --argjson actual "$observed" '$expected==$actual' >/dev/null || return "$EXIT_CONFIG_ERROR"
+    done < <(jq -c '.files[]' <<< "$descriptor")
+)
+
+apr_bundle_result() {
+    local root="$1" reused="$2"
+    jq -c --arg path "$root" --argjson reused "$reused" '
+        {schema_version,reference,workflow,round,run_id,record_sha256,created_at,
+         record_state,input_snapshot,path:$path,reused:$reused,private:true,
+         file_count:(.files|length),files:.files}
+    ' "$root/bundle.json"
+}
+
+apr_bundle_create() (
+    local reference="$1" status_data result=0 record_source observation record record_hash workflow run_id round
+    local parent destination stage replay='' replay_result=0 input_snapshot=unavailable
+    local invocation args=() argument row path role files='[]' logs='[]' log_source stream label excerpt source_paths=() streams=()
+    local required=(manifest.json config.resolved.json oracle.args.json result.meta.json ledger.meta.json
+        inputs.meta.json logs.meta.json stderr.log stdout.log combined.log README.txt)
+    umask 077
+    status_data=$(apr_run_status_data "$reference") || result=$?
+    # A corrupt/missing successful answer is itself useful diagnostic context.
+    # All other lookup errors still refuse an ambiguous or unsafe run.
+    if [[ "$result" -ne 0 ]] && ! { [[ "$result" -eq "$EXIT_CONFIG_ERROR" ]] &&
+        jq -e '.status=="output_unverified"' <<< "$status_data" >/dev/null 2>&1; }; then
+        return "$result"
+    fi
+    record_source=$(jq -er .record_path <<< "$status_data") || return "$EXIT_CONFIG_ERROR"
+    observation=$(apr_observe_stream "$record_source" true) || return $?
+    record_hash=$(jq -r .sha256 <<< "$observation") || return "$EXIT_CONFIG_ERROR"
+    record=$(jq -r .base64 <<< "$observation" | base64 --decode) || return "$EXIT_CONFIG_ERROR"
+    ledger_validate <<< "$record" || return "$EXIT_CONFIG_ERROR"
+    jq -e --argjson status "$status_data" '
+        .workflow==$status.workflow and .run_id==$status.run_id and .round==$status.round and
+        .state==$status.state and .inputs.status==$status.input_status and
+        .outcome==$status.outcome and
+        (.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons})==$status.execution
+    ' <<< "$record" >/dev/null || return "$EXIT_BUSY_ERROR"
+    workflow=$(jq -r .workflow <<< "$record"); run_id=$(jq -r .run_id <<< "$record"); round=$(jq -r .round <<< "$record")
+    parent="$CONFIG_DIR/bundles/$workflow/$run_id"
+    destination="$parent/$record_hash"
+    metrics_execution_path_safe "$parent/.bundle.lock" || return "$EXIT_CONFIG_ERROR"
+    mkdir -p "$parent" || return "$EXIT_CONFIG_ERROR"
+    [[ -d "$parent" && ! -L "$parent" && ! -L "$parent/.bundle.lock" ]] || return "$EXIT_CONFIG_ERROR"
+    exec 7>>"$parent/.bundle.lock" || return "$EXIT_CONFIG_ERROR"
+    apr_kernel_lock 7 || return $?
+    if [[ -e "$destination" || -L "$destination" ]]; then
+        apr_bundle_verify "$destination" "$reference" "$record_hash" || return $?
+        apr_bundle_result "$destination" true
+        return $?
+    fi
+    stage=$(mktemp -d "$parent/.bundle.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+
+    if jq -e '.inputs.status=="complete"' <<< "$record" >/dev/null; then
+        replay=$(apr_replay_data "$record_source" true) || replay_result=$?
+        if [[ "$replay_result" -eq 0 ]] && printf '%s' "$replay" | jq -e --argjson record "$record" '
+            .run_id==$record.run_id and .workflow==$record.workflow and .round==$record.round and
+            .manifest==$record.inputs.manifest and .prompt.sha256==$record.inputs.prompt_hash
+        ' >/dev/null; then
+            input_snapshot=complete
+            printf '%s' "$replay" | jq -c 'del(.prompt.base64)|.files|=map(del(.base64))' > "$stage/inputs.meta.json" || return "$EXIT_CONFIG_ERROR"
+            printf '%s' "$replay" | jq -j .prompt.base64 | base64 --decode > "$stage/prompt.txt" || return "$EXIT_CONFIG_ERROR"
+            printf '%s' "$replay" | jq -c .resolved_config > "$stage/config.resolved.json" || return "$EXIT_CONFIG_ERROR"
+            mkdir "$stage/documents" || return "$EXIT_CONFIG_ERROR"
+            required+=(prompt.txt)
+            for role in readme spec implementation; do
+                if printf '%s' "$replay" | jq -e --arg role "$role" 'any(.files[];.role==$role)' >/dev/null; then
+                    printf '%s' "$replay" | jq -jr --arg role "$role" '.files[]|select(.role==$role)|.base64' |
+                        base64 --decode > "$stage/documents/$role" || return "$EXIT_CONFIG_ERROR"
+                    required+=("documents/$role")
+                fi
+            done
+        else
+            input_snapshot=unverified
+        fi
+    fi
+    if [[ "$input_snapshot" != complete ]]; then
+        jq -c --arg state "$input_snapshot" '
+            {status:$state,reason:"No verified retained input export is available; current project files were not read",
+             manifest:.inputs.manifest,prompt_hash:.inputs.prompt_hash,replay:(.replay // null)}
+        ' <<< "$record" > "$stage/inputs.meta.json" || return "$EXIT_CONFIG_ERROR"
+        printf 'null\n' > "$stage/config.resolved.json" || return "$EXIT_CONFIG_ERROR"
+    fi
+
+    jq -e 'all(.invocation.oracle_args[];contains("\u0000")|not)' <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    while IFS= read -r -d '' argument; do args+=("$argument"); done < <(jq -j '.invocation.oracle_args[]|.,"\u0000"' <<< "$record")
+    invocation=$(ledger_redact_args "${args[@]}") || return $?
+    jq -c --argjson sanitized "$invocation" '
+        .invocation|{engine,model,thinking_time,remote_host,remote_pool}+ $sanitized
+    ' <<< "$record" > "$stage/oracle.args.json" || return "$EXIT_CONFIG_ERROR"
+    jq -c .inputs.manifest <<< "$record" > "$stage/manifest.json" || return "$EXIT_CONFIG_ERROR"
+    jq -c --slurpfile invocation "$stage/oracle.args.json" '
+        {schema_version,workflow,round,run_id,slug,state,started_at,started_epoch_s,finished_at,duration_ms,owner_pid,
+         config,inputs,execution,outcome,output_observation,oracle_failure_kind,queue_entry_id,replay,
+         validation,trust,invocation:$invocation[0]}
+    ' <<< "$record" > "$stage/ledger.meta.json" || return "$EXIT_CONFIG_ERROR"
+    jq -c --arg hash "$record_hash" --arg snapshot "$input_snapshot" '
+        .+{record_sha256:$hash,input_snapshot:$snapshot,
+           diagnostic_note:"This is a retained local snapshot; consult run-status for the current run state"}
+    ' <<< "$status_data" > "$stage/result.meta.json" || return "$EXIT_CONFIG_ERROR"
+
+    : > "$stage/stderr.log"; : > "$stage/stdout.log"; : > "$stage/combined.log"
+    # Generated capture names only. Do not recursively copy the run directory,
+    # Oracle home, cookies, raw workflow configuration, or environment variables.
+    shopt -s nullglob
+    local run_directory="$CONFIG_DIR/runs/$workflow/$run_id" candidate suffix
+    for candidate in "$run_directory"/apr-oracle-stderr.*; do
+        suffix="${candidate##*.}"
+        [[ "$suffix" =~ ^[A-Za-z0-9]{6}$ ]] || continue
+        source_paths+=("$candidate"); streams+=(stderr)
+    done
+    for candidate in "$CONFIG_DIR/logs/oracle_$run_id.log."*; do
+        suffix="${candidate##*.}"
+        [[ "$suffix" =~ ^[A-Za-z0-9]{6}$ ]] || continue
+        source_paths+=("$candidate"); streams+=(combined)
+    done
+    local index
+    for ((index=0;index<${#source_paths[@]};index++)); do
+        log_source="${source_paths[$index]}"; stream="${streams[$index]}"; label="${log_source##*/}"
+        if [[ ! -f "$log_source" || ! -r "$log_source" ]] || ! metrics_execution_path_safe "$log_source"; then
+            row=$(jq -nc --arg source "$label" --arg stream "$stream" '{source:$source,stream:$stream,included:false,reason:"unsafe_or_unreadable"}') || return "$EXIT_CONFIG_ERROR"
+        else
+            observation=$(apr_observe_stream "$log_source" true) || return $?
+            excerpt=$(jq -r .base64 <<< "$observation" | base64 --decode | apr_bundle_log_excerpt && printf '.') || return "$EXIT_CONFIG_ERROR"
+            excerpt="${excerpt%.}"
+            printf '%s\n%s\n' "--- $label ---" "$excerpt" >> "$stage/$stream.log" || return "$EXIT_CONFIG_ERROR"
+            row=$(jq -c --arg source "$label" --arg stream "$stream" '
+                {source:$source,stream:$stream,included:true,source_bytes:.bytes,source_sha256:.sha256,
+                 transformed:true,excerpt_last_lines:64,max_line_bytes:1000}
+            ' <<< "$observation") || return "$EXIT_CONFIG_ERROR"
+        fi
+        logs=$(jq -nc --argjson logs "$logs" --argjson row "$row" '$logs+[$row]') || return "$EXIT_CONFIG_ERROR"
+    done
+    jq -nc --argjson logs "$logs" '
+        {schema_version:"1.0.0",sources:$logs,stdout:"not separately captured",
+         ordering:"capture filename; not an assertion of attempt order",
+         redaction:"known credential-bearing lines and private-key blocks; best effort, not a sharing guarantee"}
+    ' > "$stage/logs.meta.json" || return "$EXIT_CONFIG_ERROR"
+    cat > "$stage/README.txt" <<'EOF'
+APR diagnostic snapshot
+
+This directory contains local, private debugging evidence for one exact APR
+ledger version. bundle.json lists every payload with its SHA-256 and byte count.
+Repeated bundle requests reuse this snapshot while that ledger version is current.
+Use apr run-status for a fresh run-state observation.
+
+When input_snapshot is complete, prompt.txt and documents/ are the exact verified
+retained inputs. Their contents are NOT redacted. Original source paths, byte
+counts, hashes and any input transformations remain in inputs.meta.json.
+Unavailable or unverified inputs are omitted; current project files are never
+substituted. config.resolved.json contains applied settings, not raw configuration.
+
+Only APR-owned diagnostic captures are exported. Log excerpts mask recognizable
+credential-bearing lines and private-key blocks before retaining the last 64
+lines (at most 1000 bytes each). Foreground stdout was not captured; stdout.log is
+empty. Robot combined output, when retained, is in combined.log. These logs can
+contain other sensitive project material. Review every file before sharing.
+No environment dump, browser cookies, or Oracle internal session files are copied.
+
+This is a local integrity record, not an authenticated archive or proof of remote
+browser delivery. Creating it does not submit or recover a review.
+EOF
+    for path in "${required[@]}"; do
+        row=$(apr_bundle_file_entry "$stage" "$path") || return $?
+        files=$(jq -nc --argjson files "$files" --argjson row "$row" '$files+[$row]') || return "$EXIT_CONFIG_ERROR"
+        chmod 400 "$stage/$path" || return "$EXIT_CONFIG_ERROR"
+    done
+    jq -nc --arg reference "$reference" --arg workflow "$workflow" --arg run_id "$run_id" --argjson round "$round" \
+        --arg hash "$record_hash" --arg created "$(iso_timestamp)" --arg state "$(jq -r .state <<< "$record")" \
+        --arg snapshot "$input_snapshot" --argjson files "$files" '
+        {schema_version:"1.0.0",reference:$reference,workflow:$workflow,round:$round,run_id:$run_id,
+         record_sha256:$hash,created_at:$created,record_state:$state,input_snapshot:$snapshot,files:$files}
+    ' > "$stage/bundle.json" || return "$EXIT_CONFIG_ERROR"
+    chmod 400 "$stage/bundle.json" || return "$EXIT_CONFIG_ERROR"
+    apr_bundle_verify "$stage" "$reference" "$record_hash" || return $?
+    [[ ! -e "$destination" && ! -L "$destination" ]] || return "$EXIT_BUSY_ERROR"
+    mv "$stage" "$destination" || return "$EXIT_CONFIG_ERROR"
+    apr_bundle_verify "$destination" "$reference" "$record_hash" || return $?
+    apr_bundle_result "$destination" false
+)
+
+apr_bundle_on_failure() {
+    [[ "${APR_BUNDLE_ON_FAIL:-0}" == 1 && -n "${APR_LEDGER_RUN_ID:-}" &&
+        -n "${APR_RUN_WORKFLOW:-}" && -n "${APR_LEDGER_RECORD:-}" ]] || return 0
+    jq -e '.state=="failed" or .state=="canceled"' "$APR_LEDGER_RECORD" >/dev/null 2>&1 || return 0
+    local data
+    if data=$(apr_bundle_create "run:$APR_RUN_WORKFLOW:$APR_LEDGER_RUN_ID"); then
+        print_info "Private diagnostic bundle: $(jq -r .path <<< "$data")"
+    else
+        print_warning "Could not create a diagnostic bundle; original run evidence and failure status are retained"
+    fi
+    return 0
+}
+
+cmd_bundle() {
+    local reference="${1:-}" result=0 data='{}' code=ok
+    if ! command -v jq >/dev/null 2>&1; then
+        print_error "Diagnostic bundles require jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    if [[ "$#" -ne 1 || "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true ||
+        "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
+        result=$EXIT_USAGE_ERROR
+    else
+        data=$(apr_bundle_create "$reference") || result=$?
+    fi
+    if [[ "$result" -ne 0 ]]; then
+        case "$result" in
+            2) code=usage_error ;; 3) code=dependency_missing ;; 12) code=busy ;; *) code=config_error; result=$EXIT_CONFIG_ERROR ;;
+        esac
+        data=$(jq -nc --arg reference "$reference" '{kind:"diagnostic_bundle_unavailable",reference:$reference}')
+        print_error "Cannot create or verify this diagnostic snapshot; existing evidence is retained"
+        apr_emit_error_code_tag "$code"
+    fi
+    if [[ "$ROBOT_MODE" == true ]]; then
+        robot_json "$([[ "$result" -eq 0 ]] && printf true || printf false)" "$code" "$data"
+    elif [[ "${STATS_JSON:-false}" == true ]]; then printf '%s\n' "$data"
+    elif [[ "$result" -eq 0 ]]; then
+        print_success "Private diagnostic bundle: $(jq -r .path <<< "$data")"
+        print_info "Inputs: $(jq -r .input_snapshot <<< "$data"); inspect contents before sharing"
+    fi
+    return "$result"
+}
+
 # Retain selection diagnostics even when no host can accept a new execution.
 # This is separate from input binding so failures never claim a producer ran.
 apr_prepare_remote_pool() {
@@ -5055,6 +5365,9 @@ apr_run_cleanup() {
                 (.state=="finished" or .state=="failed" or .state=="canceled")' "$APR_LEDGER_RECORD" >/dev/null; then
             ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || print_error "Could not retain private terminal record"
         fi
+    fi
+    if [[ "$result" -ne 0 && "${APR_BUNDLE_ON_FAIL:-0}" == 1 ]]; then
+        apr_bundle_on_failure || true
     fi
     release_lock 2>/dev/null || true
 }
@@ -10566,6 +10879,7 @@ robot_help() {
             render: "Preview exact Oracle prompt bytes, SHA-256 and selected document manifest offline (apr robot render <round>)",
             workflow: "Offline workflow explain, or migrate [-w NAME|--all] [--yes] for validated legacy-template migration",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
+            bundle: "Export a private diagnostic snapshot offline (bundle run:<workflow>:<run_id>)",
             recover: "Recover an orphaned run from its verified completed session without a new review (recover run:<workflow>:<run_id>)",
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
@@ -10757,6 +11071,9 @@ cmd_robot() {
         replay)
             cmd_replay "${robot_args[@]}"
             ;;
+        bundle)
+            cmd_bundle "${robot_args[@]}"
+            ;;
         recover)
             cmd_recover "${robot_args[@]}"
             ;;
@@ -10817,6 +11134,7 @@ show_help() {
         gum style --foreground 39 "  Core Workflow" >&2
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
+        echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
@@ -10942,6 +11260,7 @@ show_help() {
         echo -e "  ${CYAN}Core Workflow${NC}" >&2
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
+        echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
@@ -11072,7 +11391,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|recover|run-status|robot|workflow) ;;
+            doctor|lint|queue|replay|bundle|recover|run-status|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -11377,6 +11696,9 @@ main() {
             ;;
         replay)
             cmd_replay "${positional_args[@]}"
+            ;;
+        bundle)
+            cmd_bundle "${positional_args[@]}"
             ;;
         recover)
             cmd_recover "${positional_args[@]}"
