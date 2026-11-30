@@ -4097,6 +4097,171 @@ metrics_read() {
     printf '%s\n' "$json"
 }
 
+# Execution history is a read model of retained evidence, separate from the
+# one-answer-per-round metrics index used for convergence. Failed attempts and
+# queued reuse must never manufacture review rounds or producer attempts.
+metrics_execution_path_safe() {
+    local path="$1"
+    while [[ "$path" != . && "$path" != / && -n "$path" ]]; do
+        [[ ! -L "$path" ]] || return 1
+        if [[ "$path" == */* ]]; then path="${path%/*}"; else path=.; fi
+    done
+}
+
+metrics_execution_warning() {
+    jq -nc --arg code "$1" --arg path "$2" \
+        '{kind:"warning",data:{code:$code,path:$path}}'
+}
+
+metrics_execution_records() {
+    local workflow="$1" file record run_id round digest parent
+    for file in "$CONFIG_DIR/runs/$workflow"/round_*.*/terminal.meta.json \
+        "$CONFIG_DIR/rounds/$workflow"/round_*.meta.json; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        if [[ ! -f "$file" || ! -r "$file" ]] || ! metrics_execution_path_safe "$file"; then
+            metrics_execution_warning unsafe_run_record "$file" || return 1
+            continue
+        fi
+        # Read once, then validate and summarize exactly that observation.
+        if ! record=$(cat "$file") || ! ledger_validate <<< "$record" 2>/dev/null; then
+            metrics_execution_warning invalid_run_record "$file" || return 1
+            continue
+        fi
+        if ! jq -e --arg workflow "$workflow" '.workflow==$workflow and
+            (.run_id|test("^round_[0-9]+\\.[A-Za-z0-9]+$"))' <<< "$record" >/dev/null; then
+            metrics_execution_warning mismatched_run_record "$file" || return 1
+            continue
+        fi
+        run_id=$(jq -r .run_id <<< "$record") || return 1
+        round=$(jq -r .round <<< "$record") || return 1
+        parent="${file%/*}"
+        if [[ "${file##*/}" == terminal.meta.json ]]; then
+            if [[ "${parent##*/}" != "$run_id" || "$run_id" != "round_${round}."* ]]; then
+                metrics_execution_warning mismatched_run_record "$file" || return 1
+                continue
+            fi
+        elif [[ "${file##*/}" != "round_${round}.meta.json" ]]; then
+            metrics_execution_warning mismatched_run_record "$file" || return 1
+            continue
+        fi
+        # A started record is an observation of pending work, not evidence of
+        # failure or completion. Queue state reports pending requests separately.
+        jq -e '.state!="started"' <<< "$record" >/dev/null || continue
+        digest=$(printf '%s' "$record" | document_sha256_stdin) || return 1
+        jq -c --arg path "$file" --arg digest "$digest" '
+            {kind:"run",digest:$digest,path:$path,data:{run_id,round,state,record_path:$path,
+             started_at,finished_at,duration_ms,
+             execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
+             outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),
+             oracle_failure_kind:(if (.oracle_failure_kind|IN("ok","busy","oracle_error","capture_error"))
+                then .oracle_failure_kind else null end),
+             queue_entry_id:(.queue_entry_id // null)}}' <<< "$record" || return 1
+    done
+}
+
+metrics_execution_queue() {
+    local workflow="$1" file="$CONFIG_DIR/queue/$1.events.jsonl" loaded folded
+    if ! metrics_execution_path_safe "$file"; then
+        metrics_execution_warning unsafe_queue_history "$file"
+        return
+    fi
+    if ! loaded=$(queue_load "$workflow" 2>/dev/null) ||
+        ! folded=$(queue_fold <<< "$loaded" 2>/dev/null); then
+        metrics_execution_warning invalid_queue_history "$file"
+        return
+    fi
+    # Stream both observations; histories can exceed the OS argument limit.
+    printf '%s\n%s\n' "$loaded" "$folded" | jq -sc --arg path "$file" '
+        def natural: type=="number" and .>=0 and .==floor;
+        def counters:
+            if type=="object" and
+              all([.attempts_count,.retries_count,.busy_wait_count,.busy_wait_total_ms][];natural) and
+              (.retry_reasons|type=="array" and all(.[];type=="string"))
+            then {attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}
+            else null end;
+        .[0] as $loaded | .[1] as $entries |
+        (reduce $loaded.events[] as $event ({};
+            if $event.event=="enqueue" then .[$event.entry_id]=$event.ts else . end)) as $queued |
+        {kind:"queue",data:($entries|map({entry_id,round,status,execution_status:(.execution_status // null),
+            run_id:(.run_id // null),reused:(.reused // false),queue_run_id:(.runner_id // null),
+            queued_at:$queued[.entry_id],started_at:(.started_at // null),finished_at:(.finished_at // null),
+            canceled_at:(.canceled_at // null),waiting_code:(.waiting_code // null),
+            outcome:(if .code then {ok,code,exit_code} else null end),execution:(.execution|counters)}))},
+        (if $loaded.partial_tail!=null then
+            {kind:"warning",data:{code:"partial_queue_history",path:$path}} else empty end),
+        ($entries[]|select(.execution!=null and (.execution|counters)==null)|
+            {kind:"warning",data:{code:"invalid_queue_counters",path:$path,entry_id}})
+    '
+}
+
+metrics_execution_snapshot() {
+    local workflow="$1"
+    is_valid_workflow_name "$workflow" || return "$EXIT_USAGE_ERROR"
+    {
+        metrics_execution_records "$workflow" || return 1
+        metrics_execution_queue "$workflow" || return 1
+    } | jq -sc '
+        . as $observations |
+        ([.[]|select(.kind=="run")]|group_by(.data.run_id)) as $groups |
+        {schema_version:"1.0.0",
+         runs:($groups|map(select((map(.digest)|unique|length)==1)|.[0].data)|sort_by(.started_at,.run_id)),
+         queue:([$observations[]|select(.kind=="queue")|.data[]]),
+         warnings:([$observations[]|select(.kind=="warning")|.data] +
+             [$groups[]|select((map(.digest)|unique|length)>1)|
+                {code:"conflicting_run_records",run_id:.[0].data.run_id,paths:map(.path)}])}
+    ' | metrics_execution_summarize
+}
+
+# Recalculate after export filters too. Queue requests and producer executions
+# have separate counts: reuse is useful work but never another Oracle attempt.
+metrics_execution_summarize() {
+    jq -c '
+        .queue as $queue |
+        (reduce $queue[] as $entry ({};
+            if $entry.run_id!=null then .[$entry.run_id]+=[
+                $entry|{entry_id,status,execution_status,reused,queue_run_id,queued_at,started_at,finished_at,canceled_at,waiting_code}]
+            else . end)) as $requests |
+        .runs |= map(. + {queue:($requests[.run_id] // [])}) |
+        .summary={observations_complete:((.warnings|length)==0),
+            runs:(.runs|length),successful_runs:([.runs[]|select(.outcome.ok)]|length),
+            failed_runs:([.runs[]|select(.state=="failed")]|length),canceled_runs:([.runs[]|select(.state=="canceled")]|length),
+            attempts_count:([.runs[].execution.attempts_count]|add // 0),
+            retries_count:([.runs[].execution.retries_count]|add // 0),
+            busy_wait_count:([.runs[].execution.busy_wait_count]|add // 0),
+            busy_wait_total_ms:([.runs[].execution.busy_wait_total_ms]|add // 0),
+            duration_ms:([.runs[].duration_ms]|add // 0),
+            outcomes:(reduce .runs[] as $run ({};.[$run.outcome.code]+=1)),
+            queue_requests:($queue|length),reused_requests:([$queue[]|select(.reused)]|length),
+            queue_waiting:([$queue[]|select(.status=="running" and .waiting_code=="busy")]|length),
+            queue_counts:(reduce $queue[] as $entry ({queued:0,running:0,done:0,failed:0,canceled:0};.[$entry.status]+=1))}
+    '
+}
+
+metrics_report_available() {
+    local workflow="$1" file
+    metrics_exists "$workflow" && return 0
+    for file in "$CONFIG_DIR/runs/$workflow"/round_*.*/terminal.meta.json \
+        "$CONFIG_DIR/rounds/$workflow"/round_*.meta.json "$CONFIG_DIR/queue/$workflow.events.jsonl"; do
+        [[ ! -e "$file" && ! -L "$file" ]] || return 0
+    done
+    return 1
+}
+
+metrics_read_with_execution() {
+    local workflow="$1"
+    {
+        if metrics_exists "$workflow"; then metrics_read "$workflow" || return 1
+        else metrics_default_json "$workflow" || return 1; fi
+        metrics_execution_snapshot "$workflow" || return 1
+    } | jq -sc '
+        .[0] as $metrics | .[1] as $execution |
+        (reduce $execution.runs[] as $run ({};.[$run.run_id]=$run)) as $runs |
+        $metrics + {execution:$execution} |
+        .rounds |= map(if .run_id!=null and $runs[.run_id]!=null then
+            . + ($runs[.run_id]|{execution,outcome,duration_ms,queue}) else . end)
+    '
+}
+
 metrics_validate() {
     local workflow="$1"
     local metrics_path
@@ -4610,7 +4775,7 @@ collect_round_document_metrics() {
 }
 
 metrics_run_provenance() {
-    jq -c '{run_id,trust:((.trust // {}) + {ledger_schema_version:.schema_version,
+    jq -c '{run_id,execution,outcome,duration_ms,trust:((.trust // {}) + {ledger_schema_version:.schema_version,
         prompt_sha256:.inputs.prompt_hash,ack_requested:.inputs.ack_requested,
         files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes}]})}' "$1"
 }
@@ -6602,6 +6767,38 @@ show_ack_warnings() {
     fi
 }
 
+show_execution_summary() {
+    local metrics="$1" compact="${2:-false}" summary failures retries busy_ms requests warnings
+    summary=$(jq -c '.execution.summary // {}' <<< "$metrics") || return 1
+    if ! jq -e '(.runs // 0)>0 or (.queue_requests // 0)>0' <<< "$summary" >/dev/null &&
+        ! jq -e '(.execution.warnings // []|length)>0' <<< "$metrics" >/dev/null; then return 0; fi
+    printf 'EXECUTION HISTORY\n' >&2
+    jq -r '"  Runs: \(.runs // 0)  Succeeded: \(.successful_runs // 0)  Failed: \(.failed_runs // 0)  Canceled: \(.canceled_runs // 0)",
+        "  Producer attempts: \(.attempts_count // 0)  Retries: \(.retries_count // 0)  Busy waits: \(.busy_wait_count // 0) (\(.busy_wait_total_ms // 0) ms)"' \
+        <<< "$summary" >&2 || return 1
+    failures=$(jq -r '(.failed_runs // 0)+(.canceled_runs // 0)' <<< "$summary")
+    retries=$(jq -r '.retries_count // 0' <<< "$summary")
+    busy_ms=$(jq -r '.busy_wait_total_ms // 0' <<< "$summary")
+    requests=$(jq -r '.queue_requests // 0' <<< "$summary")
+    if (( requests > 0 )); then
+        jq -r '"  Queue: \(.queue_counts.queued) queued, \(.queue_counts.running) running, \(.queue_counts.failed) failed, \(.queue_counts.canceled) canceled, \(.reused_requests) reused",
+            (if .queue_waiting>0 then "  Waiting for Oracle: \(.queue_waiting) request(s); inspect apr queue status" else empty end)' <<< "$summary" >&2 || return 1
+    fi
+    if (( failures > 0 )); then
+        print_warning "$failures execution(s) failed or were canceled; inspect their retained run records before retrying"
+        jq -r --argjson limit "$([[ "$compact" == true ]] && echo 2 || echo 5)" '
+            [.execution.runs[]|select(.outcome.ok==false)]|sort_by(.finished_at)|reverse|.[:$limit][]|
+            "  Round \(.round): \(.outcome.code) (exit \(.outcome.exit_code), run \(.run_id))"' <<< "$metrics" >&2 || return 1
+    elif (( retries > 0 || busy_ms > 0 )); then
+        print_warning "Reviews completed after retries or Oracle contention; execution counters are retained above"
+    fi
+    warnings=$(jq -r '(.execution.warnings // []|length)' <<< "$metrics")
+    if (( warnings > 0 )); then
+        print_warning "Execution history is incomplete: $warnings retained source(s) were invalid, unsafe, conflicting, or partial. Inspect stats --json execution.warnings"
+    fi
+    printf '\n' >&2
+}
+
 show_stats_full() {
     local workflow="$1"
 
@@ -6611,15 +6808,17 @@ show_stats_full() {
     fi
 
     local metrics
-    metrics=$(metrics_read "$workflow") || return 1
+    metrics=$(metrics_read_with_execution "$workflow") || return 1
 
     local round_count
     round_count=$(echo "$metrics" | jq -r '.rounds | length' 2>/dev/null || echo "0")
     verbose "show_stats_full: rounds=$round_count"
 
     if [[ "$round_count" -lt 1 ]]; then
-        print_warning "No rounds recorded yet for workflow '$workflow'"
-        print_info "Run 'apr run 1' to start your first revision round"
+        print_header "REVISION STATISTICS: $workflow"
+        show_execution_summary "$metrics"
+        print_warning "No completed review rounds recorded yet for workflow '$workflow'"
+        print_info "Execution failures and queued requests do not contribute to convergence"
         return 0
     fi
 
@@ -6647,6 +6846,7 @@ show_stats_full() {
     print_banner
     print_header "REVISION STATISTICS: $workflow"
     show_ack_warnings "$metrics"
+    show_execution_summary "$metrics"
     echo "" >&2
     if [[ "$has_backfilled" == "true" ]]; then
         print_dim "Note: Some metrics were backfilled and may be less precise"
@@ -6793,13 +6993,19 @@ metrics_filter_for_export() {
                 return 1
             fi
             filtered=$(echo "$filtered" | jq --argjson start "$start" --argjson range_end "$end" \
-                '.rounds |= map(select(.round >= $start and .round <= $range_end))')
+                'def selected: .round >= $start and .round <= $range_end;
+                 .rounds |= map(select(selected)) |
+                 if .execution then .execution.runs |= map(select(selected)) |
+                    .execution.queue |= map(select(selected)) else . end')
         elif [[ "$rounds_spec" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
             local rounds_list_json
             IFS=',' read -r -a rounds_list <<< "$rounds_spec"
             rounds_list_json=$(printf '%s\n' "${rounds_list[@]}" | jq -Rsc 'split("\n") | map(select(length>0)) | map(tonumber)')
             filtered=$(echo "$filtered" | jq --argjson list "$rounds_list_json" \
-                '.rounds |= map(select(.round as $r | $list | index($r)))')
+                'def selected: .round as $r | $list | index($r);
+                 .rounds |= map(select(selected)) |
+                 if .execution then .execution.runs |= map(select(selected)) |
+                    .execution.queue |= map(select(selected)) else . end')
         else
             print_error "Invalid --rounds format: $rounds_spec"
             print_info "Use N-M or comma-separated list (e.g. 1,3,5)"
@@ -6809,10 +7015,20 @@ metrics_filter_for_export() {
 
     if [[ -n "$since" ]]; then
         filtered=$(echo "$filtered" | jq --arg since "$since" \
-            '.rounds |= map(select(.timestamp != null and .timestamp >= $since))')
+            '.rounds |= map(select(.timestamp != null and .timestamp >= $since)) |
+             if .execution then .execution.runs |= map(select(.finished_at >= $since)) |
+                .execution.queue |= map(select((.finished_at // .canceled_at // .started_at // .queued_at) >= $since))
+             else . end')
     fi
 
-    printf '%s\n' "$filtered"
+    if jq -e '.execution!=null' <<< "$filtered" >/dev/null; then
+        {
+            printf '%s\n' "$filtered"
+            jq -c .execution <<< "$filtered" | metrics_execution_summarize
+        } | jq -sc '.[0]+{execution:.[1]}'
+    else
+        printf '%s\n' "$filtered"
+    fi
 }
 
 export_json() {
@@ -6833,19 +7049,34 @@ export_csv() {
 
     local csv_output
     csv_output=$(echo "$metrics" | jq -r '
-        (.convergence.confidence // "") as $conv
-        | (["round","timestamp","output_chars","output_words","output_lines","lines_added","lines_deleted","similarity","convergence_score","ack_present","ack_complete","ack_matches_manifest"] | @csv),
-          (.rounds[] | [
-              .round,
-              .timestamp,
-              (.output.char_count // ""),
-              (.output.word_count // ""),
-              (.output.line_count // ""),
-              (.changes_from_previous.lines_added // ""),
-              (.changes_from_previous.lines_deleted // ""),
-              (.changes_from_previous.similarity_score // ""),
-              $conv,.trust.ack.ack_present,.trust.ack.ack_complete,.trust.ack.ack_matches_manifest
-          ] | @csv)
+        (.convergence.confidence // "") as $conv |
+        def row($round;$run;$queue;$type): [
+            ($run.round // $queue.round // $round.round),
+            ($run.finished_at // $queue.finished_at // $queue.queued_at // $round.timestamp),
+            $round.output.char_count,$round.output.word_count,$round.output.line_count,
+            $round.changes_from_previous.lines_added,$round.changes_from_previous.lines_deleted,
+            $round.changes_from_previous.similarity_score,$conv,
+            $round.trust.ack.ack_present,$round.trust.ack.ack_complete,$round.trust.ack.ack_matches_manifest,
+            $type,($run.run_id // $queue.run_id // $round.run_id),($run.state // $queue.status),
+            ($run.outcome.code // $queue.outcome.code),($run.outcome.exit_code // $queue.outcome.exit_code),
+            $run.outcome.oracle_exit_code,$run.execution.attempts_count,$run.execution.retries_count,
+            $run.execution.busy_wait_count,$run.execution.busy_wait_total_ms,$run.duration_ms,
+            (($run.execution.retry_reasons // [])|join(";")),
+            ($queue.entry_id // $run.queue_entry_id),$queue.queue_run_id,$queue.queued_at,
+            $queue.started_at,$queue.finished_at,$queue.reused,$queue.waiting_code];
+        (.execution.runs // []) as $runs |
+        (reduce $runs[] as $run ({};.[$run.run_id]=true)) as $known |
+        (reduce .rounds[] as $round ({};if $round.run_id!=null then .[$round.run_id]=$round else . end)) as $rounds |
+        (["round","timestamp","output_chars","output_words","output_lines","lines_added","lines_deleted","similarity","convergence_score","ack_present","ack_complete","ack_matches_manifest",
+          "record_type","run_id","state","code","exit_code","oracle_exit_code","attempts_count","retries_count",
+          "busy_wait_count","busy_wait_total_ms","duration_ms","retry_reasons","queue_entry_id","queue_run_id",
+          "queued_at","started_at","finished_at","reused","waiting_code"]|@csv),
+        (.rounds[]|select(.run_id==null or $known[.run_id]!=true)|row(.;{};{};"round")|@csv),
+        ($runs[]|. as $run|([.queue[]|select(.entry_id==$run.queue_entry_id)][0] // {}) as $queue|
+            row(($rounds[.run_id] // {});.;$queue;"execution")|@csv),
+        # Request rows deliberately omit producer counters; reuse and the
+        # original request must not count one execution twice in a spreadsheet.
+        ((.execution.queue // [])[]|row({};{};.;"queue_request")|@csv)
     ')
 
     if [[ -n "$output_file" ]]; then
@@ -6892,6 +7123,22 @@ export_markdown() {
          end) + "\n"
     ')
 
+    local execution_md
+    execution_md=$(jq -r '
+        if .execution==null then "" else
+        .execution as $execution | $execution.summary as $summary |
+        "## Execution History\n\n" +
+        "Observed executions: \($summary.runs); successful: \($summary.successful_runs); failed: \($summary.failed_runs); canceled: \($summary.canceled_runs).\n\n" +
+        "Producer attempts: \($summary.attempts_count); retries: \($summary.retries_count); busy waits: \($summary.busy_wait_count) (\($summary.busy_wait_total_ms) ms).\n\n" +
+        (if ($execution.warnings|length)>0 then "Execution history is incomplete; inspect execution.warnings in the JSON export.\n\n" else "" end) +
+        "| Round | Run | Outcome | Exit | Attempts | Retries | Busy waits | Wait ms | Duration ms |\n|---|---|---|---|---|---|---|---|---|\n" +
+        ([$execution.runs[]|"| \(.round) | \(.run_id) | \(.outcome.code) | \(.outcome.exit_code) | \(.execution.attempts_count) | \(.execution.retries_count) | \(.execution.busy_wait_count) | \(.execution.busy_wait_total_ms) | \(.duration_ms) |"]|join("\n")) +
+        "\n\n## Queue Requests\n\n" +
+        "Requests: \($summary.queue_requests); reused: \($summary.reused_requests); waiting for Oracle: \($summary.queue_waiting). Reuse does not add producer attempts.\n\n" +
+        "| Entry | Round | State | Run | Reused | Queued | Started | Finished |\n|---|---|---|---|---|---|---|---|\n" +
+        ([$execution.queue[]|"| \(.entry_id) | \(.round) | \(.status) | \(.run_id // "") | \(.reused) | \(.queued_at) | \(.started_at // "") | \(.finished_at // "") |"]|join("\n")) + "\n"
+        end' <<< "$metrics") || return 1
+
     local md_output
     md_output=$(cat <<EOF
 # APR Metrics Report: $workflow
@@ -6909,6 +7156,8 @@ Generated: $generated
 ## Round Details
 
 $rounds_md
+
+$execution_md
 EOF
 )
 
@@ -6932,14 +7181,14 @@ export_metrics() {
         return 1
     fi
 
-    if ! metrics_exists "$workflow"; then
+    if ! metrics_report_available "$workflow"; then
         print_error "No metrics available for workflow '$workflow'"
         print_info "Run 'apr backfill' to generate metrics from existing rounds"
         return 1
     fi
 
     local metrics
-    metrics=$(metrics_read "$workflow") || return 1
+    metrics=$(metrics_read_with_execution "$workflow") || return 1
     metrics=$(metrics_filter_for_export "$metrics" "$rounds_spec" "$since") || return 1
 
     case "$format" in
@@ -6979,13 +7228,19 @@ show_stats() {
     fi
 
     if [[ "$STATS_JSON" == "true" ]]; then
-        if command -v jq &>/dev/null && metrics_exists "$workflow"; then
-            metrics_read "$workflow"
+        if command -v jq &>/dev/null && metrics_report_available "$workflow"; then
+            metrics_read_with_execution "$workflow"
         else
             print_warning "No metrics available; outputting empty JSON"
             echo "{}"
         fi
         return 0
+    fi
+
+    if command -v jq &>/dev/null && metrics_report_available "$workflow"; then
+        if show_stats_full "$workflow"; then
+            return 0
+        fi
     fi
 
     local rounds_dir
@@ -6994,12 +7249,6 @@ show_stats() {
         print_warning "No rounds recorded yet for workflow '$workflow'"
         print_info "Run 'apr run 1' to start your first revision round"
         exit $EXIT_SUCCESS
-    fi
-
-    if command -v jq &>/dev/null && metrics_exists "$workflow"; then
-        if show_stats_full "$workflow"; then
-            return 0
-        fi
     fi
 
     # Collect round data
@@ -7455,6 +7704,7 @@ dashboard_render() {
     dashboard_clear
     dashboard_render_header "$workflow"
     show_ack_warnings "$metrics"
+    show_execution_summary "$metrics" true
     dashboard_render_convergence "$metrics"
     dashboard_render_quick_stats "$metrics"
     dashboard_render_bar_chart "${DASHBOARD_ROUND_SIZES[@]}"
@@ -7483,7 +7733,7 @@ show_dashboard() {
         exit $EXIT_DEPENDENCY_ERROR
     fi
 
-    if ! metrics_exists "$workflow"; then
+    if ! metrics_report_available "$workflow"; then
         print_error "No analytics data for workflow '$workflow'"
         print_info "Run some rounds or 'apr backfill' first"
         exit $EXIT_CONFIG_ERROR
@@ -7513,14 +7763,19 @@ show_dashboard() {
             continue
         fi
 
-        metrics=$(metrics_read "$workflow") || exit $EXIT_CONFIG_ERROR
+        metrics=$(metrics_read_with_execution "$workflow") || exit $EXIT_CONFIG_ERROR
         dashboard_build_rounds "$metrics"
 
         if (( DASHBOARD_TOTAL_ROUNDS <= 0 )); then
             dashboard_clear
-            print_warning "No rounds in metrics for workflow '$workflow'"
-            print_info "Run 'apr run 1' or 'apr backfill' first"
-            break
+            dashboard_render_header "$workflow"
+            show_execution_summary "$metrics" true
+            print_warning "No completed review rounds for workflow '$workflow'; execution history does not contribute to convergence"
+            case "$(dashboard_handle_input)" in
+                quit) break ;;
+                help) dashboard_show_help ;;
+            esac
+            continue
         fi
 
         if (( selected >= DASHBOARD_TOTAL_ROUNDS )); then
@@ -7617,6 +7872,10 @@ backfill_workflow() {
     local workflow_file="$CONFIG_DIR/workflows/${workflow}.yaml"
 
     if [[ ! -d "$rounds_dir" ]]; then
+        if metrics_report_available "$workflow"; then
+            print_info "No published review rounds to backfill; retained execution history is available in 'apr stats'"
+            return 0
+        fi
         print_error "No rounds found for workflow '$workflow'"
         return 1
     fi
@@ -8511,36 +8770,23 @@ robot_stats() {
     fi
 
     local workflow="${WORKFLOW:-default}"
-    if ! metrics_exists "$workflow"; then
+    if ! metrics_report_available "$workflow"; then
         robot_fail "validation_failed" "$(jq -nc --arg wf "$workflow" '{resource: "metrics", workflow: $wf}')" \
             "No metrics found. Run some rounds or backfill."
         return $?
     fi
 
-    local metrics round_count avg_size convergence rounds
-    if ! metrics=$(metrics_read "$workflow"); then
+    local metrics
+    if ! metrics=$(metrics_read_with_execution "$workflow"); then
         robot_fail "config_error" "$(jq -nc --arg wf "$workflow" '{resource: "metrics", workflow: $wf}')" "Failed to read metrics"
         return $?
     fi
-    round_count=$(echo "$metrics" | jq -r '.rounds | length' 2>/dev/null || echo "0")
-    avg_size=$(echo "$metrics" | jq -r '[.rounds[].output.char_count // 0] | if length > 0 then (add / length) else 0 end' 2>/dev/null || echo "0")
-    convergence=$(echo "$metrics" | jq -c '.convergence // {}' 2>/dev/null || echo "{}")
-    rounds=$(echo "$metrics" | jq -c '.rounds' 2>/dev/null || echo "[]")
-
     local data
-    data=$(jq -nc \
-        --arg workflow "$workflow" \
-        --argjson round_count "$round_count" \
-        --argjson average_output_size "$avg_size" \
-        --argjson convergence "$convergence" \
-        --argjson rounds "$rounds" \
-        '{
-            workflow: $workflow,
-            round_count: $round_count,
-            average_output_size: $average_output_size,
-            convergence: $convergence,
-            rounds: $rounds
-        }')
+    # Runtime history may be large; keep the report on stdin rather than
+    # placing it in an argument subject to the OS per-argument size limit.
+    data=$(jq -c '{workflow,round_count:(.rounds|length),
+        average_output_size:([.rounds[].output.char_count // 0]|if length>0 then add/length else 0 end),
+        convergence:(.convergence // {}),rounds,execution}' <<< "$metrics") || return "$EXIT_CONFIG_ERROR"
 
     robot_json true "ok" "$data"
 }

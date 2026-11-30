@@ -775,6 +775,33 @@ Backfill analyzes each round's output file and generates:
 - Timestamps from file metadata
 - Baseline data for convergence calculations
 
+### Execution History
+
+`apr stats`, `apr robot stats`, the dashboard, and JSON/CSV/Markdown exports
+also report retained executions and queue requests. Failed reviews are visible
+even before a successful review creates `metrics.json`. Reporting reads the
+run ledgers and queue history without changing those artifacts or manufacturing
+successful review rounds.
+
+JSON includes a separately versioned `execution` object with `runs`,
+`queue`, `summary`, and `warnings`. Each execution retains its outcome,
+native Oracle exit, attempts, retries, busy waits and wait duration. Queue
+observations include enqueue/start/finish times, controller identity, waiting
+state, cancellation, and reuse. Canonical and private copies of the same run
+count once. Reusing an answer increases the request count without adding
+another producer attempt.
+
+Human reports show failures and contention prominently. Malformed, conflicting,
+symlinked, or incomplete evidence produces warnings and marks execution totals
+as incomplete. The report describes available local records, not remote service
+liveness. Convergence continues to use successful review-round metrics only.
+
+CSV preserves its original columns and appends runtime fields. Its
+`record_type` distinguishes `execution`, `queue_request`, and historical
+`round` rows. Queue request rows leave producer counters empty so summing
+those columns does not count reused work twice. Round and time export filters
+also filter execution/request history and recompute execution totals.
+
 ### Interactive Dashboard
 
 For a full-screen analytics experience:

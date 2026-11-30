@@ -705,3 +705,147 @@ OUTER
     [[ "$workflow" == "default-test" ]]
     [[ "$rounds_type" == "array" ]]
 }
+
+# Build evidence with the real ledger writers. Tests below concern execution
+# observations, not browser delivery or model correctness.
+analytics_terminal_fixture() {
+    local round="$1" code="$2" attempts="${3:-0}" retries="${4:-0}" busy="${5:-0}" wait_ms="${6:-0}" manifest
+    setup_test_workflow default
+    ledger_write_start default "$round" "apr-default-round-$round" "$CONFIG_DIR/workflows/default.yaml"
+    if [[ "$code" == ok ]]; then
+        manifest=$(build_document_manifest README.md SPECIFICATION.md IMPLEMENTATION.md false)
+        ledger_bind_inputs "$manifest" 'Review the attached documents.' README.md SPECIFICATION.md IMPLEMENTATION.md '5.2 Thinking' heavy --engine browser
+    fi
+    APR_ATTEMPTS_COUNT="$attempts"; APR_RETRIES_COUNT="$retries"
+    APR_BUSY_WAIT_COUNT="$busy"; APR_BUSY_WAIT_TOTAL_MS="$wait_ms"
+    APR_RETRY_REASONS='[]'
+    [[ "$retries" == 0 ]] || APR_RETRY_REASONS='["oracle_error"]'
+    if [[ "$code" == ok ]]; then
+        ORACLE_EXIT_CODE=0; ORACLE_FAILURE_KIND=ok
+        local line
+        for ((line=0;line<80;line++)); do
+            printf 'Review recommendation %s: clarify consistency, recovery and interface ownership.\n' "$line"
+        done > "$APR_LEDGER_DIR/answer.md"
+        ledger_write_finish_success "$APR_LEDGER_DIR/answer.md"
+    else
+        ORACLE_EXIT_CODE=7; ORACLE_FAILURE_KIND=oracle_error
+        [[ "$code" != busy ]] || ORACLE_FAILURE_KIND=busy
+        ledger_write_finish_error "$code" "$(apr_exit_code_for_code "$code")" '' 7
+    fi
+    ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json"
+}
+
+@test "execution analytics: failure-only history is read without creating review metrics" {
+    analytics_terminal_fixture 1 busy 2 0 2 1500
+    local before report
+    before=$(cat "$APR_LEDGER_FILE")
+    report=$(metrics_read_with_execution default)
+    jq -e '.rounds==[] and .convergence.confidence==0 and
+        .execution.summary.runs==1 and .execution.summary.failed_runs==1 and
+        .execution.summary.attempts_count==2 and .execution.summary.busy_wait_count==2 and
+        .execution.summary.busy_wait_total_ms==1500 and .execution.summary.outcomes.busy==1 and
+        .execution.runs[0].outcome.oracle_exit_code==7 and .execution.warnings==[]' <<< "$report"
+    [[ ! -e "$(metrics_file_path default)" ]]
+    [[ "$(cat "$APR_LEDGER_FILE")" == "$before" ]]
+}
+
+@test "execution analytics: each terminal generation counts once and review convergence stays separate" {
+    analytics_terminal_fixture 1 busy 2 0 2 1000
+    analytics_terminal_fixture 1 ok 3 1 0 0
+    local success_id="$APR_LEDGER_RUN_ID" report
+    metrics_write_round default 1 "$(jq -nc --arg id "$success_id" '{round:1,run_id:$id,output:{char_count:500}}')"
+    report=$(metrics_read_with_execution default)
+    jq -e '.rounds|length==1' <<< "$report"
+    jq -e --arg id "$success_id" '.execution.summary.runs==2 and .execution.summary.successful_runs==1 and
+        .execution.summary.failed_runs==1 and .execution.summary.attempts_count==5 and
+        .execution.summary.retries_count==1 and .rounds[0].run_id==$id and
+        .rounds[0].execution.attempts_count==3 and .execution.warnings==[]' <<< "$report"
+}
+
+@test "execution analytics: queue timing and reused requests do not multiply attempts" {
+    local queued observed entry report reused_payload
+    queued=$(queue_mutate default enqueue first '{"round":1,"include_impl":false}')
+    queue_mutate default start first '{"runner_id":"runner.test","started_at":"2026-01-01T00:00:00Z","runner_pid":1}' >/dev/null
+    APR_QUEUE_ENTRY_ID=first analytics_terminal_fixture 1 ok 3 1 0 0
+    entry=$(queue_status_data default | jq -c '.entries[0]')
+    observed=$(jq -nc --argjson record "$(cat "$APR_LEDGER_RECORD")" --arg path "$APR_LEDGER_DIR/terminal.meta.json" '{record:$record,run_record_path:$path}')
+    queue_record_outcome default "$entry" "$observed"
+    queue_mutate default enqueue second '{"round":1,"include_impl":false}' >/dev/null
+    reused_payload=$(jq -c --arg path "$APR_LEDGER_DIR/terminal.meta.json" --arg ledger "$APR_LEDGER_FILE" '
+        {ok:true,code:"ok",exit_code:0,output_path:.outcome.output_path,slug,finished_at,run_id,
+        run_record_path:$path,ledger_path:$ledger,execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]}}' "$APR_LEDGER_RECORD")
+    queue_mutate default reuse second "$reused_payload" >/dev/null
+    queue_mutate default enqueue third '{"round":2,"include_impl":false}' >/dev/null
+    queue_mutate default cancel third '{"canceled_at":"2026-01-01T00:00:00Z","reason":"test cancellation"}' >/dev/null
+    report=$(metrics_read_with_execution default)
+    jq -e --arg queued "$(jq -r .ts <<< "$queued")" '.execution.summary.runs==1 and
+        .execution.summary.attempts_count==3 and .execution.summary.queue_requests==3 and
+        .execution.summary.reused_requests==1 and .execution.summary.queue_counts.canceled==1 and
+        .execution.queue[0].queued_at==$queued and .execution.queue[0].started_at=="2026-01-01T00:00:00Z" and
+        .execution.queue[0].queue_run_id=="runner.test" and (.execution.runs[0].queue|length)==2' <<< "$report"
+    run export_csv "$report"
+    assert_success
+    awk -F, '$13=="\"execution\"" {attempts+=$19; runs++}
+        $13=="\"queue_request\"" {requests++; if ($19!="") exit 1}
+        END {exit !(attempts==3 && runs==1 && requests==3)}' <<< "$output"
+}
+
+@test "execution analytics: malformed and symlink records are excluded with explicit warnings" {
+    analytics_terminal_fixture 1 validation_failed
+    mkdir -p "$CONFIG_DIR/runs/default/round_2.invalid" "$CONFIG_DIR/runs/default/round_3.linked"
+    printf '{' > "$CONFIG_DIR/runs/default/round_2.invalid/terminal.meta.json"
+    ln -s "$APR_LEDGER_RECORD" "$CONFIG_DIR/runs/default/round_3.linked/terminal.meta.json"
+    ln -s "$APR_LEDGER_DIR" "$CONFIG_DIR/runs/default/round_4.directory"
+    local report
+    report=$(metrics_read_with_execution default)
+    jq -e '.execution.summary.runs==1 and .execution.summary.observations_complete==false and
+        ([.execution.warnings[].code]|sort)==["invalid_run_record","unsafe_run_record","unsafe_run_record"]' <<< "$report"
+}
+
+@test "execution analytics: conflicting canonical and private records are not silently selected" {
+    analytics_terminal_fixture 1 busy 2 0 2 1000
+    local changed="$TEST_DIR/changed-record.json" report
+    jq '.execution.attempts_count=3' "$APR_LEDGER_FILE" > "$changed"
+    mv "$changed" "$APR_LEDGER_FILE"
+    report=$(metrics_read_with_execution default)
+    jq -e '.execution.runs==[] and .execution.summary.attempts_count==0 and
+        .execution.warnings[0].code=="conflicting_run_records"' <<< "$report"
+}
+
+@test "execution analytics: pending runs are not failures and incomplete queue tails are visible" {
+    ledger_write_start default 1 apr-default-round-1
+    queue_mutate default enqueue first '{"round":1,"include_impl":false}' >/dev/null
+    printf '{"event":' >> "$CONFIG_DIR/queue/default.events.jsonl"
+    local before report
+    before=$(cat "$CONFIG_DIR/queue/default.events.jsonl")
+    report=$(metrics_read_with_execution default)
+    jq -e '.execution.summary.runs==0 and .execution.summary.failed_runs==0 and
+        .execution.summary.queue_counts.queued==1 and .execution.warnings[0].code=="partial_queue_history"' <<< "$report"
+    [[ "$(cat "$CONFIG_DIR/queue/default.events.jsonl")" == "$before" ]]
+}
+
+@test "execution analytics: export filters update execution and queue totals" {
+    analytics_terminal_fixture 1 busy 2 0 2 1000
+    analytics_terminal_fixture 2 network_error 3 1 0 0
+    queue_mutate default enqueue first '{"round":1,"include_impl":false}' >/dev/null
+    queue_mutate default enqueue second '{"round":2,"include_impl":false}' >/dev/null
+    local report filtered
+    report=$(metrics_read_with_execution default)
+    filtered=$(metrics_filter_for_export "$report" 2-2)
+    jq -e '.rounds==[] and .execution.summary.runs==1 and .execution.runs[0].round==2 and
+        .execution.summary.attempts_count==3 and .execution.summary.queue_requests==1 and .execution.queue[0].round==2' <<< "$filtered"
+    filtered=$(metrics_filter_for_export "$report" '' 9999-01-01T00:00:00Z)
+    jq -e '.execution.summary.runs==0 and .execution.summary.queue_requests==0 and .execution.summary.attempts_count==0' <<< "$filtered"
+}
+
+@test "execution analytics: human dashboard summary exposes failures without review output" {
+    analytics_terminal_fixture 1 busy 2 0 2 1000
+    local report
+    report=$(metrics_read_with_execution default)
+    capture_streams show_execution_summary "$report" true
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'Failed: 1'* && "$CAPTURED_STDERR" == *'Round 1: busy'* && "$CAPTURED_STDERR" == *'1000 ms'* ]]
+    run export_markdown "$report"
+    assert_success
+    [[ "$output" == *'## Execution History'* && "$output" == *'| busy | 12 | 2 | 0 | 2 | 1000 |'* ]]
+}
