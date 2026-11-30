@@ -11,7 +11,7 @@ command -v jq >/dev/null || { echo 'jq is required' >&2; exit 1; }
 
 # Isolate the real functions, rather than mock/reimplement the resolver or run
 # APR's CLI entry point. Top-level closing braces delimit these shell functions.
-for name in oracle_session_snapshot resolve_oracle_session_id oracle_session_for_run; do
+for name in oracle_session_snapshot resolve_oracle_session_id oracle_session_for_run oracle_hold_running_session iso_timestamp; do
     definition=$(awk -v name="$name" '
         $0 == name "() {" { inside=1 }
         inside { print }
@@ -29,6 +29,8 @@ CREATED=2026-10-16T00:00:00.123Z
 date() {
     if [[ "$*" == '+%s' ]]; then printf '%s\n' "$NOW"; else command date "$@"; fi
 }
+print_warning() { printf '%s\n' "$*" >&2; }
+print_info() { printf '%s\n' "$*" >&2; }
 
 reset_case() {
     local name="$1"
@@ -36,15 +38,20 @@ reset_case() {
     export ORACLE_HOME_DIR="$CASE/oracle home"
     export APR_LEDGER_DIR="$CASE/project with spaces/.apr/runs/Site.OVERVIEW_Independent/round_7.ABC123"
     export APR_RUN_OUTPUT="$APR_LEDGER_DIR/output.md"
+    export APR_LEDGER_RECORD="$APR_LEDGER_DIR/started.json"
+    export APR_RUN_WORKFLOW=Site.OVERVIEW_Independent
+    export APR_LEDGER_RUN_ID=round_7.ABC123
+    ORACLE_FAILURE_KIND=oracle_error
+    ORACLE_RETRY_SESSION=''
     mkdir -p "$ORACLE_HOME_DIR/sessions" "$APR_LEDGER_DIR"
     MARKER="$APR_LEDGER_DIR/oracle-session-start"
 }
 
 session() {
-    local id="$1" out="${2:-$APR_RUN_OUTPUT}" created="${3:-$CREATED}"
+    local id="$1" out="${2:-$APR_RUN_OUTPUT}" created="${3:-$CREATED}" status="${4:-completed}"
     mkdir -p "$ORACLE_HOME_DIR/sessions/$id"
-    command jq -nc --arg id "$id" --arg out "$out" --arg created "$created" '
-        {id:$id,createdAt:$created,status:"completed",mode:"browser",
+    command jq -nc --arg id "$id" --arg out "$out" --arg created "$created" --arg status "$status" '
+        {id:$id,createdAt:$created,status:$status,mode:"browser",
          options:{writeOutputPath:$out},browser:{}}
     ' > "$ORACLE_HOME_DIR/sessions/$id/meta.json"
 }
@@ -58,6 +65,40 @@ expect() {
         printf 'Expected identity <%s>, got <%s>\n' "$want" "$actual" >&2
         return 1
     }
+}
+
+case_running_retry_guard() {
+    reset_case running-retry
+    oracle_session_snapshot "$MARKER"
+    session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
+    oracle_hold_running_session
+    [[ "$ORACLE_FAILURE_KIND" == session_running ]]
+    jq -e --arg created "$CREATED" '.session_id=="apr-running-review" and .status=="running" and
+        .created_at==$created and (.observed_at|type=="string")' <<< "$ORACLE_RETRY_SESSION" >/dev/null
+}
+
+case_running_retry_guard_untrusted() {
+    local change
+    for change in '.status="completed"' '.status="error"' '.mode="api"' '.id="different"' \
+        '.options.writeOutputPath="/unrelated/output.md"' '.createdAt="2020-01-01T00:00:00Z"' 'del(.createdAt)'; do
+        reset_case "running-guard-${change//\//_}"
+        oracle_session_snapshot "$MARKER"
+        session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
+        jq "$change" "$ORACLE_HOME_DIR/sessions/apr-running-review/meta.json" > "$CASE/changed.json"
+        cp "$CASE/changed.json" "$ORACLE_HOME_DIR/sessions/apr-running-review/meta.json"
+        if oracle_hold_running_session; then printf 'Unexpected hold for %s\n' "$change" >&2; return 1; fi
+        [[ "$ORACLE_FAILURE_KIND" == oracle_error && -z "$ORACLE_RETRY_SESSION" ]]
+    done
+    reset_case running-guard-preexisting
+    session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
+    oracle_session_snapshot "$MARKER"
+    if oracle_hold_running_session; then return 1; fi
+    reset_case running-guard-ambiguous
+    oracle_session_snapshot "$MARKER"
+    session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
+    session apr-running-review-2 "$APR_RUN_OUTPUT" "$CREATED" running
+    if oracle_hold_running_session; then return 1; fi
+    [[ "$ORACLE_FAILURE_KIND" == oracle_error && -z "$ORACLE_RETRY_SESSION" ]]
 }
 
 case_normalized_collision() {
@@ -217,7 +258,8 @@ case_unsafe_identity() {
 
 cases=(normalized_collision preexisting_rewritten creation_evidence destination_and_id
        ambiguous retry interleaved_producers snapshot_changes_during_scan
-       atomic_metadata_publication symlinks invalid_inventory unsafe_identity)
+       atomic_metadata_publication symlinks invalid_inventory unsafe_identity
+       running_retry_guard running_retry_guard_untrusted)
 if (( $# > 0 )); then
     requested="$1"
     found=false

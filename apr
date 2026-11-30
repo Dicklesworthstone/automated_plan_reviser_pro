@@ -1588,6 +1588,11 @@ apr_preserve_retry_output() {
 
 run_oracle_once() {
     local stderr_file capture_template="${TMPDIR:-/tmp}/apr-oracle-stderr.XXXXXX"
+    # A failed client can leave its browser review running. Recheck immediately
+    # before every retry as metadata may have arrived during the backoff.
+    if (( APR_ATTEMPTS_COUNT > 0 )) && oracle_hold_running_session; then
+        return "$EXIT_BUSY_ERROR"
+    fi
     if [[ "${APR_RUN_ACTIVE:-false}" == true && -n "${APR_LEDGER_DIR:-}" ]]; then
         capture_template="$APR_LEDGER_DIR/apr-oracle-stderr.XXXXXX"
     fi
@@ -1623,6 +1628,9 @@ run_oracle_once() {
         ORACLE_FAILURE_KIND="capture_error"
         print_error "Failed to retain or stream Oracle diagnostics"
         return 1
+    fi
+    if [[ "$ORACLE_EXIT_CODE" -ne 0 ]] && oracle_hold_running_session; then
+        return "$EXIT_BUSY_ERROR"
     fi
     if [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
         return "$EXIT_BUSY_ERROR"
@@ -1669,7 +1677,7 @@ run_oracle_with_retry() {
 
         # A failed diagnostic sink is not permission to launch Oracle again:
         # it may already have produced useful output or charged for the run.
-        if [[ "$ORACLE_FAILURE_KIND" == "capture_error" ]]; then
+        if [[ "$ORACLE_FAILURE_KIND" == "capture_error" || "$ORACLE_FAILURE_KIND" == "session_running" ]]; then
             return "$exit_code"
         fi
 
@@ -1926,6 +1934,37 @@ resolve_oracle_session_id() {
 
 oracle_session_for_run() {
     resolve_oracle_session_id "$APR_RUN_OUTPUT" "$APR_LEDGER_DIR/oracle-session-start"
+}
+
+# A nonzero Oracle client exit is not evidence that its browser review stopped.
+# Oracle deliberately retains status=running after recoverable disconnects.
+# Bind this observation to the current attempt's private sink and inventory;
+# unrelated, old, ambiguous, or malformed metadata cannot suppress a retry.
+oracle_hold_running_session() {
+    local marker inventory session_id metadata evidence
+    [[ -n "${APR_LEDGER_DIR:-}" && -n "${APR_RUN_OUTPUT:-}" && -n "${APR_LEDGER_RECORD:-}" ]] || return 1
+    marker="$APR_LEDGER_DIR/oracle-session-start"
+    [[ -f "$marker" && ! -L "$marker" ]] || return 1
+    inventory=$(cat "$marker") || return 1
+    session_id=$(oracle_session_for_run) || return 1
+    [[ -n "$session_id" ]] || return 1
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$session_id/meta.json"
+    [[ -f "$metadata" && ! -L "$metadata" ]] || return 1
+    evidence=$(jq -sce --arg id "$session_id" --arg output "$APR_RUN_OUTPUT" \
+        --argjson start "${inventory%%$'\n'*}" --argjson now "$(date +%s)" --arg observed "$(iso_timestamp)" '
+        select(length==1) | .[0] |
+        select(type=="object" and .id==$id and .options.writeOutputPath==$output and
+            .status=="running" and (.mode // .options.mode)=="browser") |
+        (.createdAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $created |
+        select($created >= $start and $created <= $now) |
+        {session_id:.id,status:.status,created_at:.createdAt,observed_at:$observed}
+    ' "$metadata" 2>/dev/null) || return 1
+    [[ "$(cat "$marker")" == "$inventory" && "$(oracle_session_for_run)" == "$session_id" ]] || return 1
+    ORACLE_RETRY_SESSION="$evidence"
+    ORACLE_FAILURE_KIND=session_running
+    print_warning "Oracle session $session_id is still marked running after its client exited; refusing another review"
+    print_info "Inspect the retained run: apr attach run:$APR_RUN_WORKFLOW:$APR_LEDGER_RUN_ID"
+    return 0
 }
 
 # Oracle may not have allocated its session by the first background liveness
@@ -4366,6 +4405,7 @@ APR_RETRIES_COUNT=0
 APR_BUSY_WAIT_COUNT=0
 APR_BUSY_WAIT_TOTAL_MS=0
 APR_RETRY_REASONS='[]'
+ORACLE_RETRY_SESSION=''
 
 ledger_reset_execution() {
     APR_ATTEMPTS_COUNT=0
@@ -4375,6 +4415,7 @@ ledger_reset_execution() {
     APR_RETRY_REASONS='[]'
     ORACLE_EXIT_CODE=0
     ORACLE_FAILURE_KIND=ok
+    ORACLE_RETRY_SESSION=''
 }
 
 # The candidate remains immutable after publication. A hard-link alias is
@@ -4796,6 +4837,25 @@ ledger_write_finish_error() {
     ledger_write_finish failed "$1" "$2" "${3:-}" "${4:-null}"
 }
 
+# Retain a nonterminal record when this client's failure left a known browser
+# session running. Terminal failure would allow a new direct run to pay again.
+# The observed session status is advisory; it never certifies completion.
+ledger_hold_running_session() {
+    local candidate native="${1:-null}"
+    [[ -n "$APR_LEDGER_RECORD" && -n "$ORACLE_RETRY_SESSION" ]] || return "$EXIT_CONFIG_ERROR"
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-session.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson guard "$ORACLE_RETRY_SESSION" --argjson native "$native" \
+        --argjson attempts "$APR_ATTEMPTS_COUNT" --argjson retries "$APR_RETRIES_COUNT" \
+        --argjson busy "$APR_BUSY_WAIT_COUNT" --argjson busy_ms "$APR_BUSY_WAIT_TOTAL_MS" \
+        --argjson reasons "$APR_RETRY_REASONS" '
+        .retry_guard=$guard | .oracle_failure_kind="session_running" |
+        .execution={attempts_count:$attempts,retries_count:$retries,busy_wait_count:$busy,busy_wait_total_ms:$busy_ms,retry_reasons:$reasons} |
+        .outcome.oracle_exit_code=$native
+    ' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+}
+
 APR_RUN_ACTIVE=false
 APR_RUN_ROUND=""
 APR_RUN_WORKFLOW=""
@@ -4884,6 +4944,13 @@ apr_run_publish_output() {
 apr_run_finish() {
     local producer_exit="$1" failure_exit="${2:-$1}" result=0 code=internal_error recovery_exit=0 native=null
     [[ "$APR_ATTEMPTS_COUNT" -eq 0 ]] || native=$ORACLE_EXIT_CODE
+    if [[ "$ORACLE_FAILURE_KIND" == session_running ]]; then
+        # Even if the observation cannot be persisted, preserve the last
+        # started record; cleanup must not turn uncertainty into a failure.
+        APR_RUN_ACTIVE=false
+        ledger_hold_running_session "$native" || return $?
+        return "$EXIT_BUSY_ERROR"
+    fi
     # All run modes harvest through the same identity-bound finalizer. A
     # rejected capture remains a failure even if the original sink changes.
     if [[ "$producer_exit" -eq 0 ]] && ! validate_output_file "$APR_RUN_OUTPUT"; then
@@ -4924,6 +4991,11 @@ apr_run_worker_owner() {
 apr_run_cleanup() {
     local result="$1" code="${APR_RUN_ERROR_CODE:-}" native=null
     trap - EXIT
+    if [[ "$APR_RUN_ACTIVE" == true && "$ORACLE_FAILURE_KIND" == session_running ]]; then
+        APR_RUN_ACTIVE=false
+        [[ "$APR_ATTEMPTS_COUNT" -eq 0 ]] || native=$ORACLE_EXIT_CODE
+        ledger_hold_running_session "$native" || print_error "Could not retain the session observation; preserving this run's started record"
+    fi
     if [[ "$APR_RUN_ACTIVE" == true && "$result" -ne 0 ]]; then
         if [[ -z "$code" ]]; then
             case "$result" in
@@ -6957,7 +7029,11 @@ run_round() (
 
         else
             apr_run_finish "$oracle_exit" || true
-            if [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
+            if [[ "$ORACLE_FAILURE_KIND" == "session_running" ]]; then
+                print_error "The Oracle client exited while its review is still marked running; this round remains unresolved"
+                print_info "Inspect the retained run: apr attach run:$workflow:$APR_LEDGER_RUN_ID"
+                printf '%s\n' "APR_ERROR_CODE=busy" >&2
+            elif [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
                 print_error "Oracle is busy after ${elapsed_fmt}; retry when the active review completes"
                 printf '%s\n' "APR_ERROR_CODE=busy" >&2
             else
@@ -7007,6 +7083,12 @@ run_round() (
             if [[ "$result_exit" -eq 0 && "$result_kind" == "ok" ]] && validate_output_file "$output_file"; then
                 print_success "Oracle completed; output retained at $output_file"
                 return 0
+            fi
+            if [[ "$result_kind" == "session_running" ]]; then
+                print_error "The Oracle client exited while its review is still marked running; this round remains unresolved"
+                print_info "Inspect the retained run: apr attach run:$workflow:$APR_LEDGER_RUN_ID"
+                printf '%s\n' "APR_ERROR_CODE=busy" >&2
+                exit "$EXIT_BUSY_ERROR"
             fi
             if [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
                 print_error "Oracle is busy (Oracle exit ${result_oracle_exit:-unknown}); retry when the active review completes"
@@ -9599,6 +9681,16 @@ robot_run() (
         release_lock 2>/dev/null || true
         if [[ "$result_exit" -eq 0 && "$result_kind" == "ok" ]] && validate_output_file "$output_file"; then
             launch_status="completed"
+        elif [[ "$result_kind" == "session_running" ]]; then
+            robot_fail busy "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" \
+                --arg session "$(oracle_session_for_run)" --arg workflow "$workflow" --arg run_id "$APR_LEDGER_RUN_ID" \
+                --arg ledger "$APR_LEDGER_FILE" --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
+                '{reason:"oracle_session_running",busy:true,status:"unresolved",policy:"hold",retry_after_ms:null,
+                  session_id:(if $session=="" then null else $session end),workflow:$workflow,run_id:$run_id,
+                  attach_target:("run:"+$workflow+":"+$run_id),ledger_path:$ledger,
+                  remote_host:(if $remote=="" then null else $remote end),log_file:$log,oracle_exit:($exit|tonumber)}')" \
+                "The client exited but its review is still marked running; inspect the retained run before launching another review"
+            return $?
         elif [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
             robot_fail "busy" "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
                 --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \

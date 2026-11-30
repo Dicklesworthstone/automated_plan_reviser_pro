@@ -947,6 +947,21 @@ export APR_INITIAL_BACKOFF=15
 
 The exponential backoff (multiplier of 3) prevents hammering the service while giving transient issues time to resolve.
 
+A failed Oracle client can leave its browser review running. APR checks the
+current attempt's uniquely bound local session metadata after a client failure
+and immediately before another attempt. If Oracle still marks that review as
+`running`, APR returns `busy` (exit 12), preserves the partial answer privately,
+and keeps the run ledger nonterminal with the original client exit, execution
+counters, and `retry_guard` session observation. Use the reported
+`apr attach run:<workflow>:<run-id>` target to inspect that same review.
+
+This hold applies to foreground, detached, robot, and queued execution,
+including `--no-retry`. Subsequent direct runs, `--resume`, `--force`, and queue
+restarts retain the unresolved run instead of launching another review for that
+round. Robot responses expose `reason: "oracle_session_running"`,
+`status: "unresolved"`, and the exact attach target. The observation describes
+Oracle's local record; it does not certify remote liveness or completed output.
+
 APR recognizes Oracle's failing stderr diagnostics `ERROR: busy` and
 `User error (browser-automation): busy` as single-flight contention. Hosts
 with queued admission can return `queue_full` when every slot in their queue

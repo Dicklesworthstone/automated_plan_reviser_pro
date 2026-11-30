@@ -58,3 +58,11 @@ run_identity_case() {
 @test "session identity: unsafe session identifiers cannot become attachment targets" {
     run_identity_case unsafe_identity
 }
+
+@test "session identity: a uniquely bound running review stops producer retries" {
+    run_identity_case running_retry_guard
+}
+
+@test "session identity: retry holds require current unique browser-running evidence" {
+    run_identity_case running_retry_guard_untrusted
+}

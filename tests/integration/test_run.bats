@@ -455,7 +455,8 @@ case "${1:-}" in
             id="$slug" n=2
             while ! mkdir "$sessions/$id" 2>/dev/null; do id="$slug-$n"; n=$((n + 1)); done
             jq -nc --arg id "$id" --arg out "${SESSION_ORACLE_UNBOUND:-$out}" --arg created "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-                '{id:$id,createdAt:$created,status:"completed",mode:"browser",options:{writeOutputPath:$out,slug:$id},
+                --arg status "${SESSION_ORACLE_STATE:-completed}" \
+                '{id:$id,createdAt:$created,status:$status,mode:"browser",options:{writeOutputPath:$out,slug:$id},
                   browser:{runtime:{conversationId:("conversation-"+$id)}}}' > "$sessions/$id/meta.json"
             echo "Reattach with: oracle session $id"
             if [[ -n "${SESSION_ORACLE_VALID_OUTPUT:-}" ]]; then
@@ -465,7 +466,12 @@ case "${1:-}" in
                   printf 'The next critical recommendation is incomplet'
                 } > "$out"
             fi
-            if [[ -n "${SESSION_ORACLE_RETRY:-}" && "$id" == "$slug" ]]; then exit 7; fi
+            if [[ -n "${SESSION_ORACLE_RETRY:-}" && "$id" == "$slug" ]]; then
+                if [[ "${SESSION_ORACLE_PUBLISH_ON_BACKOFF:-0}" == 1 ]]; then
+                    mv "$sessions/$id/meta.json" "$sessions/$id/meta.pending.json"
+                fi
+                exit 7
+            fi
             [[ -z "${SESSION_ORACLE_DELAY:-}" ]] || sleep "$SESSION_ORACLE_DELAY"
         fi
         exit 0 ;;
@@ -644,6 +650,131 @@ EOF
     grep -q 'session apr-retry-round-2 --harvest' "$TEST_DIR/session_oracle_calls"
     ! grep -q 'session apr-retry-round --harvest' "$TEST_DIR/session_oracle_calls"
     grep -q 'Harvested from session apr-retry-round-2' .apr/rounds/default/round_1.md
+}
+
+@test "retry: a disconnected running Oracle session blocks duplicate reviews and remains attachable" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=3 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-disconnected-review SESSION_ORACLE_RETRY=1 SESSION_ORACLE_STATE=running
+    capture_streams "$APR_SCRIPT" run 1 --wait
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=busy'* && "$CAPTURED_STDERR" == *'apr attach run:default:'* ]]
+    local record=.apr/rounds/default/round_1.meta.json run_id
+    jq -e '.state=="started" and .finished_at==null and .outcome.ok==null and
+        .outcome.oracle_exit_code==7 and .oracle_failure_kind=="session_running" and
+        .execution.attempts_count==1 and .execution.retries_count==0 and
+        .retry_guard.session_id=="apr-disconnected-review" and .retry_guard.status=="running"' "$record"
+    run_id=$(jq -r .run_id "$record")
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$run_id/terminal.meta.json" ]]
+    [[ -s ".apr/runs/default/$run_id/output.md" ]]
+    cp "$record" "$TEST_DIR/held-record.json"
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e --arg id "$run_id" '.ok==false and .code=="busy" and .data.run_id==$id and
+        .data.kind=="run_unresolved" and .data.attach_target==("run:default:"+$id)' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" run 1 --force --wait
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    cmp "$record" "$TEST_DIR/held-record.json"
+    capture_streams "$APR_SCRIPT" attach "run:default:$run_id"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    grep -q 'session apr-disconnected-review --render' "$TEST_DIR/session_oracle_calls"
+}
+
+@test "retry: robot exposes an unresolved running session without certifying partial output" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=1 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-robot-disconnected SESSION_ORACLE_RETRY=1 SESSION_ORACLE_STATE=running
+    capture_streams "$APR_SCRIPT" robot run 1 --compact
+    local run_id poll record=.apr/rounds/default/round_1.meta.json
+    if [[ "$CAPTURED_STATUS" -eq 0 ]]; then
+        # Startup is asynchronous: under load the worker may still be retaining
+        # its session observation when the launcher returns. Completion is never
+        # an acceptable acknowledgement of this deliberately partial review.
+        jq -e '.ok and .data.status=="running" and .data.run_id!=null' <<< "$CAPTURED_STDOUT"
+    else
+        if [[ "$CAPTURED_STATUS" -ne 12 ]]; then
+            printf 'Unexpected robot status %s\n%s\n%s\n' "$CAPTURED_STATUS" "$CAPTURED_STDOUT" "$CAPTURED_STDERR" >&2
+            return 1
+        fi
+        jq -e '.ok==false and .code=="busy" and .data.reason=="oracle_session_running" and
+            .data.busy and .data.status=="unresolved" and .data.oracle_exit==7 and
+            .data.session_id=="apr-robot-disconnected" and .data.run_id!=null and
+            .data.attach_target==("run:default:"+.data.run_id)' <<< "$CAPTURED_STDOUT"
+    fi
+    run_id=$(jq -r .data.run_id <<< "$CAPTURED_STDOUT")
+    for ((poll=0;poll<200;poll++)); do
+        if jq -e '.retry_guard!=null or .state!="started"' "$record" >/dev/null 2>&1; then break; fi
+        sleep 0.05
+    done
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    jq -e '.state=="started" and .outcome.ok==null and .outcome.oracle_exit_code==7 and
+        .execution.attempts_count==1 and .execution.retries_count==0 and
+        .retry_guard.session_id=="apr-robot-disconnected" and .oracle_failure_kind=="session_running"' "$record"
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$run_id/terminal.meta.json" ]]
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e --arg id "$run_id" '.ok==false and .code=="busy" and .data.run_id==$id and
+        .data.busy and .data.attach_target==("run:default:"+$id)' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "retry: session metadata arriving during backoff prevents the next producer launch" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=3 APR_INITIAL_BACKOFF=1
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-late-disconnected SESSION_ORACLE_RETRY=1 SESSION_ORACLE_STATE=running
+    export SESSION_ORACLE_PUBLISH_ON_BACKOFF=1
+    local sleep_command
+    sleep_command=$(command -v sleep)
+    export SESSION_ORACLE_REAL_SLEEP="$sleep_command"
+    cat > "$TEST_DIR/session_oracle/sleep" <<'EOF'
+#!/usr/bin/env bash
+metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$SESSION_ORACLE_NORMALIZED_SLUG"
+if [[ "${1:-}" == 1 && -f "$metadata/meta.pending.json" ]]; then
+    cp "$metadata/meta.pending.json" "$metadata/meta.json"
+    exit 0
+fi
+exec "$SESSION_ORACLE_REAL_SLEEP" "$@"
+EOF
+    chmod +x "$TEST_DIR/session_oracle/sleep"
+    capture_streams "$APR_SCRIPT" run 1 --wait
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ "$CAPTURED_STDERR" == *'Retrying in 1s'* ]]
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    jq -e '.state=="started" and .execution.attempts_count==1 and .execution.retries_count==0 and
+        .retry_guard.session_id=="apr-late-disconnected" and .outcome.oracle_exit_code==7' .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md ]]
+}
+
+@test "retry: detached no-retry execution retains an unresolved session instead of a terminal failure" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-detached-disconnected SESSION_ORACLE_RETRY=1 SESSION_ORACLE_STATE=running
+    capture_streams "$APR_SCRIPT" run 1 --no-retry
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=busy'* && "$CAPTURED_STDERR" == *'apr attach run:default:'* ]]
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1' .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md ]]
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "retry: queued running-session disconnect holds later work across controller restarts" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=3 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-queue-disconnected SESSION_ORACLE_RETRY=1 SESSION_ORACLE_STATE=running
+    "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/first-request.json"
+    "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/second-request.json"
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy"' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ $(grep -c 'Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:1,running:1,done:0,failed:0,canceled:0}'
+    jq -e '.state=="started" and .outcome.ok==null and .queue_entry_id!=null' .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e .apr/rounds/default/round_2.md ]]
 }
 
 @test "robot run: unverified identity is null and run attach refuses unbound metadata (GH #9)" {
