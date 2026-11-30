@@ -56,6 +56,113 @@ teardown() {
     assert_json_field_exists "$output" ".rounds"
 }
 
+@test "apr stats: human confidence and recommendation agree with JSON without bc" {
+    setup_test_metrics "default"
+    local metrics_path="$TEST_PROJECT/.apr/analytics/default/metrics.json"
+    jq '.rounds=[
+        {round:1,output:{char_count:1000}},
+        {round:2,output:{char_count:800},changes_from_previous:{diff_ratio:0.1,similarity_score:0.85}},
+        {round:3,output:{char_count:800},changes_from_previous:{diff_ratio:0.1,similarity_score:0.85}}] |
+        .convergence={detected:false,confidence:0,signals:{}}' \
+        "$metrics_path" > "$TEST_DIR/metrics.json"
+    cp "$TEST_DIR/metrics.json" "$metrics_path"
+    mkdir -p "$TEST_DIR/bin"
+    export APR_TEST_BC_CALLS="$TEST_DIR/bc-calls"
+    cat > "$TEST_DIR/bin/bc" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected bc invocation\n' >> "$APR_TEST_BC_CALLS"
+exit 99
+EOF
+    chmod +x "$TEST_DIR/bin/bc"
+    export PATH="$TEST_DIR/bin:$PATH"
+
+    capture_streams "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.convergence.confidence>0.9499 and .convergence.confidence<0.9501 and .convergence.detected' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --detailed
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'95%'* && "$CAPTURED_STDERR" == *'Status: ●'* ]]
+    [[ "$CAPTURED_STDERR" == *'✓ Output size trend (1.00)'* ]]
+    [[ "$CAPTURED_STDERR" == *'✓ Change velocity (1.00)'* ]]
+    [[ "$CAPTURED_STDERR" == *'Specification appears stable. Consider stopping soon.'* ]]
+    [[ ! -e "$APR_TEST_BC_CALLS" ]]
+    cmp "$TEST_DIR/metrics.json" "$metrics_path"
+}
+
+@test "apr stats: cached convergence from invalid legacy comparisons is recomputed without writes" {
+    setup_test_metrics "default"
+    local metrics_path="$TEST_PROJECT/.apr/analytics/default/metrics.json"
+    jq '.rounds=[
+        {round:1,output:{char_count:1000}},
+        {round:2,output:{char_count:500},changes_from_previous:{diff_ratio:0,similarity_score:2}},
+        {round:3,output:{char_count:400},changes_from_previous:{diff_ratio:0,similarity_score:2}}] |
+        .convergence={detected:true,confidence:1,estimated_rounds_remaining:null,
+            signals:{output_size_trend:1,change_velocity:1,similarity_trend:1}}' \
+        "$metrics_path" > "$TEST_DIR/stale-metrics.json"
+    cp "$TEST_DIR/stale-metrics.json" "$metrics_path"
+
+    capture_streams "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local report="$CAPTURED_STDOUT"
+    jq -e '(.convergence | (.detected|not) and .confidence==0.7 and .signals.similarity_trend==0)
+        and .rounds[1].changes_from_previous.similarity_score==2' <<< "$report"
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --argjson report "$report" '.ok and .data.convergence==$report.convergence' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --export json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --argjson report "$report" '.convergence==$report.convergence' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --export md
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *'| Convergence | 70% |'* ]]
+    capture_streams "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *'70%'* ]]
+    [[ "$CAPTURED_STDERR" != *'Consider stopping soon.'* ]]
+
+    # The interactive dashboard receives the same report snapshot. Verify its
+    # renderer without requiring a terminal or starting an input loop.
+    load_apr_functions
+    capture_streams dashboard_render_convergence "$(metrics_read_with_execution default)"
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *'70%'* ]]
+    [[ "$CAPTURED_STDERR" != *'Nearly Converged'* && "$CAPTURED_STDERR" != *' - Converged'* ]]
+    cmp "$TEST_DIR/stale-metrics.json" "$metrics_path"
+}
+
+@test "apr stats: unreadable convergence observations cannot return empty successful JSON" {
+    setup_test_metrics "default"
+    local metrics_path="$TEST_PROJECT/.apr/analytics/default/metrics.json"
+    jq '.rounds=[{round:1,output:[]},{round:2,output:[]},{round:3,output:[]}] |
+        .convergence={detected:true,confidence:1}' "$metrics_path" > "$TEST_DIR/malformed-metrics.json"
+    cp "$TEST_DIR/malformed-metrics.json" "$metrics_path"
+    capture_streams "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error"' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/malformed-metrics.json" "$metrics_path"
+}
+
+@test "apr stats: legacy no-bc and failed-diff fallbacks cannot become convergence evidence" {
+    setup_test_metrics "default"
+    local metrics_path="$TEST_PROJECT/.apr/analytics/default/metrics.json" total_changes
+    for total_changes in 20 0; do
+        jq --argjson changes "$total_changes" '.rounds=[
+            {round:1,output:{char_count:1000}},
+            {round:2,output:{char_count:500},changes_from_previous:{diff_ratio:0,similarity_score:1,total_changes:$changes,identical:false}},
+            {round:3,output:{char_count:400},changes_from_previous:{diff_ratio:0,similarity_score:1,total_changes:$changes,identical:false}}] |
+            .convergence={detected:false,confidence:0,signals:{}}' \
+            "$metrics_path" > "$TEST_DIR/legacy-fallback.json"
+        cp "$TEST_DIR/legacy-fallback.json" "$metrics_path"
+        capture_streams "$APR_SCRIPT" stats --json
+        [[ "$CAPTURED_STATUS" -eq 0 ]]
+        jq -e '(.convergence | (.detected|not) and .confidence==0.35 and
+            .signals.change_velocity==0 and .signals.similarity_trend==0)' <<< "$CAPTURED_STDOUT"
+        capture_streams "$APR_SCRIPT" robot stats --compact
+        [[ "$CAPTURED_STATUS" -eq 0 ]]
+        jq -e '.ok and (.data.convergence | (.detected|not) and .confidence==0.35)' <<< "$CAPTURED_STDOUT"
+        cmp "$TEST_DIR/legacy-fallback.json" "$metrics_path"
+    done
+}
+
 
 # Use real terminal ledger evidence, with no review output or analytics index.
 stats_failure_fixture() {

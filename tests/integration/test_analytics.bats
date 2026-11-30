@@ -47,6 +47,71 @@ skip_if_no_jq() {
     [[ "$backfilled" == "true" ]]
 }
 
+@test "backfill: repeated boilerplate cannot disguise different recommendations as convergence" {
+    local round
+    for round in {1..6}; do
+        {
+            printf '## Review\n'
+            printf '\n%.0s' {1..80}
+            printf 'Distinct recommendation for revision %s\n' "$round"
+        } > "$TEST_PROJECT/.apr/rounds/default/round_${round}.md"
+    done
+
+    capture_streams "$APR_SCRIPT" backfill
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDERR"; return 1; }
+    capture_streams "$APR_SCRIPT" stats --export json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e 'all(.rounds[1:][]; .changes_from_previous.similarity_score==0.5)' <<< "$CAPTURED_STDOUT"
+    jq -e '(.convergence.detected|not) and .convergence.signals.similarity_trend==0 and
+        .convergence.confidence<0.75' <<< "$CAPTURED_STDOUT"
+}
+
+@test "backfill and stats: real converging revisions work without optional bc" {
+    mkdir -p "$TEST_DIR/bin"
+    cat > "$TEST_DIR/bin/bc" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected bc invocation\n' > "$APR_ANALYTICS_BC_CALLED"
+exit 127
+EOF
+    chmod +x "$TEST_DIR/bin/bc"
+    export PATH="$TEST_DIR/bin:$PATH" APR_ANALYTICS_BC_CALLED="$TEST_DIR/bc-called"
+
+    local round line
+    for round in {1..6}; do
+        for ((line=1; line<=104-round; line++)); do
+            printf 'Keep specification requirement %s\n' "$line"
+        done > "$TEST_PROJECT/.apr/rounds/default/round_${round}.md"
+    done
+
+    capture_streams "$APR_SCRIPT" backfill
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDERR"; return 1; }
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR"; return 1; }
+    jq -e '.ok and .data.convergence.detected and .data.convergence.confidence>=0.75 and
+        all(.data.rounds[1:][]; .changes_from_previous.diff_ratio>0 and
+            .changes_from_previous.similarity_score<1)' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDERR"; return 1; }
+    [[ "$CAPTURED_STDERR" != *"convergence disabled"* && ! -e "$APR_ANALYTICS_BC_CALLED" ]]
+}
+
+@test "backfill: a failed comparison remains unknown through stats export" {
+    mkdir -p "$TEST_DIR/bin"
+    cat > "$TEST_DIR/bin/diff" <<'EOF'
+#!/usr/bin/env bash
+printf 'Cannot read comparison input\n' >&2
+exit 2
+EOF
+    chmod +x "$TEST_DIR/bin/diff"
+    export PATH="$TEST_DIR/bin:$PATH"
+
+    capture_streams "$APR_SCRIPT" backfill
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"change metrics are unavailable"* ]]
+    capture_streams "$APR_SCRIPT" stats --export json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.rounds[1].changes_from_previous==null and (.convergence.detected|not)' <<< "$CAPTURED_STDOUT"
+}
+
 @test "stats --export json: outputs valid JSON" {
     skip_if_no_jq
 

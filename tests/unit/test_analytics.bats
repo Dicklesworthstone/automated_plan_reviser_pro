@@ -480,6 +480,56 @@ OUTER
     [[ "$similarity_score" == "1" ]] || [[ "$similarity_score" == "1.0" ]]
 }
 
+@test "calculate_change_metrics: repeated lines count once in both Jaccard sets" {
+    { printf 'Shared advice\n%.0s' {1..8}; printf 'Old recommendation\n'; } > "$TEST_PROJECT/old.md"
+    { printf 'Shared advice\n%.0s' {1..8}; printf 'New recommendation\n'; } > "$TEST_PROJECT/new.md"
+
+    local result
+    result=$(calculate_change_metrics "$TEST_PROJECT/old.md" "$TEST_PROJECT/new.md")
+    jq -e '.lines_added==1 and .lines_deleted==1 and .diff_ratio==(2/9) and
+        .similarity_score==(1/3) and (.identical|not)' <<< "$result"
+
+    # Changing duplicate counts does not change a set's membership.
+    printf 'Shared advice\n%.0s' {1..4} > "$TEST_PROJECT/new.md"
+    printf 'Shared advice\n%.0s' {1..8} > "$TEST_PROJECT/old.md"
+    result=$(calculate_change_metrics "$TEST_PROJECT/old.md" "$TEST_PROJECT/new.md")
+    jq -e '.lines_deleted==4 and .diff_ratio==1 and .similarity_score==1' <<< "$result"
+}
+
+@test "calculate_change_metrics: unterminated lines and empty outputs cannot look unchanged" {
+    printf 'Old recommendation' > "$TEST_PROJECT/old.md"
+    printf 'New recommendation' > "$TEST_PROJECT/new.md"
+    local result
+    result=$(calculate_change_metrics "$TEST_PROJECT/old.md" "$TEST_PROJECT/new.md")
+    jq -e '.lines_added==1 and .lines_deleted==1 and .diff_ratio==2 and .similarity_score==0' <<< "$result"
+
+    : > "$TEST_PROJECT/new.md"
+    result=$(calculate_change_metrics "$TEST_PROJECT/old.md" "$TEST_PROJECT/new.md")
+    jq -e '.lines_added==0 and .lines_deleted==1 and .diff_ratio==1 and .similarity_score==0' <<< "$result"
+    result=$(calculate_change_metrics "$TEST_PROJECT/new.md" "$TEST_PROJECT/old.md")
+    jq -e '.lines_added==1 and .lines_deleted==0 and .diff_ratio==1 and .similarity_score==0' <<< "$result"
+}
+
+@test "calculate_change_metrics: ratios do not depend on optional bc" {
+    bc() { printf 'unexpected bc invocation\n' > "$TEST_DIR/bc-called"; return 127; }
+    printf 'alpha\nbeta\n' > "$TEST_PROJECT/old.md"
+    printf 'gamma\ndelta\n' > "$TEST_PROJECT/new.md"
+    local result
+    result=$(calculate_change_metrics "$TEST_PROJECT/old.md" "$TEST_PROJECT/new.md")
+    jq -e '.total_changes==4 and .diff_ratio==2 and .similarity_score==0' <<< "$result"
+    [[ ! -e "$TEST_DIR/bc-called" ]]
+}
+
+@test "calculate_change_metrics: comparison failures return no invented metrics" {
+    printf 'Before\n' > "$TEST_PROJECT/old.md"
+    printf 'After\n' > "$TEST_PROJECT/new.md"
+    diff() { printf 'Cannot read comparison input\n' >&2; return 2; }
+
+    capture_streams calculate_change_metrics "$TEST_PROJECT/old.md" "$TEST_PROJECT/new.md"
+    [[ "$CAPTURED_STATUS" -ne 0 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *"change metrics are unavailable"* ]]
+}
+
 @test "calculate_change_metrics: returns null for missing old file" {
     echo "content" > "$TEST_PROJECT/new.md"
 
@@ -560,6 +610,53 @@ OUTER
     log_test_actual "result" "$result"
 
     [[ "$result" == "0" ]]
+}
+
+@test "convergence signals: incomplete and invalid observations never increase confidence" {
+    local metrics_json='{"rounds":[{"output":{"char_count":1000}},
+        {"output":{"char_count":500},"changes_from_previous":{"diff_ratio":0,"similarity_score":1}},
+        {"output":null,"changes_from_previous":null}]}'
+    [[ $(calculate_output_trend_signal "$metrics_json") == 0 ]]
+    [[ $(calculate_change_velocity_signal "$metrics_json") == 0 ]]
+    [[ $(calculate_similarity_trend_signal "$metrics_json") == 0 ]]
+
+    # Legacy duplicate-line calculations could write similarity scores > 1.
+    metrics_json='{"rounds":[{},
+        {"changes_from_previous":{"diff_ratio":0.01,"similarity_score":2}},
+        {"changes_from_previous":{"diff_ratio":0.01,"similarity_score":1}}]}'
+    [[ $(calculate_similarity_trend_signal "$metrics_json") == 0 ]]
+}
+
+@test "convergence signals: contradictory legacy fallback metrics are not stability" {
+    local comparison metrics_json result
+    for comparison in \
+        '{"diff_ratio":0,"similarity_score":1,"total_changes":4,"identical":false}' \
+        '{"diff_ratio":0,"similarity_score":1,"total_changes":0,"identical":false}'; do
+        metrics_json=$(jq -nc --argjson comparison "$comparison" '{rounds:[
+            {output:{char_count:1000}},
+            {output:{char_count:500},changes_from_previous:$comparison},
+            {output:{char_count:400},changes_from_previous:$comparison}]}')
+        result=$(calculate_convergence_from_metrics "$metrics_json")
+        jq -e '(.detected|not) and .signals.change_velocity==0 and .signals.similarity_trend==0' <<< "$result"
+    done
+
+    # Different multiplicities/order can legitimately have the same line set.
+    metrics_json=$(jq '.rounds[1:] |= map(.changes_from_previous={
+        diff_ratio:0.05,similarity_score:1,total_changes:1,identical:false})' <<< "$metrics_json")
+    result=$(calculate_convergence_from_metrics "$metrics_json")
+    jq -e '.detected and .signals.change_velocity==1 and .signals.similarity_trend==1' <<< "$result"
+}
+
+@test "convergence signals: documented threshold interpolation stays bounded" {
+    local metrics_json='{"rounds":[{"output":{"char_count":1000}},
+        {"output":{"char_count":1000},"changes_from_previous":{"diff_ratio":0.3,"similarity_score":0.75}},
+        {"output":{"char_count":1000},"changes_from_previous":{"diff_ratio":0.3,"similarity_score":0.75}}]}'
+    local signal
+    for signal in "$(calculate_output_trend_signal "$metrics_json")" \
+        "$(calculate_change_velocity_signal "$metrics_json")" \
+        "$(calculate_similarity_trend_signal "$metrics_json")"; do
+        jq -ne --argjson signal "$signal" '$signal>0.4999 and $signal<0.5001'
+    done
 }
 
 # =============================================================================
@@ -644,6 +741,20 @@ OUTER
     # At minimum, confidence should be positive
     result_check=$(awk -v c="$confidence" 'BEGIN { print (c > 0) ? "pass" : "fail" }')
     [[ "$result_check" == "pass" ]]
+}
+
+@test "calculate_convergence: complete evidence still converges without bc" {
+    metrics_init "conv-without-bc"
+    metrics_write_round "conv-without-bc" 1 '{"round":1,"output":{"char_count":1000}}'
+    metrics_write_round "conv-without-bc" 2 '{"round":2,"output":{"char_count":500},"changes_from_previous":{"diff_ratio":0.05,"similarity_score":0.95}}'
+    metrics_write_round "conv-without-bc" 3 '{"round":3,"output":{"char_count":400},"changes_from_previous":{"diff_ratio":0.05,"similarity_score":0.95}}'
+    bc() { printf 'unexpected bc invocation\n' > "$TEST_DIR/bc-called"; return 127; }
+
+    local result
+    result=$(calculate_convergence "conv-without-bc")
+    jq -e '.detected and .confidence==1 and .estimated_rounds_remaining==null and
+        all(.signals[]; .==1)' <<< "$result"
+    [[ ! -e "$TEST_DIR/bc-called" ]]
 }
 
 # =============================================================================

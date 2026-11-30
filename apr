@@ -4828,15 +4828,21 @@ metrics_report_available() {
 }
 
 metrics_read_with_execution() {
-    local workflow="$1"
+    local workflow="$1" metrics convergence
+    if metrics_exists "$workflow"; then metrics=$(metrics_read "$workflow") || return 1
+    else metrics=$(metrics_default_json "$workflow") || return 1; fi
+    # Convergence is derived from retained observations, not trusted cache
+    # evidence. Recompute without rewriting history or rereading review files
+    # so older faulty comparisons cannot preserve a false stopping signal.
+    convergence=$(calculate_convergence_from_metrics "$metrics") || return 1
     {
-        if metrics_exists "$workflow"; then metrics_read "$workflow" || return 1
-        else metrics_default_json "$workflow" || return 1; fi
+        printf '%s\n' "$metrics"
         metrics_execution_snapshot "$workflow" || return 1
+        printf '%s\n' "$convergence"
     } | jq -sc '
-        .[0] as $metrics | .[1] as $execution |
+        .[0] as $metrics | .[1] as $execution | .[2] as $convergence |
         (reduce $execution.runs[] as $run ({};.[$run.run_id]=$run)) as $runs |
-        $metrics + {execution:$execution} |
+        $metrics + {execution:$execution,convergence:$convergence} |
         .rounds |= map(if .run_id!=null and $runs[.run_id]!=null then
             . + ($runs[.run_id]|{execution,outcome,duration_ms,queue}) else . end)
     '
@@ -5418,8 +5424,16 @@ calculate_change_metrics() {
         return 0
     fi
 
-    # Fast path: files are identical
-    if cmp -s "$old_file" "$new_file"; then
+    # Absolute operands also keep filenames containing '=' or beginning with
+    # '-' from becoming awk assignments or comparison-tool options.
+    [[ "$old_file" == /* ]] || old_file="$PWD/$old_file"
+    [[ "$new_file" == /* ]] || new_file="$PWD/$new_file"
+
+    # Fast path: files are identical. An unreadable file is not evidence of
+    # either equality or change, so comparison failures must remain unknown.
+    local compare_status=0
+    cmp -s "$old_file" "$new_file" || compare_status=$?
+    if [[ "$compare_status" -eq 0 ]]; then
         verbose "Files are identical (fast path)"
         end_ts=$(date +%s 2>/dev/null || echo 0)
         elapsed_ms=$(( (end_ts - start_ts) * 1000 ))
@@ -5434,46 +5448,51 @@ calculate_change_metrics() {
             identical: true
         }'
         return 0
+    elif [[ "$compare_status" -gt 1 ]]; then
+        print_warning "Cannot compare round outputs; change metrics are unavailable"
+        return 1
     fi
 
     verbose "Files differ, computing metrics..."
 
-    local lines_added lines_deleted total_changes
-    local total_lines diff_ratio similarity_score
+    local lines_added lines_deleted total_changes total_lines
+    local diff_counts diff_status=0 similarity_counts common_lines total_unique
 
-    # Get diff output
-    local diff_output
-    diff_output=$(diff "$old_file" "$new_file" 2>/dev/null || true)
-
-    # Count changes
-    lines_added=$(echo "$diff_output" | grep -c '^>' 2>/dev/null || true)
-    lines_deleted=$(echo "$diff_output" | grep -c '^<' 2>/dev/null || true)
+    # Count the textual diff as a stream: binary bytes never enter a shell
+    # variable, and a binary-file summary cannot masquerade as zero changes.
+    # diff's status 1 means differences; status 2+ means unavailable evidence.
+    diff_counts=$(LC_ALL=C diff -a "$old_file" "$new_file" | LC_ALL=C awk '
+        /^> / { added++ }
+        /^< / { deleted++ }
+        END { print added+0, deleted+0 }
+    ') || diff_status=$?
+    if [[ "$diff_status" -gt 1 || ! "$diff_counts" =~ ^[0-9]+\ [0-9]+$ ]]; then
+        print_warning "Cannot read the round-output diff; change metrics are unavailable"
+        return 1
+    fi
+    read -r lines_added lines_deleted <<< "$diff_counts"
     total_changes=$((lines_added + lines_deleted))
 
     verbose "Diff counts: +$lines_added -$lines_deleted (total: $total_changes)"
 
-    # Calculate diff ratio
-    total_lines=$(wc -l < "$new_file" | tr -d ' ')
-    if [[ "$total_lines" =~ ^[0-9]+$ ]] && [[ $total_lines -gt 0 ]]; then
-        diff_ratio=$(echo "scale=4; $total_changes / $total_lines" | bc 2>/dev/null || echo "0")
-    else
-        diff_ratio="0"
-    fi
+    # Jaccard compares sets of lines: repeated blank lines, code fences or
+    # boilerplate count once in both the intersection and the union. Read both
+    # files directly so read failures propagate (process substitutions hide
+    # them), and count a final unterminated line in the diff denominator.
+    similarity_counts=$(LC_ALL=C awk '
+        { if (!($0 in union)) { union[$0]=1; unique++ } }
+        FILENAME==ARGV[1] { previous[$0]=1; next }
+        {
+            lines++
+            if (($0 in previous) && !($0 in common)) { common[$0]=1; shared++ }
+        }
+        END { print shared+0, unique+0, lines+0 }
+    ' "$old_file" "$new_file") || return 1
+    [[ "$similarity_counts" =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || return 1
+    read -r common_lines total_unique total_lines <<< "$similarity_counts"
 
-    verbose "Diff ratio: $diff_ratio ($total_changes / $total_lines)"
-
-    # Calculate similarity score using line-based Jaccard
-    local common_lines total_unique
-    common_lines=$(comm -12 <(sort "$old_file") <(sort "$new_file") 2>/dev/null | wc -l | tr -d ' ')
-    total_unique=$(cat <(sort -u "$old_file") <(sort -u "$new_file") 2>/dev/null | sort -u | wc -l | tr -d ' ')
-
-    if [[ "$total_unique" =~ ^[0-9]+$ ]] && [[ $total_unique -gt 0 ]]; then
-        similarity_score=$(echo "scale=4; $common_lines / $total_unique" | bc 2>/dev/null || echo "1.0")
-    else
-        similarity_score="1.0"
-    fi
-
-    verbose "Similarity: $similarity_score ($common_lines common / $total_unique unique)"
+    verbose "Diff ratio inputs: $total_changes changes / $total_lines lines"
+    verbose "Similarity inputs: $common_lines common / $total_unique unique lines"
 
     end_ts=$(date +%s 2>/dev/null || echo 0)
     elapsed_ms=$(( (end_ts - start_ts) * 1000 ))
@@ -5484,15 +5503,16 @@ calculate_change_metrics() {
         --argjson lines_added "$lines_added" \
         --argjson lines_deleted "$lines_deleted" \
         --argjson total_changes "$total_changes" \
-        --arg diff_ratio "$diff_ratio" \
-        --arg similarity_score "$similarity_score" \
+        --argjson total_lines "$total_lines" \
+        --argjson common_lines "$common_lines" \
+        --argjson total_unique "$total_unique" \
         '{
             lines_added: $lines_added,
             lines_deleted: $lines_deleted,
             lines_modified: 0,
             total_changes: $total_changes,
-            diff_ratio: ($diff_ratio | tonumber),
-            similarity_score: ($similarity_score | tonumber),
+            diff_ratio: ($total_changes / ([$total_lines,1] | max)),
+            similarity_score: (if $total_unique>0 then $common_lines/$total_unique else 1 end),
             identical: false
         }'
 }
@@ -5560,54 +5580,20 @@ calculate_output_trend_signal() {
 
     verbose "Calculating output size trend signal"
 
-    local sizes=()
-    mapfile -t sizes < <(echo "$metrics_json" | jq -r '.rounds[-5:][].output.char_count // 0' 2>/dev/null || true)
-
-    local count=${#sizes[@]}
-    if [[ $count -lt 2 ]]; then
-        echo "0"
-        return 0
-    fi
-
-    local half=$((count / 2))
-    [[ $half -lt 1 ]] && half=1
-    local first_sum=0 second_sum=0
-    local i
-    for i in "${!sizes[@]}"; do
-        if [[ $i -lt $half ]]; then
-            first_sum=$((first_sum + sizes[i]))
-        else
-            second_sum=$((second_sum + sizes[i]))
-        fi
-    done
-
-    local second_count=$((count - half))
-    [[ $second_count -lt 1 ]] && second_count=1
-
-    local first_avg second_avg
-    first_avg=$(echo "scale=4; $first_sum / $half" | bc 2>/dev/null || echo "0")
-    second_avg=$(echo "scale=4; $second_sum / $second_count" | bc 2>/dev/null || echo "0")
-
-    verbose "Output size averages: first=$first_avg second=$second_avg"
-
-    if [[ $(echo "$first_avg == 0" | bc 2>/dev/null || echo 1) -eq 1 ]]; then
-        echo "0"
-        return 0
-    fi
-
-    local low high signal
-    low=$(echo "scale=4; $first_avg * 0.8" | bc 2>/dev/null || echo "0")
-    high=$(echo "scale=4; $first_avg * 1.2" | bc 2>/dev/null || echo "0")
-
-    if [[ $(echo "$second_avg <= $low" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        signal="1.0"
-    elif [[ $(echo "$second_avg >= $high" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        signal="0.0"
-    else
-        signal=$(echo "scale=4; 1 - (($second_avg - $low) / ($high - $low))" | bc 2>/dev/null || echo "0")
-    fi
-
-    echo "$signal"
+    # Missing sizes must not look like a shrinking answer. jq is already
+    # required for analytics; optional bc must never change the observations.
+    printf '%s' "$metrics_json" | jq -er '
+        [.rounds[-5:][].output.char_count] as $sizes |
+        ($sizes|length) as $count |
+        if $count<2 or (all($sizes[]; type=="number" and .>=0 and .==floor)|not) then 0
+        else ($count/2|floor) as $half |
+            ($sizes[:$half]|add/$half) as $first |
+            ($sizes[$half:]|add/($count-$half)) as $second |
+            if $first==0 then 0
+            elif $second<=$first*0.8 then 1
+            elif $second>=$first*1.2 then 0
+            else 1-(($second-$first*0.8)/($first*0.4)) end
+        end'
 }
 
 # calculate_change_velocity_signal - Detect slowing rate of changes
@@ -5626,49 +5612,29 @@ calculate_change_velocity_signal() {
 
     verbose "Calculating change velocity signal"
 
-    # Require enough rounds for a meaningful velocity signal.
-    local round_count
-    round_count=$(echo "$metrics_json" | jq -r '.rounds | length' 2>/dev/null || echo "0")
-    if [[ "$round_count" -lt 3 ]]; then
-        echo "0"
-        return 0
-    fi
-
-    local ratios=()
-    mapfile -t ratios < <(echo "$metrics_json" | jq -r '.rounds[-5:][].changes_from_previous.diff_ratio // 1.0' 2>/dev/null || true)
-
-    local count=${#ratios[@]}
-    if [[ $count -lt 1 ]]; then
-        echo "0"
-        return 0
-    fi
-
-    local sum=0
-    local r
-    for r in "${ratios[@]}"; do
-        sum=$(echo "scale=4; $sum + $r" | bc 2>/dev/null || echo "$sum")
-    done
-
-    local avg
-    avg=$(echo "scale=4; $sum / $count" | bc 2>/dev/null || echo "1.0")
-    verbose "Average diff ratio: $avg"
-
-    local signal
-    if [[ $(echo "$avg <= 0.1" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        signal="1.0"
-    elif [[ $(echo "$avg >= 0.5" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        signal="0.0"
-    else
-        signal=$(echo "scale=4; 1 - (($avg - 0.1) / 0.4)" | bc 2>/dev/null || echo "0")
-    fi
-
-    echo "$signal"
+    # The first recorded round has no predecessor. Every later round in the
+    # window must have an observed comparison; missing work is not stability.
+    printf '%s' "$metrics_json" | jq -er '
+        if (.rounds|length)<3 then 0 else
+            (.rounds | if length>5 then .[-5:] else .[1:] end |
+                map(.changes_from_previous)) as $comparisons |
+            ($comparisons|map(.diff_ratio)) as $ratios |
+            if any($comparisons[];
+                ((.total_changes|type)=="number" and .total_changes>0 and .diff_ratio==0) or
+                (.identical==false and .total_changes==0)) or
+                (all($ratios[]; type=="number" and .>=0)|not) then 0
+            else ($ratios|add/length) as $average |
+                if $average<=0.1 then 1
+                elif $average>=0.5 then 0
+                else 1-(($average-0.1)/0.4) end
+            end
+        end'
 }
 
 # calculate_similarity_trend_signal - Detect increasing content similarity
 #
 # Successive outputs should become more similar as the specification stabilizes.
-# Uses word-level overlap (similarity_score) between consecutive rounds.
+# Uses unique-line overlap (similarity_score) between consecutive rounds.
 # Higher average similarity indicates convergence.
 #
 # Arguments:
@@ -5681,43 +5647,23 @@ calculate_similarity_trend_signal() {
 
     verbose "Calculating similarity trend signal"
 
-    # Require enough rounds for a meaningful similarity trend.
-    local round_count
-    round_count=$(echo "$metrics_json" | jq -r '.rounds | length' 2>/dev/null || echo "0")
-    if [[ "$round_count" -lt 3 ]]; then
-        echo "0"
-        return 0
-    fi
-
-    local sims=()
-    mapfile -t sims < <(echo "$metrics_json" | jq -r '.rounds[-5:][].changes_from_previous.similarity_score // 0' 2>/dev/null || true)
-
-    local count=${#sims[@]}
-    if [[ $count -lt 1 ]]; then
-        echo "0"
-        return 0
-    fi
-
-    local sum=0
-    local s
-    for s in "${sims[@]}"; do
-        sum=$(echo "scale=4; $sum + $s" | bc 2>/dev/null || echo "$sum")
-    done
-
-    local avg
-    avg=$(echo "scale=4; $sum / $count" | bc 2>/dev/null || echo "0")
-    verbose "Average similarity score: $avg"
-
-    local signal
-    if [[ $(echo "$avg >= 0.9" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        signal="1.0"
-    elif [[ $(echo "$avg <= 0.6" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        signal="0.0"
-    else
-        signal=$(echo "scale=4; ($avg - 0.6) / 0.3" | bc 2>/dev/null || echo "0")
-    fi
-
-    echo "$signal"
+    # Older buggy metrics may contain scores above one, or claim zero changes
+    # despite a nonidentical diff. Their arithmetic fallback is not evidence.
+    printf '%s' "$metrics_json" | jq -er '
+        if (.rounds|length)<3 then 0 else
+            (.rounds | if length>5 then .[-5:] else .[1:] end |
+                map(.changes_from_previous)) as $comparisons |
+            ($comparisons|map(.similarity_score)) as $scores |
+            if any($comparisons[];
+                ((.total_changes|type)=="number" and .total_changes>0 and .diff_ratio==0) or
+                (.identical==false and .total_changes==0)) or
+                (all($scores[]; type=="number" and .>=0 and .<=1)|not) then 0
+            else ($scores|add/length) as $average |
+                if $average>=0.9 then 1
+                elif $average<=0.6 then 0
+                else ($average-0.6)/0.3 end
+            end
+        end'
 }
 
 # calculate_convergence - Compute overall convergence score and estimate
@@ -5745,26 +5691,18 @@ calculate_convergence() {
 
     verbose "Calculating convergence for workflow: $workflow"
 
-    if ! command -v bc &>/dev/null; then
-        print_warning "bc not available; convergence disabled"
-        jq -nc '{
-            detected: false,
-            confidence: 0.0,
-            estimated_rounds_remaining: null,
-            signals: {
-                output_size_trend: 0.0,
-                change_velocity: 0.0,
-                similarity_trend: 0.0
-            }
-        }'
-        return 0
-    fi
-
     local metrics_json
     metrics_json=$(metrics_read "$workflow") || return 1
 
+    calculate_convergence_from_metrics "$metrics_json"
+}
+
+# Reports derive their conclusion from the same captured metric observation,
+# without trusting an older cached score or reopening the metrics file.
+calculate_convergence_from_metrics() {
+    local metrics_json="$1"
     local round_count
-    round_count=$(echo "$metrics_json" | jq -r '.rounds | length' 2>/dev/null || echo "0")
+    round_count=$(printf '%s' "$metrics_json" | jq -er '.rounds | length') || return 1
 
     if [[ "$round_count" -lt 3 ]]; then
         verbose "Insufficient rounds for convergence analysis (need >= 3)"
@@ -5783,47 +5721,30 @@ calculate_convergence() {
     fi
 
     local output_signal change_signal similarity_signal
-    output_signal=$(calculate_output_trend_signal "$metrics_json")
-    change_signal=$(calculate_change_velocity_signal "$metrics_json")
-    similarity_signal=$(calculate_similarity_trend_signal "$metrics_json")
+    output_signal=$(calculate_output_trend_signal "$metrics_json") || return 1
+    change_signal=$(calculate_change_velocity_signal "$metrics_json") || return 1
+    similarity_signal=$(calculate_similarity_trend_signal "$metrics_json") || return 1
 
     verbose "Signals: output=$output_signal change=$change_signal similarity=$similarity_signal"
 
-    local convergence_score
-    convergence_score=$(echo "scale=4; 0.35 * $output_signal + 0.35 * $change_signal + 0.30 * $similarity_signal" | bc 2>/dev/null || echo "0")
-
-    local detected="false"
-    local is_converged
-    is_converged=$(echo "$convergence_score >= 0.75" | bc 2>/dev/null || echo "0")
-    if [[ "$is_converged" -eq 1 ]]; then
-        detected="true"
-    fi
-
-    local estimated_remaining="null"
-    if [[ "$detected" != "true" ]]; then
-        estimated_remaining=$(echo "scale=0; (1 - $convergence_score) * 5 / 1" | bc 2>/dev/null || echo "1")
-        if [[ -z "$estimated_remaining" || "$estimated_remaining" -lt 1 ]]; then
-            estimated_remaining=1
-        fi
-    fi
-
-    jq -nc \
-        --argjson detected "$detected" \
-        --argjson confidence "$convergence_score" \
-        --argjson est_remaining "$estimated_remaining" \
+    jq -nce \
         --argjson output_signal "$output_signal" \
         --argjson change_signal "$change_signal" \
         --argjson similarity_signal "$similarity_signal" \
-        '{
-            detected: $detected,
+        'if all([$output_signal,$change_signal,$similarity_signal][];
+            type=="number" and .>=0 and .<=1) then
+        (0.35*$output_signal + 0.35*$change_signal + 0.30*$similarity_signal) as $confidence |
+        {
+            detected: ($confidence>=0.75),
             confidence: $confidence,
-            estimated_rounds_remaining: $est_remaining,
+            estimated_rounds_remaining: (if $confidence>=0.75 then null else
+                [1,((1-$confidence)*5|floor)]|max end),
             signals: {
                 output_size_trend: $output_signal,
                 change_velocity: $change_signal,
                 similarity_trend: $similarity_signal
             }
-        }'
+        } else error("Invalid convergence signal") end'
 }
 
 update_convergence_metrics() {
@@ -7241,15 +7162,11 @@ get_convergence_indicator() {
     local indicator="◌"
     verbose "get_convergence_indicator: confidence=$confidence"
 
-    if command -v bc &>/dev/null; then
-        if [[ $(echo "$confidence >= 0.90" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-            indicator="●"
-        elif [[ $(echo "$confidence >= 0.75" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-            indicator="◉"
-        elif [[ $(echo "$confidence >= 0.50" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-            indicator="○"
-        fi
-    fi
+    indicator=$(jq -nr --arg confidence "$confidence" '
+        ($confidence | tonumber? // 0) |
+        if . >= 0.90 then "●" elif . >= 0.75 then "◉"
+        elif . >= 0.50 then "○" else "◌" end
+    ' 2>/dev/null) || indicator="◌"
 
     verbose "get_convergence_indicator: indicator=$indicator"
     echo "$indicator"
@@ -7349,6 +7266,8 @@ show_stats_full() {
     verbose "show_stats_full: avg_size=$average_size confidence=$confidence"
     local indicator
     indicator=$(get_convergence_indicator "$confidence")
+    local confidence_percent
+    confidence_percent=$(jq -nr --arg confidence "$confidence" '($confidence | tonumber? // 0) * 100 | round') || return 1
 
     local estimated_remaining
     estimated_remaining=$(echo "$metrics" | jq -r '.convergence.estimated_rounds_remaining // ""' 2>/dev/null || echo "")
@@ -7369,12 +7288,12 @@ show_stats_full() {
             --border-foreground 212 \
             --padding "1 2" \
             "Rounds: ${round_count}    Avg Size: ${avg_human}    Status: ${indicator}" \
-            "Convergence: $(printf "%.0f" "$(echo "$confidence * 100" | bc 2>/dev/null || echo 0)")% confidence" \
+            "Convergence: ${confidence_percent}% confidence" \
             "Estimated remaining: ${estimated_remaining:-N/A} rounds" >&2
     else
         echo "┌────────────────────────────────────────────────────────────┐" >&2
         printf "│  Rounds: %-4s Avg Size: %-6s Status: %-2s              │\n" "$round_count" "$avg_human" "$indicator" >&2
-        printf "│  Convergence: %-5s confidence                           │\n" "$(printf "%.0f%%" "$(echo "$confidence * 100" | bc 2>/dev/null || echo 0)")" >&2
+        printf "│  Convergence: %-5s confidence                           │\n" "${confidence_percent}%" >&2
         printf "│  Estimated remaining: %-5s rounds                      │\n" "${estimated_remaining:-N/A}" >&2
         echo "└────────────────────────────────────────────────────────────┘" >&2
     fi
@@ -7442,9 +7361,9 @@ show_stats_full() {
     verbose "show_stats_full: signals output=$output_signal change=$change_signal similarity=$similarity_signal"
 
     echo "CONVERGENCE SIGNALS" >&2
-    printf "  %s Output size trend (%.2f)\n" "$( [[ $(echo "$output_signal >= 0.7" | bc 2>/dev/null || echo 0) -eq 1 ]] && echo "✓" || echo "·" )" "$output_signal" >&2
-    printf "  %s Change velocity (%.2f)\n" "$( [[ $(echo "$change_signal >= 0.7" | bc 2>/dev/null || echo 0) -eq 1 ]] && echo "✓" || echo "·" )" "$change_signal" >&2
-    printf "  %s Similarity trend (%.2f)\n" "$( [[ $(echo "$similarity_signal >= 0.7" | bc 2>/dev/null || echo 0) -eq 1 ]] && echo "✓" || echo "·" )" "$similarity_signal" >&2
+    printf "  %s Output size trend (%.2f)\n" "$(jq -nr --argjson signal "$output_signal" 'if $signal >= 0.7 then "✓" else "·" end')" "$output_signal" >&2
+    printf "  %s Change velocity (%.2f)\n" "$(jq -nr --argjson signal "$change_signal" 'if $signal >= 0.7 then "✓" else "·" end')" "$change_signal" >&2
+    printf "  %s Similarity trend (%.2f)\n" "$(jq -nr --argjson signal "$similarity_signal" 'if $signal >= 0.7 then "✓" else "·" end')" "$similarity_signal" >&2
     echo "" >&2
 
     if [[ "$STATS_DETAILED" == "true" ]]; then
@@ -7475,15 +7394,12 @@ show_stats_full() {
     fi
 
     local confidence_msg
-    if [[ $(echo "$confidence >= 0.90" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        confidence_msg="Specification appears stable. Consider stopping soon."
-    elif [[ $(echo "$confidence >= 0.75" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        confidence_msg="Nearly converged. Consider 1-2 more rounds."
-    elif [[ $(echo "$confidence >= 0.50" | bc 2>/dev/null || echo 0) -eq 1 ]]; then
-        confidence_msg="Approaching convergence. More rounds recommended."
-    else
-        confidence_msg="Significant changes still occurring."
-    fi
+    case "$indicator" in
+        "●") confidence_msg="Specification appears stable. Consider stopping soon." ;;
+        "◉") confidence_msg="Nearly converged. Consider 1-2 more rounds." ;;
+        "○") confidence_msg="Approaching convergence. More rounds recommended." ;;
+        *) confidence_msg="Significant changes still occurring." ;;
+    esac
     print_info "$confidence_msg"
 }
 
@@ -7739,7 +7655,7 @@ show_stats() {
 
     if [[ "$STATS_JSON" == "true" ]]; then
         if command -v jq &>/dev/null && metrics_report_available "$workflow"; then
-            metrics_read_with_execution "$workflow"
+            metrics_read_with_execution "$workflow" || return "$EXIT_CONFIG_ERROR"
         else
             print_warning "No metrics available; outputting empty JSON"
             echo "{}"
@@ -7803,15 +7719,7 @@ show_stats() {
     # Calculate statistics
     local avg_size=$((total_size / total_rounds))
     local avg_human
-    if [[ $avg_size -ge 1048576 ]]; then
-        avg_human="$(echo "scale=1; $avg_size / 1048576" | bc 2>/dev/null || echo "$((avg_size / 1048576))M")"
-        [[ "$avg_human" != *M ]] && avg_human="${avg_human}M"
-    elif [[ $avg_size -ge 1024 ]]; then
-        avg_human="$(echo "scale=1; $avg_size / 1024" | bc 2>/dev/null || echo "$((avg_size / 1024))K")"
-        [[ "$avg_human" != *K ]] && avg_human="${avg_human}K"
-    else
-        avg_human="${avg_size}B"
-    fi
+    avg_human=$(format_bytes "$avg_size")
 
     # Detect trend (compare first half vs second half)
     local trend_signal=""

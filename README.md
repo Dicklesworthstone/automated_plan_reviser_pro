@@ -745,7 +745,7 @@ Score = (0.35 × output_trend) + (0.35 × change_velocity) + (0.30 × similarity
 |--------|--------|------------------|
 | **Output Size Trend** | 35% | Are GPT Pro's responses getting shorter? Early rounds produce lengthy analyses; convergence shows as more focused, briefer feedback. |
 | **Change Velocity** | 35% | Is the rate of change slowing? Measured by comparing delta sizes between consecutive rounds. |
-| **Content Similarity** | 30% | Are successive rounds becoming more similar? Uses word-level overlap to detect stabilization. |
+| **Content Similarity** | 30% | Are successive rounds becoming more similar? Uses the intersection divided by the union of distinct lines; repeated headings, blank lines, and boilerplate count once in each set. |
 
 **Interpretation:**
 - **Score ≥ 0.75**: High confidence of convergence. The specification is stabilizing.
@@ -753,6 +753,17 @@ Score = (0.35 × output_trend) + (0.35 × change_velocity) + (0.30 × similarity
 - **Score < 0.50**: Low convergence. Still in early iteration phase with major changes likely.
 
 The algorithm also estimates remaining rounds based on the current convergence trajectory, helping you plan your workflow.
+
+Analytics use `jq` for arithmetic and do not require `bc`. Similarity stays
+between zero and one. Change ratios count a final line without a newline and
+remain nonzero when a review is deleted down to an empty file. Failed reads or
+comparisons remain unavailable evidence; missing or invalid observations cannot
+contribute a positive convergence signal. At least three rounds are required.
+
+Reports derive convergence from their captured round observations instead of
+trusting an older cached conclusion. Reading human/robot statistics, dashboard
+data, or exports does not rewrite the metrics file. These measurements describe
+review text and remain a heuristic for deciding when another review is useful.
 
 ### Backfill Historical Data
 
@@ -774,6 +785,10 @@ Backfill analyzes each round's output file and generates:
 - Heading and section counts
 - Timestamps from file metadata
 - Baseline data for convergence calculations
+
+Use `apr backfill --force` to regenerate existing historical change metrics
+with the corrected distinct-line calculation. Reports discount invalid legacy
+similarity values until their underlying comparisons are regenerated.
 
 ### Execution History
 
