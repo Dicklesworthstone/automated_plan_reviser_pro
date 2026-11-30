@@ -7527,6 +7527,124 @@ cmd_recover() {
     fi
 }
 
+# Query a single retained run without provider discovery, mutating its records,
+# or consulting today's workflow configuration. The result is a local snapshot,
+# not a reservation or a claim of remote browser liveness.
+apr_run_status_data() {
+    local reference="$1" workflow run_id round directory canonical private record current='' stored=''
+    local state status terminal=false current_run=null owner pid_signalable=null source output observed verified=null
+    [[ "$reference" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_USAGE_ERROR"
+    workflow="${reference#run:}"; run_id="${workflow#*:}"; workflow="${workflow%%:*}"
+    round="${run_id#round_}"; round="${round%%.*}"
+    directory="$CONFIG_DIR/runs/$workflow/$run_id"
+    canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    private="$directory/terminal.meta.json"
+    metrics_execution_path_safe "$canonical" && metrics_execution_path_safe "$private" || return "$EXIT_CONFIG_ERROR"
+    if [[ -e "$canonical" ]]; then
+        [[ -f "$canonical" && -r "$canonical" ]] || return "$EXIT_CONFIG_ERROR"
+        current=$(cat "$canonical" && printf '.') || return "$EXIT_CONFIG_ERROR"
+        current="${current%.}"
+        ledger_validate <<< "$current" || return "$EXIT_CONFIG_ERROR"
+        jq -e --arg wf "$workflow" --argjson round "$round" '
+            .workflow==$wf and .round==$round and (.run_id|test("^round_"+($round|tostring)+"\\.[A-Za-z0-9]+$"))
+        ' <<< "$current" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        current_run=false
+        [[ $(jq -r .run_id <<< "$current") != "$run_id" ]] || current_run=true
+    fi
+    if [[ "$current_run" == true ]]; then
+        record="$current"; source="$canonical"
+        state=$(jq -r .state <<< "$record") || return "$EXIT_CONFIG_ERROR"
+    else
+        # An older generation is only observable through its own terminal
+        # record. Never substitute the newer round's answer or execution.
+        state=historical
+    fi
+    if [[ "$state" != started ]]; then
+        if [[ -e "$private" ]]; then
+            [[ -f "$private" && -r "$private" ]] || return "$EXIT_CONFIG_ERROR"
+            stored=$(cat "$private" && printf '.') || return "$EXIT_CONFIG_ERROR"
+            stored="${stored%.}"
+            ledger_validate <<< "$stored" || return "$EXIT_CONFIG_ERROR"
+            jq -e --arg wf "$workflow" --arg id "$run_id" --argjson round "$round" '
+                .workflow==$wf and .run_id==$id and .round==$round and .state!="started"
+            ' <<< "$stored" >/dev/null || return "$EXIT_CONFIG_ERROR"
+            [[ "$current_run" != true || "$current" == "$stored" ]] || return "$EXIT_CONFIG_ERROR"
+            record="$stored"; source="$private"; terminal=true
+            state=$(jq -r .state <<< "$record") || return "$EXIT_CONFIG_ERROR"
+        elif [[ "$current_run" != true ]]; then
+            return "$EXIT_CONFIG_ERROR"
+        fi
+    fi
+    if [[ "$terminal" == true ]]; then
+        case "$state" in
+            finished)
+                status=output_unverified; verified=false
+                output=$(jq -r '.outcome.output_path // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+                if [[ -n "$output" && -f "$output" && -r "$output" ]] && metrics_execution_path_safe "$output" &&
+                    observed=$(document_file_metadata "$output" readme required) &&
+                    jq -e --argjson observed "$observed" '
+                        (.output_observation.sha256|type=="string" and test("^[a-f0-9]{64}$")) and
+                        .output_observation.sha256==$observed.sha256 and .output_observation.bytes==$observed.bytes and $observed.bytes>0
+                    ' <<< "$record" >/dev/null; then
+                    status=completed; verified=true
+                fi ;;
+            failed|canceled) status="$state" ;;
+            *) return "$EXIT_CONFIG_ERROR" ;;
+        esac
+    else
+        owner=$(jq -r '.owner_pid // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+        if [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)); then
+            pid_signalable=false
+            if kill -0 "$owner" 2>/dev/null; then pid_signalable=true; fi
+        fi
+        if [[ "$state" != started ]]; then status=publication_pending
+        elif [[ "$pid_signalable" == true ]]; then status=running
+        else status=unresolved; fi
+    fi
+    jq -c --arg source "$source" --arg status "$status" --arg reference "$reference" \
+        --argjson terminal "$terminal" --argjson current "$current_run" --argjson signalable "$pid_signalable" \
+        --argjson verified "$verified" '
+        {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
+         current:$current,record_path:$source,attach_target:$reference,started_at,finished_at,duration_ms,
+         owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,remote_liveness:"unknown",
+         queue_entry_id:(.queue_entry_id // null),input_status:.inputs.status,
+         execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
+         outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
+    ' <<< "$record" || return "$EXIT_CONFIG_ERROR"
+    [[ "$status" != output_unverified ]] || return "$EXIT_CONFIG_ERROR"
+}
+
+cmd_run_status() {
+    local reference="${1:-}" result=0 data='' code=ok
+    if ! command -v jq >/dev/null 2>&1; then
+        print_error "Run status requires jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    if [[ "$#" -ne 1 || "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true ||
+        "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
+        result=$EXIT_USAGE_ERROR
+    else
+        data=$(apr_run_status_data "$reference") || result=$?
+    fi
+    if [[ "$result" -ne 0 ]]; then
+        if [[ "$result" -eq "$EXIT_USAGE_ERROR" ]]; then code=usage_error; else code=config_error; fi
+        [[ -n "$data" ]] || data=$(jq -nc --arg reference "$reference" '{kind:"run_status_unavailable",reference:$reference}')
+        print_error "Run status unavailable or output could not be verified; inspect the retained run"
+        apr_emit_error_code_tag "$code"
+    fi
+    if [[ "$ROBOT_MODE" == true ]]; then
+        robot_json "$([[ "$result" -eq 0 ]] && printf true || printf false)" "$code" "$data"
+    elif [[ "${STATS_JSON:-false}" == true ]]; then printf '%s\n' "$data"
+    elif [[ "$result" -eq 0 ]]; then
+        jq -r '"Run \(.run_id): \(.status) (remote liveness unknown)",
+            "Record: \(.record_path)", "Attempts: \(.execution.attempts_count)",
+            (if .status=="completed" then "Output: \(.outcome.output_path)"
+             elif .status=="unresolved" then "Inspect: apr attach \(.attach_target); recover if the original review completed"
+             elif .status=="publication_pending" then "Terminal publication incomplete; inspect retained records before reuse"
+             elif .terminal then "Outcome: \(.outcome.code) (exit \(.outcome.exit_code))" else empty end)' <<< "$data" >&2
+    fi
+    return "$result"
+}
+
 attach_session() {
     local session="$1"
     # Run references defer identification until attach time (e.g. slow npx
@@ -10444,6 +10562,7 @@ robot_help() {
             workflow: "Offline workflow explain, or migrate [-w NAME|--all] [--yes] for validated legacy-template migration",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
             recover: "Recover an orphaned run from its verified completed session without a new review (recover run:<workflow>:<run_id>)",
+            "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
             queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
@@ -10636,6 +10755,9 @@ cmd_robot() {
         recover)
             cmd_recover "${robot_args[@]}"
             ;;
+        run-status)
+            cmd_run_status "${robot_args[@]}"
+            ;;
         queue)
             cmd_queue "${robot_args[@]}"
             ;;
@@ -10691,6 +10813,7 @@ show_help() {
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
+        echo "    run-status <run:...> Inspect one retained run offline" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
@@ -10815,6 +10938,7 @@ show_help() {
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
+        echo "    run-status <run:...> Inspect one retained run offline" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
@@ -10943,7 +11067,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|recover|robot|workflow) ;;
+            doctor|lint|queue|replay|recover|run-status|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -11251,6 +11375,9 @@ main() {
             ;;
         recover)
             cmd_recover "${positional_args[@]}"
+            ;;
+        run-status)
+            cmd_run_status "${positional_args[@]}"
             ;;
         queue)
             cmd_queue "${positional_args[@]}"

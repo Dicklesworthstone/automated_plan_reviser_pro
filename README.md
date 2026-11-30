@@ -1434,6 +1434,37 @@ named answer. It does not bypass active run ownership or local validation.
 `--resume` and `--force` are mutually exclusive. Queue reuse follows the same
 completed-result verification as direct resume.
 
+#### Inspect a retained run offline
+
+Use the exact `attach_target` returned by a robot launch or resume response
+to poll that run, independently of newer attempts for the same round:
+
+```bash
+apr run-status run:default:round_5.ABC123
+apr run-status run:default:round_5.ABC123 --json
+apr robot run-status run:default:round_5.ABC123 --compact
+```
+
+The result is a read-only snapshot of APR's local ledger. `status` is
+`running` (the recorded local PID is signalable), `unresolved` (no such
+observation), `publication_pending` (terminal canonical record exists but
+its private copy is not published), `completed`, `failed`, or `canceled`.
+PID reuse, permissions, and remote browser state cannot be established by
+this check; `remote_liveness` remains `unknown`. No Oracle discovery,
+update request, session probe, new review, or ledger repair occurs.
+
+Controllers should wait for `data.terminal` and inspect `data.outcome`.
+Only `completed` with `output_verified: true` means the saved successful
+output currently matches its recorded byte count and SHA-256. Altered or
+missing output returns `config_error` and `status: output_unverified`.
+A valid recorded failed or canceled execution is a successful *status query*
+with its original outcome nested in `data.outcome`; the query exit code is
+not the review's exit code. The result includes the original execution
+counters, queue entry ID, and exact record path, not prompt or document
+contents. Historical generations use their own private terminal records,
+never a newer round's answer. Conflicting or unsafe records fail closed.
+Input custody can be independently reverified using `apr replay`.
+
 #### Recovering an orphaned review
 
 If the local APR worker stopped after submitting a review, use its retained run

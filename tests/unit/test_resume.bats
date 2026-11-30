@@ -378,3 +378,111 @@ resume_missing_terminal_fixture() {
     cmp .apr/queue/default.events.jsonl "$TEST_DIR/original-queue"
     cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
 }
+
+@test "run status: exact completed result is polled offline in human and robot interfaces" {
+    resume_completed_fixture
+    export APR_CHECK_UPDATES=1
+    local id reference
+    id=$(jq -r .run_id "$TEST_DIR/original-ledger"); reference="run:default:$id"
+    capture_streams bash "$APR_SCRIPT" robot run-status "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$id" '.ok and .data.run_id==$id and .data.status=="completed" and .data.terminal and .data.output_verified and .data.current and .data.remote_liveness=="unknown" and .data.execution.attempts_count==1' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run-status "$reference" --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.status=="completed" and .outcome.ok and .output_verified' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run-status "$reference"
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" && "$CAPTURED_STDERR" == *completed* ]]
+    cmp "$TEST_DIR/original-ledger" .apr/rounds/default/round_1.meta.json
+    cmp "$TEST_DIR/original-answer" .apr/rounds/default/round_1.md
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" && $(wc -l < "$APR_RESUME_REVIEWS") -eq 1 ]]
+}
+
+@test "run status: started owner observations never claim remote liveness or completion" {
+    ledger_write_start default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    local reference="run:default:$APR_LEDGER_RUN_ID" candidate="$TEST_DIR/owner-observation.json"
+    export APR_CHECK_UPDATES=1 APR_RESUME_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot run-status "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="running" and (.data.terminal|not) and .data.owner_pid_signalable and .data.output_verified==null and .data.remote_liveness=="unknown"' <<< "$CAPTURED_STDOUT"
+    jq '.owner_pid=2147483647' "$APR_LEDGER_RECORD" > "$candidate"
+    ledger_publish "$candidate"
+    capture_streams bash "$APR_SCRIPT" robot run-status "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="unresolved" and (.data.terminal|not) and (.data.owner_pid_signalable|not)' <<< "$CAPTURED_STDOUT"
+    cmp "$candidate" "$APR_LEDGER_FILE"
+    [[ ! -e "$APR_RESUME_CALLS" && ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "run status: incomplete private terminal publication is observed without repairing or claiming success" {
+    resume_missing_terminal_fixture
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$RESUME_RUN_ID" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.state=="finished" and .data.status=="publication_pending" and (.data.terminal|not) and .data.output_verified==null' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$RESUME_PRIVATE" ]]
+    cmp "$TEST_DIR/original-ledger" .apr/rounds/default/round_1.meta.json
+    cmp "$TEST_DIR/original-calls" "$APR_RESUME_CALLS"
+}
+
+@test "run status: historical generations remain queryable after a forced rerun" {
+    resume_completed_fixture
+    local original newer
+    original=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    export APR_RESUME_BLOCK=0
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    newer=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    [[ "$newer" != "$original" ]]
+    export APR_RESUME_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$original" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$original" '.ok and .data.run_id==$id and (.data.current|not) and .data.status=="completed" and .data.output_verified' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$newer" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$newer" '.ok and .data.run_id==$id and .data.current and .data.status=="completed" and .data.output_verified' <<< "$CAPTURED_STDOUT"
+    [[ $(wc -l < "$APR_RESUME_REVIEWS") -eq 2 ]]
+}
+
+@test "run status: changed answer is never returned as verified completion" {
+    resume_completed_fixture
+    local id
+    id=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    printf '\nUnexpected edited answer bytes.\n' >> .apr/rounds/default/round_1.md
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.terminal and .data.status=="output_unverified" and .data.output_verified==false' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/original-calls" "$APR_RESUME_CALLS"
+    cmp "$TEST_DIR/original-ledger" .apr/rounds/default/round_1.meta.json
+}
+
+@test "run status: conflicting, malformed, redirected and missing records fail closed" {
+    resume_missing_terminal_fixture
+    jq '.execution.attempts_count+=1' "$TEST_DIR/unpublished-terminal" > "$RESUME_PRIVATE"
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$RESUME_RUN_ID" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.kind=="run_status_unavailable"' <<< "$CAPTURED_STDOUT"
+    mv -n "$RESUME_PRIVATE" "$TEST_DIR/conflicting-status-terminal"
+    ln -s "$TEST_DIR/unpublished-terminal" "$RESUME_PRIVATE"
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$RESUME_RUN_ID" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && -L "$RESUME_PRIVATE" ]]
+    capture_streams bash "$APR_SCRIPT" robot run-status 'run:default:round_99.Missing' --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    capture_streams bash "$APR_SCRIPT" robot run-status 'run:../default:round_1.Bad' --compact
+    [[ "$CAPTURED_STATUS" -eq 2 ]]
+    jq -e '.code=="usage_error"' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/original-calls" "$APR_RESUME_CALLS"
+}
+
+@test "run status: failed review is an observed result rather than a failed status query" {
+    export APR_RESUME_EXIT=19
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    local id
+    id=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    export APR_RESUME_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot run-status "run:default:$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="failed" and .data.terminal and (.data.outcome.ok|not) and .data.outcome.oracle_exit_code==19 and .data.output_verified==null' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/original-calls" "$APR_RESUME_CALLS"
+}
