@@ -1162,6 +1162,44 @@ local producer inputs, including binary bytes and trailing newlines, rather
 than promising identical future model responses, browser/model ACK, authenticated
 custody against an owner rewriting hashes, or power-loss durability.
 
+### Verified Resume and Reruns
+
+Use `--resume` when restarting an interrupted command or requesting a round
+that may already be complete:
+
+```bash
+apr run 5 --resume
+apr robot run 5 --resume --compact
+```
+
+A completed result is reused offline only when its retained terminal record,
+selected document manifest, prompt/configuration hashes, model/thinking settings,
+remote host, and published output bytes all match the current request. The
+original run ID and provenance are preserved; robot output reports
+`status: "completed"` and `reused: true` with zero new producer attempts.
+No Oracle discovery or update check is needed for this reuse.
+
+If there is no prior output or run record, `--resume` starts the ordinary
+validated run. Changed, unverified, or incomplete evidence is refused instead
+of silently starting another review. A started record remains busy even if
+its local PID has exited, because the remote browser may still be running.
+The response includes a retained-run attach target such as
+`apr attach run:default:round_5.ABC123`; this is a lookup reference, not a
+claim that a particular Oracle session is currently alive.
+
+Noninteractive direct runs now refuse occupied outputs by default. To
+deliberately request another review, use:
+
+```bash
+apr run 5 --force --wait
+apr robot run 5 --force --compact
+```
+
+A forced rerun preserves the original answer and publishes its own separately
+named answer. It does not bypass active run ownership or local validation.
+`--resume` and `--force` are mutually exclusive. Queue reuse follows the same
+completed-result verification as direct resume.
+
 ### Persistent Queue and Local Lint
 
 ```bash

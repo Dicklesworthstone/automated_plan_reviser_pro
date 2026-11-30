@@ -742,7 +742,7 @@ EOF
 # Output File Handling Tests
 # =============================================================================
 
-@test "run: existing output file warns and proceeds when non-interactive" {
+@test "run: existing output file refuses a noninteractive duplicate without explicit force" {
     mkdir -p .apr/rounds/default
     printf '%s\n' "existing output" > .apr/rounds/default/round_1.md
 
@@ -751,8 +751,10 @@ EOF
 
     log_test_actual "exit code" "$CAPTURED_STATUS"
 
-    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
     [[ "$CAPTURED_STDERR" == *"output already exists"* ]] || [[ "$CAPTURED_STDERR" == *"Round 1 output already exists"* ]]
+    [[ $(cat .apr/rounds/default/round_1.md) == 'existing output' ]]
+    [[ ! -e .apr/rounds/default/round_1.meta.json ]]
 }
 
 # =============================================================================

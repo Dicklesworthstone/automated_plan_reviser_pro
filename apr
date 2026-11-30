@@ -2928,24 +2928,27 @@ queue_record_outcome() {
     queue_mutate "$workflow" "$event" "$id" "$payload" >/dev/null
 }
 
-# Reconcile an independent queued request only against the current successful
-# round and its private terminal record. A bare or edited answer still follows
-# the ordinary occupied-output guard. Exit 1 means no proven reusable result.
-queue_try_reuse() (
-    local workflow="$1" id="$2" round="$3" include="$4"
+# Match the current request against retained successful execution evidence.
+# Callers own the round lock. A matching slug or a bare answer is insufficient:
+# inputs, routing, prompt, private terminal record and answer bytes must agree.
+# Exit 1 means no proven reusable result; no provider is queried here.
+apr_completed_run_data() {
+    local workflow="$1" round="$2" validation="$3"
     local canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
-    local run_id private validation output hash metadata payload remote
+    local run_id private output expected_output hash metadata remote
     [[ -f "$canonical" && ! -L "$canonical" ]] || return 1
     run_id=$(jq -er --arg wf "$workflow" --argjson round "$round" \
         'select(.workflow==$wf and .round==$round and .state=="finished")|.run_id' "$canonical") || return 1
     [[ "$run_id" =~ ^round_${round}\.[[:alnum:]]+$ ]] || return 1
     private="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
     [[ -f "$private" && ! -L "$private" ]] || return 1
-    acquire_lock "$workflow" "$round" || return $?
     cmp -s "$private" "$canonical" && ledger_validate < "$private" || return 1
-    validation=$(APR_NO_LINT=0 validate_workflow_local "$workflow" "$round" "$include") || return $?
     jq -e '.valid' <<< "$validation" >/dev/null || return 1
-    output=$(jq -r --arg round "$round" '.resolved.output_dir+"/round_"+$round+".md"' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    expected_output=$(jq -r --arg round "$round" '.resolved.output_dir+"/round_"+$round+".md"' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    output=$(jq -er .outcome.output_path "$private") || return 1
+    # A forced review retains its answer at this exact run-derived path.
+    # Never accept an arbitrary recorded path or silently reuse an older answer.
+    [[ "$output" == "$expected_output" || "$output" == "${expected_output%.md}.${run_id}.md" ]] || return 1
     [[ -f "$output" && ! -L "$output" ]] && validate_output_file "$output" || return 1
     metadata=$(document_file_metadata "$output" readme required) || return $?
     hash=$(document_sha256_stdin < "$CONFIG_DIR/workflows/$workflow.yaml") || return "$EXIT_CONFIG_ERROR"
@@ -2957,11 +2960,84 @@ queue_try_reuse() (
         (.invocation.thinking_time // "")==$current.thinking_time and (.invocation.remote_host // "")==$remote and
         .outcome.output_path==$output and .output_observation.sha256==$metadata.sha256 and .output_observation.bytes==$metadata.bytes
     ' "$private" >/dev/null || return 1
-    payload=$(jq -c --arg ledger "$canonical" --arg private "$private" --arg stamp "$(iso_timestamp)" '
-        {ok:true,code:"ok",exit_code:0,output_path:.outcome.output_path,slug,finished_at:$stamp,run_id,
+    jq -c --arg ledger "$canonical" --arg private "$private" --arg stamp "$(iso_timestamp)" '
+        {ok:true,code:"ok",exit_code:0,output_path:.outcome.output_path,output_file:.outcome.output_path,slug,
+         requested_slug:.slug,finished_at:$stamp,run_id,workflow,round,status:"completed",reused:true,
+         include_impl:(any(.inputs.files[];.role=="implementation" and .included)),
          run_record_path:$private,ledger_path:$ledger,
          execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]}}
-    ' "$private") || return "$EXIT_CONFIG_ERROR"
+    ' "$private"
+}
+
+# Existing started records remain unresolved even when a local PID has exited:
+# a remote browser may still be working. Return an exact retained-run target,
+# never an unverified requested slug or a claim about remote session liveness.
+apr_active_run_data() {
+    local workflow="$1" round="$2" canonical="$CONFIG_DIR/rounds/$1/round_${2}.meta.json" record owner status=unresolved
+    [[ -f "$canonical" && ! -L "$canonical" ]] || return 1
+    record=$(cat "$canonical") || return 1
+    ledger_validate <<< "$record" || return 1
+    jq -e --arg wf "$workflow" --argjson round "$round" '
+        .workflow==$wf and .round==$round and .state=="started" and
+        (.run_id|test("^round_[0-9]+\\.[A-Za-z0-9]+$"))
+    ' <<< "$record" >/dev/null || return 1
+    owner=$(jq -r '.owner_pid // empty' <<< "$record")
+    if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then status=running; fi
+    jq -c --arg ledger "$canonical" --arg status "$status" '
+        {workflow,round,run_id,ledger_path:$ledger,busy:true,status:$status,
+         kind:(if $status=="running" then "session_already_running" else "run_unresolved" end),
+         attach_target:("run:"+.workflow+":"+.run_id),pid:(.owner_pid // null)}
+    ' <<< "$record"
+}
+
+# Inspect before provider discovery. Only --resume accepts a proven previous
+# success. Refusals and reuse leave prior ledgers untouched. A later execution
+# still reacquires ownership and repeats its occupied-output guard before start.
+apr_run_guard_data() (
+    # This inspection owns no execution and must not finalize the caller's
+    # ledger if a refusal exits the inspection subshell.
+    trap - EXIT INT TERM
+    local workflow="$1" round="$2" output="$3" validation="$4" resume="$5" allow_existing="$6"
+    local data result=0 canonical="$CONFIG_DIR/rounds/$1/round_${2}.meta.json"
+    acquire_lock "$workflow" "$round" || result=$?
+    if [[ "$result" -ne 0 ]]; then
+        if [[ "$result" -eq "$EXIT_BUSY_ERROR" ]] && data=$(apr_active_run_data "$workflow" "$round"); then
+            printf '%s\n' "$data"
+        else
+            jq -nc --arg wf "$workflow" --argjson round "$round" --argjson exit "$result" \
+                '{workflow:$wf,round:$round,kind:"round_lock",busy:($exit==12),status:"blocked"}'
+        fi
+        return "$result"
+    fi
+    if data=$(apr_active_run_data "$workflow" "$round"); then
+        printf '%s\n' "$data"
+        return "$EXIT_BUSY_ERROR"
+    fi
+    if [[ "$resume" == true ]]; then
+        if data=$(apr_completed_run_data "$workflow" "$round" "$validation"); then
+            printf '%s\n' "$data"
+            return 0
+        fi
+        if [[ -e "$canonical" || -L "$canonical" || -e "$output" || -L "$output" ]]; then
+            jq -nc --arg wf "$workflow" --argjson round "$round" --arg file "$output" \
+                '{workflow:$wf,round:$round,file:$file,kind:"resume_mismatch",status:"blocked",reused:false}'
+            return 1
+        fi
+    elif [[ ( -e "$output" || -L "$output" ) && "$allow_existing" != true ]]; then
+        jq -nc --arg wf "$workflow" --argjson round "$round" --arg file "$output" \
+            '{workflow:$wf,round:$round,file:$file,kind:"output_exists",status:"blocked"}'
+        return 1
+    fi
+    printf '%s\n' '{"status":"new","reused":false}'
+)
+
+# Queue and direct resume use the same successful-result proof. The queue event
+# adds only scheduling information; it does not manufacture another execution.
+queue_try_reuse() (
+    local workflow="$1" id="$2" round="$3" include="$4" validation payload
+    acquire_lock "$workflow" "$round" || return $?
+    validation=$(APR_NO_LINT=0 validate_workflow_local "$workflow" "$round" "$include") || return $?
+    payload=$(apr_completed_run_data "$workflow" "$round" "$validation") || return $?
     queue_mutate "$workflow" reuse "$id" "$payload" >/dev/null
 )
 
@@ -5195,6 +5271,12 @@ run_round() (
     local enable_retry="${ENABLE_RETRY:-true}"
     local show_manifest="${SHOW_MANIFEST:-false}"
     local impl_reason=optional
+    local resume="${RUN_RESUME:-false}" force="${RUN_FORCE:-false}" rerun_confirmed=false
+    if [[ "$resume" == true && ( "$force" == true || "${APR_NO_LINT:-0}" == 1 || "$dry_run" == true || "$render" == true || "$show_manifest" == true ) ]]; then
+        apr_emit_error_code_tag usage_error
+        print_error "--resume requires local lint and cannot be combined with --force or preview flags"
+        return "$EXIT_USAGE_ERROR"
+    fi
 
     APR_RUN_ACTIVE=false
     APR_LEDGER_RECORD=""
@@ -5203,7 +5285,8 @@ run_round() (
     APR_RUN_VALIDATION='{}'
     APR_REPLAY_BUNDLE='null'; APR_REPLAY_CONFIG_FILE=''; APR_REPLAY_FILE_ARGS=()
     if [[ "$show_manifest" != true && "$dry_run" != true && "$render" != true ]]; then
-        APR_RUN_ACTIVE=true
+        # Resume inspection must not publish a failed record over earlier work.
+        [[ "$resume" == true ]] || APR_RUN_ACTIVE=true
         APR_RUN_ROUND="$round_num"
         APR_RUN_WORKFLOW="$workflow"
         trap 'apr_run_cleanup "$?"' EXIT
@@ -5226,13 +5309,6 @@ run_round() (
         fi
         round_num=$(jq -r .resolved.round <<< "$APR_RUN_VALIDATION")
     fi
-    if [[ "$show_manifest" != true && ( "$dry_run" != true || "$render" == true ) ]]; then
-        if ! check_oracle; then
-            APR_RUN_ERROR_CODE=dependency_missing;apr_emit_error_code_tag dependency_missing
-            print_error "Oracle not available";return "$EXIT_DEPENDENCY_ERROR"
-        fi
-    fi
-
     verbose "Starting run_round: round=$round_num workflow=$workflow"
     verbose "Options: include_impl=$include_impl dry_run=$dry_run render=$render"
     verbose "Options: wait_mode=$wait_mode manual_login=$manual_login"
@@ -5304,6 +5380,48 @@ run_round() (
     if [[ -z "$output_dir" ]]; then
         print_error "Output directory not configured in $config_path"
         exit $EXIT_CONFIG_ERROR
+    fi
+
+    if [[ "$show_manifest" != true && "$dry_run" != true && "$render" != true ]]; then
+        local guard_data guard_result=0 guard_code=validation_failed allow_existing="$force" attach_target
+        can_prompt && allow_existing=true
+        guard_data=$(apr_run_guard_data "$workflow" "$round_num" "$(round_output_path "$output_dir" "$round_num")" \
+            "$APR_RUN_VALIDATION" "$resume" "$allow_existing") || guard_result=$?
+        if [[ "$guard_result" -ne 0 ]]; then
+            # An ordinary busy launch retains its private refusal trace.
+            # Resume is inspection; it never replaces execution evidence.
+            if [[ "$guard_result" -ne "$EXIT_BUSY_ERROR" || "$resume" == true ]]; then APR_RUN_ACTIVE=false; fi
+            case "$guard_result" in
+                12) guard_code=busy ;; 3) guard_code=dependency_missing ;; 4) guard_code=config_error ;;
+            esac
+            apr_emit_error_code_tag "$guard_code"
+            if [[ "$guard_result" -eq "$EXIT_BUSY_ERROR" ]]; then
+                print_error "This round has an active or unresolved execution; no duplicate review was started"
+                attach_target=$(jq -r '.attach_target // empty' <<< "$guard_data")
+                [[ -z "$attach_target" ]] || print_info "Inspect the retained run: apr attach $attach_target"
+            elif [[ "$guard_result" -ne 1 ]]; then
+                print_error "Cannot inspect existing run ownership; resolve the local lock/configuration error before retrying"
+            elif [[ "$resume" == true ]]; then
+                print_error "Cannot resume: retained execution does not prove an identical completed request"
+                print_info "Inspect the existing output and run ledger; use --force only to intentionally run again and retain both answers"
+            else
+                print_error "Round $round_num output already exists; refusing a noninteractive duplicate review"
+                print_info "Use --resume to reuse an identical completed request, or --force to run again and retain both answers"
+            fi
+            return "$(apr_exit_code_for_code "$guard_code")"
+        fi
+        if [[ $(jq -r .status <<< "$guard_data") == completed ]]; then
+            APR_RUN_ACTIVE=false
+            print_success "Reused completed round $round_num; no Oracle review was started"
+            print_info "Output saved to: $(jq -r .output_file <<< "$guard_data")"
+            return 0
+        fi
+    fi
+    if [[ "$show_manifest" != true && ( "$dry_run" != true || "$render" == true ) ]]; then
+        if ! check_oracle; then
+            APR_RUN_ERROR_CODE=dependency_missing;apr_emit_error_code_tag dependency_missing
+            print_error "Oracle not available";return "$EXIT_DEPENDENCY_ERROR"
+        fi
     fi
 
     # Preserve existing preflight diagnostics/order. The standalone metadata
@@ -5383,11 +5501,12 @@ run_round() (
         local file_size
         file_size=$(du -h "$output_file" 2>/dev/null | cut -f1)
         print_warning "Round $round_num output already exists ($file_size)"
-        if can_prompt; then
+        if [[ "$force" != true ]] && can_prompt; then
             if ! confirm "Run again and retain both outputs?"; then
                 print_info "Cancelled. Use a different round number or backup the file."
                 exit $EXIT_SUCCESS
             fi
+            rerun_confirmed=true
         fi
     fi
 
@@ -5521,6 +5640,19 @@ run_round() (
         exit $EXIT_CONFIG_ERROR
     fi
 
+    # Another completed run may have arrived after the offline guard. Keep
+    # duplicate execution explicit under the ownership used for publication.
+    if [[ ( -e "$output_file" || -L "$output_file" ) && "$force" != true && "$rerun_confirmed" != true ]]; then
+        APR_RUN_ACTIVE=false
+        apr_emit_error_code_tag validation_failed
+        print_error "Output appeared before run ownership; use --resume or --force after inspecting it"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+
+    # Round ownership and the occupied-output recheck are complete. Enabling
+    # cleanup here finalizes a partial begin without mutating earlier evidence
+    # on validation/provider failures during resume inspection.
+    APR_RUN_ACTIVE=true
     local begin_result=0
     apr_run_begin "$workflow" "$round_num" "$slug" "$config_path" "$output_file" || begin_result=$?
     if [[ "$begin_result" -ne 0 ]]; then
@@ -7943,6 +8075,11 @@ robot_run() (
     local workflow="${WORKFLOW:-default}"
     local include_impl="${INCLUDE_IMPL:-false}"
     local impl_reason=optional
+    local resume="${RUN_RESUME:-false}" force="${RUN_FORCE:-false}"
+    if [[ "$resume" == true && ( "$force" == true || "${APR_NO_LINT:-0}" == 1 ) ]]; then
+        robot_fail usage_error '{"kind":"resume_options"}' "--resume requires local lint and cannot be combined with --force"
+        return $?
+    fi
     APR_RUN_ACTIVE=false
     APR_LEDGER_RECORD=""
     APR_RUN_OUTPUT=""
@@ -7969,7 +8106,8 @@ robot_run() (
         return $?
     fi
 
-    APR_RUN_ACTIVE=true
+    # Resume remains inspection until this process owns a new run record.
+    [[ "$resume" == true ]] || APR_RUN_ACTIVE=true
     APR_RUN_ROUND="$round_num"
     APR_RUN_WORKFLOW="$workflow"
     trap 'apr_run_cleanup "$?"' EXIT
@@ -7988,12 +8126,6 @@ robot_run() (
         return $?
     fi
     if [[ "${APR_NO_LINT:-0}" != 1 ]]; then round_num=$(jq -r .resolved.round <<< "$local_validation"); fi
-
-    # Check Oracle
-    if ! check_oracle; then
-        robot_fail "dependency_missing" '{"dependency":"oracle"}' "Oracle not available"
-        return $?
-    fi
 
     # Load workflow config
     local config_path="$CONFIG_DIR/workflows/$workflow.yaml"
@@ -8014,21 +8146,6 @@ robot_run() (
     output_dir=$(yaml_unquote "$(get_config_value "output_dir" "$config_path")")
     impl_every_n=$(yaml_unquote "$(get_config_value "impl_every_n" "$config_path")")
     thinking_time=$(yaml_unquote "$(get_config_value "thinking_time" "$config_path")")
-    fi
-
-    oracle_detect_features full "$thinking_time" || true
-    if [[ -n "$ORACLE_THINKING_TIME_ERROR" ]]; then
-        robot_fail "dependency_missing" "$(jq -nc \
-            --arg dep "oracle" \
-            --arg tt "$thinking_time" \
-            --arg cmd "${ORACLE_CMD[*]}" \
-            --arg ver "$ORACLE_THINKING_TIME_VERSION" \
-            --arg node "$ORACLE_THINKING_TIME_NODE_VERSION" \
-            --arg allowed "$ORACLE_THINKING_TIME_ALLOWED" \
-            --arg msg "$ORACLE_THINKING_TIME_ERROR" \
-            '{dependency:$dep, reason:"unsupported_thinking_time", thinking_time:$tt, oracle_cmd:$cmd, oracle_version:(if $ver=="" then null else $ver end), node_version:(if $node=="" then null else $node end), allowed_choices:(if $allowed=="" then null else $allowed end), error:$msg}')" \
-            "$ORACLE_THINKING_TIME_HINT"
-        return $?
     fi
 
     # Auto-include implementation every N rounds if configured
@@ -8075,9 +8192,47 @@ robot_run() (
     slug=$(round_slug "$workflow" "$round_num" "$include_impl")
     output_file=$(round_output_path "$output_dir" "$round_num")
 
-    # Check if output file already exists (Robot mode safety)
-    if [[ -e "$output_file" || -L "$output_file" ]]; then
-        robot_fail "validation_failed" "$(jq -nc --arg path "$output_file" '{kind:"output_exists", file: $path}')" "Output file already exists"
+    local guard_data guard_result=0 guard_code=validation_failed guard_hint
+    guard_data=$(apr_run_guard_data "$workflow" "$round_num" "$output_file" "$local_validation" "$resume" "$force") || guard_result=$?
+    if [[ "$guard_result" -ne 0 ]]; then
+        # Queue execution still needs its own failed terminal record for
+        # reconciliation. Direct inspection preserves the earlier canonical.
+        if [[ -z "${APR_QUEUE_ENTRY_ID:-}" && ( "$guard_result" -ne "$EXIT_BUSY_ERROR" || "$resume" == true ) ]]; then APR_RUN_ACTIVE=false; fi
+        case "$guard_result" in
+            12) guard_code=busy ;; 3) guard_code=dependency_missing ;; 4) guard_code=config_error ;;
+        esac
+        guard_hint="Output file already exists; use --resume for an identical completed request or --force to retain both answers"
+        [[ "$resume" != true ]] || guard_hint="Cannot prove an identical completed request; inspect the retained run before intentionally using --force"
+        if [[ "$guard_result" -eq "$EXIT_BUSY_ERROR" ]]; then
+            guard_hint="Active or unresolved execution; inspect the retained run without launching a duplicate"
+            local attach_target
+            attach_target=$(jq -r '.attach_target // empty' <<< "$guard_data")
+            [[ -z "$attach_target" ]] || guard_hint="Inspect the retained run: apr attach $attach_target"
+        fi
+        robot_fail "$guard_code" "$guard_data" "$guard_hint"
+        return $?
+    fi
+    if [[ $(jq -r .status <<< "$guard_data") == completed ]]; then
+        APR_RUN_ACTIVE=false
+        guard_data=$(jq -c '.slug=null | .session_id=null | .attach_target=("run:"+.workflow+":"+.run_id)' <<< "$guard_data") || return "$EXIT_CONFIG_ERROR"
+        robot_json true ok "$guard_data" "Reused the validated completed result without invoking Oracle"
+        return 0
+    fi
+
+    # Only a new execution needs Oracle. Resume and occupied-output refusal
+    # above remain local even when no provider is installed.
+    if ! check_oracle; then
+        robot_fail "dependency_missing" '{"dependency":"oracle"}' "Oracle not available"
+        return $?
+    fi
+    oracle_detect_features full "$thinking_time" || true
+    if [[ -n "$ORACLE_THINKING_TIME_ERROR" ]]; then
+        robot_fail "dependency_missing" "$(jq -nc \
+            --arg dep "oracle" --arg tt "$thinking_time" --arg cmd "${ORACLE_CMD[*]}" \
+            --arg ver "$ORACLE_THINKING_TIME_VERSION" --arg node "$ORACLE_THINKING_TIME_NODE_VERSION" \
+            --arg allowed "$ORACLE_THINKING_TIME_ALLOWED" --arg msg "$ORACLE_THINKING_TIME_ERROR" \
+            '{dependency:$dep, reason:"unsupported_thinking_time", thinking_time:$tt, oracle_cmd:$cmd, oracle_version:(if $ver=="" then null else $ver end), node_version:(if $node=="" then null else $node end), allowed_choices:(if $allowed=="" then null else $allowed end), error:$msg}')" \
+            "$ORACLE_THINKING_TIME_HINT"
         return $?
     fi
 
@@ -8098,10 +8253,15 @@ robot_run() (
 
     # Repeat the occupied-path guard under round ownership: another completed
     # run may have published between the first check and lock acquisition.
-    if [[ -e "$output_file" || -L "$output_file" ]]; then
+    if [[ ( -e "$output_file" || -L "$output_file" ) && "$force" != true ]]; then
+        [[ -n "${APR_QUEUE_ENTRY_ID:-}" ]] || APR_RUN_ACTIVE=false
         robot_fail validation_failed "$(jq -nc --arg path "$output_file" '{kind:"output_exists",file:$path}')" "Output file already exists"
         return $?
     fi
+    # Round ownership and the occupied-output recheck are complete. Enabling
+    # cleanup here finalizes a partial begin without mutating earlier evidence
+    # on validation/provider failures during resume inspection.
+    APR_RUN_ACTIVE=true
     local begin_result=0
     apr_run_begin "$workflow" "$round_num" "$slug" "$config_path" "$output_file" || begin_result=$?
     if [[ "$begin_result" -ne 0 ]]; then
@@ -8646,6 +8806,8 @@ robot_help() {
             "--round N": "Round for lint, validate, render or workflow explain",
             "--fail-on-warn": "Promote local policy warnings and scan fenced prompt examples",
             "--no-lint": "Explicitly bypass local lint for run; recorded in ledger",
+            "--resume": "Reuse a proven identical completed run offline; active/unresolved executions return busy",
+            "--force": "Intentionally rerun and retain both answers; never bypass active run ownership",
             "-f, --format FORMAT": "Robot output format: json or toon (env: APR_OUTPUT_FORMAT, TOON_DEFAULT_FORMAT)",
             "--stats": "Show token savings statistics (JSON vs TOON byte comparison)",
             "--compact": "Minified JSON output"
@@ -8656,6 +8818,7 @@ robot_help() {
             "apr robot validate 1 -w myspec",
             "apr robot render 1 -w myspec",
             "apr robot run 1",
+            "apr robot run 1 --resume",
             "apr robot show 3 -w myspec",
             "apr robot diff 3 -w myspec",
             "apr robot diff 3 2 -w myspec",
@@ -8688,6 +8851,8 @@ cmd_robot() {
     # Parse robot-specific options
     local robot_cmd=""
     local robot_args=()
+    RUN_RESUME=false
+    RUN_FORCE=false
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -8695,6 +8860,10 @@ cmd_robot() {
                 export APR_FAIL_ON_WARN=1;shift ;;
             --no-lint)
                 export APR_NO_LINT=1;shift ;;
+            --resume)
+                RUN_RESUME=true;shift ;;
+            --force)
+                RUN_FORCE=true;shift ;;
             --round)
                 [[ -n "${2:-}" ]] || { robot_fail usage_error '{}' "--round requires an integer";return $?; }
                 LINT_ROUND="$2";shift 2 ;;
@@ -8773,6 +8942,10 @@ cmd_robot() {
     }
 
     robot_cmd="${robot_cmd:-help}"
+    if [[ "$robot_cmd" != run && ( "$RUN_RESUME" == true || "$RUN_FORCE" == true ) ]]; then
+        robot_fail usage_error '{"kind":"run_option"}' "--resume and --force require robot run"
+        return $?
+    fi
 
     case "$robot_cmd" in
         doctor)
@@ -8897,6 +9070,8 @@ show_help() {
         gum style --faint "  --round N            Round for lint or workflow explain (default 1)" >&2
         gum style --faint "  --fail-on-warn       Strict local policy; includes fenced prompt examples" >&2
         gum style --faint "  --no-lint            Explicit direct-run bypass, recorded in ledger" >&2
+        gum style --faint "  --resume             Reuse a proven identical completed run offline" >&2
+        gum style --faint "  --force              Intentionally rerun, retaining both answers" >&2
         gum style --faint "  --retry/--no-retry   Enable/disable auto-retry (default: enabled)" >&2
         gum style --faint "  --hours NUM          Status window in hours (default: 72)" >&2
         gum style --faint "  --detailed           Show detailed metrics in stats" >&2
@@ -9015,6 +9190,8 @@ show_help() {
         echo "  --round N            Round for lint or workflow explain (default 1)" >&2
         echo "  --fail-on-warn       Strict local policy; includes fenced prompt examples" >&2
         echo "  --no-lint            Explicit direct-run bypass, recorded in ledger" >&2
+        echo "  --resume             Reuse a proven identical completed run offline" >&2
+        echo "  --force              Intentionally rerun, retaining both answers" >&2
         echo "  --retry/--no-retry   Enable/disable auto-retry (default: enabled)" >&2
         echo "  --hours NUM          Status window in hours (default: 72)" >&2
         echo "  --detailed           Show detailed metrics in stats" >&2
@@ -9082,11 +9259,14 @@ main() {
         exit $EXIT_SUCCESS
     fi
 
+    # Resume is a local observation until an absent round needs execution.
+    # Even opt-in update probes must not turn completed-result reuse into I/O.
+    local resume_requested=false
     # Check for quiet flag early
     for arg in "$@"; do
+        [[ "$arg" != --resume ]] || resume_requested=true
         if [[ "$arg" == "-q" || "$arg" == "--quiet" ]]; then
             QUIET_MODE=true
-            break
         fi
     done
 
@@ -9094,10 +9274,12 @@ main() {
     check_gum || true
 
     # Check for updates (opt-in, non-blocking)
-    case "${1:-}" in
-        doctor|lint|queue|replay|robot|workflow) ;;
-        *) check_for_updates ;;
-    esac
+    if [[ "$resume_requested" != true ]]; then
+        case "${1:-}" in
+            doctor|lint|queue|replay|robot|workflow) ;;
+            *) check_for_updates ;;
+        esac
+    fi
 
     # Check Oracle availability (not needed for some commands)
     local command="${1:-help}"
@@ -9137,6 +9319,8 @@ main() {
     MANUAL_LOGIN=false
     KEEP_BROWSER=false
     SKIP_PREFLIGHT=false
+    RUN_RESUME=false
+    RUN_FORCE=false
     ENABLE_RETRY=true
     INTEGRATE_OUTPUT=""
     STATUS_HOURS="${APR_STATUS_HOURS:-72}"
@@ -9156,6 +9340,11 @@ main() {
                 export APR_FAIL_ON_WARN=1;shift ;;
             --no-lint)
                 export APR_NO_LINT=1;shift ;;
+            --resume)
+                if [[ "$command" != run ]] && ! is_non_negative_int "$command"; then
+                    print_error "--resume requires run"; return "$EXIT_USAGE_ERROR"
+                fi
+                RUN_RESUME=true;shift ;;
             --round)
                 [[ ( "$command" == lint || "$command" == workflow ) && -n "${2:-}" ]] || { print_error "--round requires lint or workflow explain and an integer";return "$EXIT_USAGE_ERROR"; }
                 LINT_ROUND="$2";shift 2 ;;
@@ -9286,7 +9475,9 @@ main() {
                 shift
                 ;;
             --force)
-                BACKFILL_FORCE=true
+                if [[ "$command" == run ]] || is_non_negative_int "$command"; then RUN_FORCE=true
+                elif [[ "$command" == backfill ]]; then BACKFILL_FORCE=true
+                else print_error "--force requires run or backfill"; return "$EXIT_USAGE_ERROR";fi
                 shift
                 ;;
             -q|--quiet)

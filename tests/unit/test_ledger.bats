@@ -505,7 +505,7 @@ EOF
     runtime_cli_fixture missing
     for ((i=0;i<100;i++)); do printf 'An earlier complete useful answer that must survive.\n'; done > .apr/rounds/default/round_1.md
     cp .apr/rounds/default/round_1.md "$TEST_DIR/prior-answer"
-    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight --force
     [[ "$CAPTURED_STATUS" -eq 1 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
     cmp "$TEST_DIR/prior-answer" .apr/rounds/default/round_1.md
     local ledger=.apr/rounds/default/round_1.meta.json id
@@ -590,7 +590,7 @@ EOF
     runtime_cli_fixture native_partial
     for ((i=0;i<100;i++)); do printf 'An earlier correct useful answer that must survive.\n'; done > .apr/rounds/default/round_1.md
     cp .apr/rounds/default/round_1.md "$TEST_DIR/prior-answer"
-    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight --force
     [[ "$CAPTURED_STATUS" -eq 19 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
     cmp "$TEST_DIR/prior-answer" .apr/rounds/default/round_1.md
     local ledger=.apr/rounds/default/round_1.meta.json
@@ -603,7 +603,7 @@ EOF
     runtime_cli_fixture
     for ((i=0;i<100;i++)); do printf 'An earlier complete useful answer that must survive.\n'; done > .apr/rounds/default/round_1.md
     cp .apr/rounds/default/round_1.md "$TEST_DIR/prior-answer"
-    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight --force
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
     cmp "$TEST_DIR/prior-answer" .apr/rounds/default/round_1.md
     local output ledger=.apr/rounds/default/round_1.meta.json id
