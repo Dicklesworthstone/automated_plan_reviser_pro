@@ -2853,6 +2853,7 @@ validate_workflow_local() {
     local VALIDATION_ERRORS='[]' VALIDATION_WARNINGS='[]' resolved='{}' policy_warnings='[]' policy_overrides='[]'
     local config="$CONFIG_DIR/workflows/$workflow.yaml" code=ok
     local max_prompt_bytes="${APR_MAX_PROMPT_BYTES-120000}" prompt_bytes=null
+    local max_bundle_bytes="${APR_MAX_BUNDLE_BYTES-200000}" bundle_budget=null
     if ! is_valid_workflow_name "$workflow"; then
         validation_add_finding error usage_error "Invalid workflow name" "Use letters, digits, dots, hyphens and underscores" "" workflow
     fi
@@ -2871,6 +2872,11 @@ validate_workflow_local() {
         validation_add_finding error config_error "APR_MAX_PROMPT_BYTES must be a positive decimal integer of at most nine digits" "Unset APR_MAX_PROMPT_BYTES to use 120000 bytes, or set it to a positive byte count" "" APR_MAX_PROMPT_BYTES
     else
         max_prompt_bytes=$((10#$max_prompt_bytes))
+    fi
+    if [[ ! "$max_bundle_bytes" =~ ^[0-9]{1,9}$ ]] || ((10#$max_bundle_bytes == 0)); then
+        validation_add_finding error config_error "APR_MAX_BUNDLE_BYTES must be a positive decimal integer of at most nine digits" "Unset APR_MAX_BUNDLE_BYTES to use 200000 bytes, or set it to a positive byte count" "" APR_MAX_BUNDLE_BYTES || return "$EXIT_CONFIG_ERROR"
+    else
+        max_bundle_bytes=$((10#$max_bundle_bytes))
     fi
     if [[ "$VALIDATION_ERRORS" == '[]' ]]; then
         while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
@@ -3010,6 +3016,27 @@ validate_workflow_local() {
                             validation_add_finding error validation_failed "Assembled prompt is ${prompt_bytes} bytes, exceeding the ${max_prompt_bytes}-byte APR prompt budget" "Shorten the template or use EXCERPT for large FILE includes; intentionally override with APR_MAX_PROMPT_BYTES" "$config" prompt \
                                 "$(jq -nc --argjson bytes "$prompt_bytes" --argjson limit "$max_prompt_bytes" '{kind:"prompt_budget",prompt_bytes:$bytes,max_prompt_bytes:$limit}')"
                         fi
+                        # Oracle appends every selected --file after -p. Count all
+                        # supplied bytes, including repeated source paths and directive
+                        # expansions, plus an explicit per-file framing reserve.
+                        # Oracle controls that framing; this is not a measured
+                        # browser payload or a guarantee of provider acceptance.
+                        bundle_budget=$(jq -nc --argjson prompt "$prompt_bytes" --argjson manifest "$manifest" --argjson limit "$max_bundle_bytes" '
+                            ($manifest.files | map(select(.included) | {role,path,bytes}) |
+                                sort_by(if .role=="readme" then 0 elif .role=="implementation" then 1 else 2 end)) as $files |
+                            ($files | map(.bytes) | add // 0) as $attachments |
+                            (($files | length) * 4096) as $reserve |
+                            {accounting:"content_plus_framing_reserve",prompt_bytes:$prompt,attachment_bytes:$attachments,
+                             content_bytes:($prompt+$attachments),framing_reserve_bytes:$reserve,per_file_framing_reserve_bytes:4096,
+                             total_bytes:($prompt+$attachments+$reserve),max_bytes:$limit,per_file_bytes:$files}
+                        ') || return "$EXIT_CONFIG_ERROR"
+                        local bundle_bytes bundle_details
+                        bundle_bytes=$(jq -r .total_bytes <<< "$bundle_budget") || return "$EXIT_CONFIG_ERROR"
+                        if ((bundle_bytes > max_bundle_bytes)); then
+                            bundle_details=$(jq -c '.+{kind:"bundle_budget"}' <<< "$bundle_budget") || return "$EXIT_CONFIG_ERROR"
+                            validation_add_finding error validation_failed "Review bundle is budgeted at ${bundle_bytes} bytes, exceeding the ${max_bundle_bytes}-byte APR bundle budget (prompt, selected documents and framing reserve)" "Shorten the selected documents or omit optional implementation context; intentionally override with APR_MAX_BUNDLE_BYTES" "$config" documents \
+                                "$bundle_details" || return "$EXIT_CONFIG_ERROR"
+                        fi
                     fi
                 fi
                 local prompt_hash='' template_source slug output_path=''
@@ -3021,11 +3048,11 @@ validate_workflow_local() {
                     --arg readme "$readme" --arg spec "$spec" --arg impl "$impl" --arg model "$model" --arg thinking "$thinking" --arg output "$output" \
                     --arg template "$template_source" --arg slug "$slug" --arg output_path "$output_path" --arg directives "$directives" \
                     --argjson requested "$requested" --argjson effective "$effective" --arg reason "$reason" --argjson manifest "$manifest" --arg hash "$prompt_hash" --arg cadence "$raw_cadence" \
-                    --argjson prompt_bytes "$prompt_bytes" --argjson max_prompt_bytes "$max_prompt_bytes" \
+                    --argjson prompt_bytes "$prompt_bytes" --argjson max_prompt_bytes "$max_prompt_bytes" --argjson bundle_budget "$bundle_budget" \
                     '{workflow:$workflow,round:$round,config_path:$config,readme_path:$readme,spec_path:$spec,implementation_path:$impl,model:$model,thinking_time:$thinking,
                       engine:"browser",template_source:$template,template_directives:($directives=="true"),slug:$slug,output_path:$output_path,
                       output_dir:$output,impl_every_n:$cadence,include_impl_requested:$requested,include_impl_effective:$effective,impl_reason:$reason,manifest:$manifest,
-                      prompt_hash:(if $hash=="" then null else $hash end),prompt_bytes:$prompt_bytes,max_prompt_bytes:$max_prompt_bytes}') || return "$EXIT_CONFIG_ERROR"
+                      prompt_hash:(if $hash=="" then null else $hash end),prompt_bytes:$prompt_bytes,max_prompt_bytes:$max_prompt_bytes,bundle_budget:$bundle_budget}') || return "$EXIT_CONFIG_ERROR"
                 if ((10#$round > 1)) && [[ -n "$output" ]]; then
                     local previous=$((10#$round-1)) previous_file
                     previous_file=$(round_output_path "$output" "$previous")
@@ -3060,6 +3087,13 @@ render_local_validation() {
     local result="$1" message
     while IFS= read -r message; do print_error "$message"; done < <(jq -r '.errors[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"+([(.details.hits // [])[]|" Prompt line \(.line): \(.text)"]|join(""))' <<< "$result")
     while IFS= read -r message; do print_warning "$message"; done < <(jq -r '.warnings[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"' <<< "$result")
+    if [[ "$QUIET_MODE" != true ]]; then
+        while IFS= read -r message; do print_info "$message"; done < <(jq -r '
+            .resolved.bundle_budget | select(type=="object") |
+            "Bundle budget: \(.total_bytes)/\(.max_bytes) bytes (prompt \(.prompt_bytes), attachments \(.attachment_bytes), framing reserve \(.framing_reserve_bytes))",
+            (.per_file_bytes[] | "  \(.role): \(.bytes) bytes")
+        ' <<< "$result")
+    fi
 }
 
 cmd_lint() {
@@ -4282,7 +4316,8 @@ apr_bind_validation() {
         local candidate validation
         validation=$(jq -c --argjson strict "$([[ "${APR_FAIL_ON_WARN:-0}" == 1 ]] && echo true || echo false)" \
             --argjson bypass "$([[ "${APR_NO_LINT:-0}" == 1 ]] && echo true || echo false)" \
-            '{strict:$strict,bypassed:$bypass,policy_warnings:(.policy_warnings // []),policy_overrides:(.policy_overrides // [])}' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
+            '{strict:$strict,bypassed:$bypass,policy_warnings:(.policy_warnings // []),policy_overrides:(.policy_overrides // []),
+              bundle_budget:(.resolved.bundle_budget // null)}' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
         candidate=$(umask 077;mktemp "${APR_LEDGER_FILE%/*}/.ledger-validation.XXXXXX") || return "$EXIT_CONFIG_ERROR"
         jq -c --argjson validation "$validation" '.validation=$validation' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
         ledger_publish "$candidate" || return $?
@@ -8807,7 +8842,7 @@ robot_render() {
     data=$(jq -c --rawfile prompt <(printf '%s' "$prompt") '
         . as $validation | .resolved |
         {workflow,round,include_impl_requested,include_impl_effective,template_directives,manifest,
-         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,prompt_bytes,max_prompt_bytes,warnings:$validation.warnings}
+         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,prompt_bytes,max_prompt_bytes,bundle_budget,warnings:$validation.warnings}
     ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
     robot_json true ok "$data"
 }

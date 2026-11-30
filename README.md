@@ -1091,16 +1091,41 @@ Every directive requires a readable regular text file. Missing, unreadable,
 binary or invalid UTF-8 inputs fail before Oracle starts. `EXCERPT` bounds the
 amount of context included; APR does not silently trim an oversized inclusion.
 
-The complete assembled prompt has a local budget of **120,000 bytes** by default.
-Set `APR_MAX_PROMPT_BYTES` to a positive decimal byte count of at most nine digits
-to change it. This counts the manifest and expanded instructions in the final
-`-p` argument; separately attached document bytes are not included. Lint's
-`resolved` object and robot render's `data` object report `prompt_bytes` and
-`max_prompt_bytes`. Oversized prompts fail local validation before provider
-discovery. Use `EXCERPT` or shorten the instructions to reduce them. APR does not
-automatically trim content, and this local budget does not guarantee acceptance
-by every provider or operating system. The existing explicit `--no-lint` policy
-bypass also bypasses this budget.
+APR checks two local byte budgets before provider discovery. The exact final
+`-p` argument, including the manifest and expanded instructions, defaults to
+**120,000 bytes** (`APR_MAX_PROMPT_BYTES`). The entire review bundle defaults to
+**200,000 bytes** (`APR_MAX_BUNDLE_BYTES`): exact `-p` bytes plus the raw bytes of
+every selected README, specification and implementation attachment, plus a
+**4,096-byte framing reserve per attachment**. An unselected or absent optional
+implementation contributes no bytes or reserve. Content repeated through a
+`FILE` directive and an attachment counts in both places because both are sent.
+
+The framing reserve allows for Oracle's file headings and separators. It is
+an explicit allowance, not a measurement of Oracle's final browser payload;
+provider versions and UI limits can differ. APR reports exact supplied content
+bytes separately from this reserve. Neither budget guarantees acceptance by
+every provider or operating system. Raising the bundle limit leaves the
+independent `-p` limit in effect.
+
+Set either environment variable to a positive decimal byte count of at most
+nine digits to change its limit. Oversized runs fail locally with an actionable
+finding before any Oracle probe or review starts. Shorten selected documents,
+omit optional implementation context, or use `EXCERPT` for large directive
+inclusions. APR does not silently trim content. The existing explicit
+`--no-lint` policy bypass skips both budgets and records that choice; queue
+workers always enforce them.
+
+Lint's `resolved` object and robot render's `data` object report `prompt_bytes`,
+`max_prompt_bytes`, and `bundle_budget`. The latter contains `prompt_bytes`,
+`attachment_bytes`, their sum `content_bytes`, `framing_reserve_bytes`,
+`per_file_framing_reserve_bytes`, `total_bytes`, `max_bytes`, and
+`per_file_bytes` (role, path and byte count for each selected attachment).
+Its `accounting` value is `content_plus_framing_reserve`. Human lint and run
+output print the same component counts to stderr. Run ledgers retain this
+observation under `validation.bundle_budget` for accepted and refused runs;
+explicitly bypassed validation records `null`. Retained copies and prompt hashes
+are checked against the accepted observation before a producer can start, so
+files growing after validation cannot silently substitute a larger bundle.
 
 Expansion is a single pass over authored template text. Included contents are
 never interpreted as more directives. An unknown or malformed directive, a
@@ -2296,6 +2321,8 @@ sudo apt-get install jq
 |----------|-------------|---------|
 | `APR_MAX_RETRIES` | Maximum Oracle retry attempts | `3` |
 | `APR_INITIAL_BACKOFF` | Initial retry delay (seconds) | `10` |
+| `APR_MAX_PROMPT_BYTES` | Maximum exact final `-p` argument bytes | `120000` |
+| `APR_MAX_BUNDLE_BYTES` | Maximum prompt and selected attachment bytes plus 4096 framing bytes per attachment | `200000` |
 
 ### Oracle Completion Gate and Recovery
 
