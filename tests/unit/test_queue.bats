@@ -35,6 +35,23 @@ EOF
     export PATH="$TEST_DIR/probe-bin:$PATH"
 }
 
+queue_test_failed_scalar_reader() {
+    export APR_QUEUE_FAIL_FIELD="$1"
+    APR_QUEUE_REAL_AWK=$(command -v awk)
+    export APR_QUEUE_REAL_AWK
+    cat > "$TEST_DIR/probe-bin/awk" <<'EOF'
+#!/usr/bin/env bash
+for argument in "$@"; do
+    if [[ "$argument" == "key=$APR_QUEUE_FAIL_FIELD" ]]; then
+        printf 'fixture reader failed for %s\n' "$APR_QUEUE_FAIL_FIELD" >&2
+        exit 9
+    fi
+done
+exec "$APR_QUEUE_REAL_AWK" "$@"
+EOF
+    chmod +x "$TEST_DIR/probe-bin/awk"
+}
+
 @test "queue lint: human and robot lint stay offline even with opt-in updates and leading robot flags" {
     queue_test_workflow
     export APR_CHECK_UPDATES=1
@@ -150,6 +167,44 @@ EOF
     capture_streams validate_workflow_local default 1 false
     [[ "$CAPTURED_STDERR" == *'fixture reader failed'* ]]
     jq -e '.valid==false and any(.errors[]; .message=="Cannot read workflow configuration")' <<< "$CAPTURED_STDOUT"
+}
+
+@test "queue lint: optional scalar reader failure keeps public JSON findings and diagnostics" {
+    queue_test_workflow
+    queue_test_failed_scalar_reader template_directives
+
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.valid==false and .code=="config_error" and (.warnings|type)=="array" and .resolved=={} and any(.errors[]; .code=="config_error" and .message=="Cannot read workflow configuration" and .source.file==".apr/workflows/default.yaml")' <<< "$CAPTURED_STDOUT"
+    [[ "$CAPTURED_STDERR" == *'fixture reader failed for template_directives'* ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=config_error'* ]]
+
+    capture_streams bash "$APR_SCRIPT" robot validate 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.valid==false and .data.resolved=={} and any(.data.findings.errors[]; .code=="config_error" and .message=="Cannot read workflow configuration")' <<< "$CAPTURED_STDOUT"
+    [[ "$CAPTURED_STDERR" == *'fixture reader failed for template_directives'* ]]
+    [[ ! -f "$APR_QUEUE_PROBES" && ! -f "$APR_QUEUE_NETWORK" ]]
+}
+
+@test "queue run: failed document policy reader gates human and robot producers with config error" {
+    queue_test_workflow
+    queue_test_failed_scalar_reader readme_warn_bytes
+
+    capture_streams validate_workflow_local default 1 false
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.valid==false and .code=="config_error" and (.warnings|type)=="array" and (.resolved|type)=="object" and any(.errors[]; .code=="config_error" and .source.label=="readme_warn_bytes")' <<< "$CAPTURED_STDOUT"
+    [[ "$CAPTURED_STDERR" == *'fixture reader failed for readme_warn_bytes'* ]]
+
+    capture_streams bash "$APR_SCRIPT" run 1 --wait
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=config_error'* ]]
+    [[ "$CAPTURED_STDERR" == *'fixture reader failed for readme_warn_bytes'* ]]
+
+    capture_streams bash "$APR_SCRIPT" robot run 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error"' <<< "$CAPTURED_STDOUT"
+    [[ "$CAPTURED_STDERR" == *'fixture reader failed for readme_warn_bytes'* ]]
+    [[ ! -f "$APR_QUEUE_PROBES" && ! -f "$APR_QUEUE_NETWORK" ]]
 }
 
 @test "queue events: enqueue start finish and cancel retain exact history and FIFO identities" {

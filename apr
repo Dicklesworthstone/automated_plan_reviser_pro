@@ -2974,7 +2974,7 @@ validation_add_finding() {
                 block=1;level=indent($0);next
             }
             $0~"^[[:space:]]*" key ":[[:space:]]*" {print NR;exit}
-        ' "$file") || return "$EXIT_CONFIG_ERROR"
+        ' "$file") || source_line=null
         source_line="${source_line:-null}"
     fi
     finding=$(jq -nc --arg code "$code" --arg message "$message" --arg hint "$hint" \
@@ -3081,14 +3081,10 @@ validate_workflow_local() {
             validation_add_finding error config_error "Workflow '$workflow' not found or not readable" "Create or repair the workflow configuration" "$config" config
         else
             validate_workflow_keys "$config" || return $?
-            local directives
-            directives=$(get_config_value template_directives "$config") || return "$EXIT_CONFIG_ERROR"
-            directives=$(yaml_unquote "$directives") || return "$EXIT_CONFIG_ERROR"
-            case "$directives" in
-                ''|true|false) ;;
-                *) validation_add_finding error config_error "template_directives must be true or false" "Set template_directives: true to enable safe file directives, or false to disable them" "$config" template_directives ;;
-            esac
-            local fields=(readme spec implementation model thinking_time output_dir impl_every_n)
+            # Optional scalars must use the same failure path as required ones.
+            # An unreadable value is not an absent setting: preserve a complete
+            # validation result so every caller can report and gate the failure.
+            local fields=(readme spec implementation model thinking_time output_dir impl_every_n template_directives)
             local values=() field value read_failed=false
             for field in "${fields[@]}"; do
                 if value=$(get_config_value "$field" "$config"); then
@@ -3103,6 +3099,11 @@ validate_workflow_local() {
             else
                 local readme="${values[0]}" spec="${values[1]}" impl="${values[2]}" model="${values[3]}"
                 local thinking="${values[4]}" output="${values[5]}" cadence="${values[6]}" raw_cadence="${values[6]}" include="$requested" reason=optional
+                local directives="${values[7]}"
+                case "$directives" in
+                    ''|true|false) ;;
+                    *) validation_add_finding error config_error "template_directives must be true or false" "Set template_directives: true to enable safe file directives, or false to disable them" "$config" template_directives ;;
+                esac
                 [[ -n "$model" ]] || validation_add_finding error config_error "Model not configured in workflow" "Set oracle.model" "$config" model
                 [[ -n "$output" ]] || validation_add_finding error config_error "Output directory not configured in workflow" "Set rounds.output_dir" "$config" output_dir
                 local warning_count
@@ -3173,8 +3174,12 @@ validate_workflow_local() {
                         role=$(jq -r .role <<< "$row"); bytes=$(jq -r .bytes <<< "$row"); path=$(jq -r .path <<< "$row")
                         threshold=64;strict_threshold='';policy_invalid=false
                         for policy_field in "${role}_warn_bytes" "${role}_strict_bytes"; do
-                            policy_value=$(get_config_value "$policy_field" "$config") || return "$EXIT_CONFIG_ERROR"
-                            policy_value=$(yaml_unquote "$policy_value") || return "$EXIT_CONFIG_ERROR"
+                            if ! policy_value=$(get_config_value "$policy_field" "$config") ||
+                                ! policy_value=$(yaml_unquote "$policy_value"); then
+                                validation_add_finding error config_error "Cannot read workflow configuration" "Check readability and YAML scalar values" "$config" "$policy_field"
+                                policy_invalid=true
+                                continue
+                            fi
                             [[ -n "$policy_value" ]] || continue
                             while [[ "${#policy_value}" -gt 1 && "$policy_value" == 0* ]]; do policy_value="${policy_value#0}"; done
                             if ! is_non_negative_int "$policy_value" || [[ "${#policy_value}" -gt 9 ]]; then
