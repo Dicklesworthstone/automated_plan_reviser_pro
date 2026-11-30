@@ -1179,6 +1179,54 @@ reports `template_expansion`. Supporting context included through directives is
 part of the prompt, while the document manifest and optional acknowledgement
 continue to describe the selected `documents.*` attachments.
 
+### Migrate Legacy Workflow Templates
+
+Use the offline migration command to replace older document placeholders with
+safe file directives:
+
+```bash
+apr workflow migrate -w my-protocol          # Preview a diff and validate it
+apr workflow migrate --all                   # Preview every workflow
+apr workflow migrate -w my-protocol --apply  # Review, then confirm interactively
+apr workflow migrate -w my-protocol --yes    # Explicitly apply without prompting
+apr robot workflow migrate --all --compact  # Structured preview
+apr robot workflow migrate --all --yes --compact
+```
+
+Migration recognizes `{{README}}`, `{{SPEC}}`, and `{{IMPL}}` in the
+top-level multiline `template` and `template_with_impl` blocks, including
+case and surrounding-space variants. Each becomes a literal
+`[[APR:FILE "<configured document path>"]]` directive, and the candidate
+workflow enables `template_directives: true`. Private nested mappings and
+unrelated settings are preserved. Unknown or incomplete placeholders, missing
+role mappings, unsupported scalar templates, and paths that cannot be expressed
+safely require manual correction. A single leading `---` and trailing `...`
+document boundary is preserved; multiple YAML documents and `%` directives
+require manual migration.
+
+Both implementation selections pass through the normal offline validator
+before an apply is allowed. This includes directive expansion, placeholder
+checks, document policy, and prompt/bundle budgets. A newly included document
+that contains unresolved placeholders or exceeds a budget therefore blocks the
+migration rather than weakening lint. No Oracle discovery, network request, or
+review is performed.
+
+The default command leaves workflow files unchanged. It retains private
+candidates, exact original copies, diffs, and validation reports under
+`.apr/migrations/migrate.*/` for inspection. `--yes` explicitly authorizes
+application; `--apply` requires an interactive confirmation and is refused
+without a terminal. Repeating migration on an already migrated workflow leaves
+its bytes unchanged.
+
+`--all` validates every candidate before changing any workflow. Apply
+preserves each file's permissions, checks that the source still matches the
+reviewed original, and replaces each workflow atomically while retaining its
+backup. If a later file cannot be published, earlier successful writes remain
+recorded in `applied`/`applied_count` and the per-workflow results; inspect
+those results and the retained originals before retrying. Robot responses and
+human `--json` output include the paths, diffs, replacement counts, validation
+results, and per-workflow apply status.
+
 ### Run Ledger Contract
 
 The ledger contract is version `1.0.0`. Its canonical path is

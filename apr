@@ -3142,13 +3142,341 @@ cmd_lint() {
     return "$(apr_exit_code_for_code "$code")"
 }
 
-cmd_workflow() {
-    if [[ "${1:-}" != explain || "$#" -ne 1 ]]; then
-        local usage="Usage: apr workflow explain [--workflow NAME] [--round N] [--include-impl]"
-        if [[ "$ROBOT_MODE" == true ]]; then robot_fail usage_error '{}' "$usage"; return $?; fi
-        print_error "$usage"; apr_emit_error_code_tag usage_error; return "$EXIT_USAGE_ERROR"
+# Migrate only the public template blocks that APR actually reads. Replacements
+# are data passed through the environment, never awk escapes or shell programs.
+workflow_migration_candidate() {
+    local config="$1" candidate="$2" scan="$3" role path quoted
+    local readme='' spec='' implementation=''
+    printf '%s\n' '{"valid":false,"replacements":0,"errors":[{"kind":"transform_failed"}]}' > "$scan" || return "$EXIT_CONFIG_ERROR"
+    for role in readme spec implementation; do
+        path=$(get_config_value "$role" "$config") || return "$EXIT_CONFIG_ERROR"
+        path=$(yaml_unquote "$path") || return "$EXIT_CONFIG_ERROR"
+        quoted=''
+        if [[ -n "$path" && "$path" != *']]'* && "$path" != *'[[APR:'* && "$path" != *[[:cntrl:]]* ]]; then
+            if [[ "$path" != *\"* ]]; then quoted="\"$path\""
+            elif [[ "$path" != *\'* ]]; then quoted="'$path'"
+            fi
+        fi
+        [[ -z "$quoted" ]] || quoted="[[APR:FILE $quoted]]"
+        case "$role" in readme) readme="$quoted" ;; spec) spec="$quoted" ;; implementation) implementation="$quoted" ;; esac
+    done
+    if ! APR_MIGRATE_README="$readme" APR_MIGRATE_SPEC="$spec" APR_MIGRATE_IMPL="$implementation" \
+        APR_MIGRATE_CONFIG="$config" APR_MIGRATE_SCAN="$scan" awk '
+        function issue(kind, line) {
+            errors[++error_count] = "{\"kind\":\"" kind "\",\"line\":" line "}"
+            print ENVIRON["APR_MIGRATE_CONFIG"] ":" line ": Cannot migrate (" kind "); inspect the template and configured document paths" > "/dev/stderr"
+        }
+        function rewrite(text, line,    rest, prefix, start, finish, token, value, result) {
+            rest = text; result = ""
+            while ((start = index(rest, "{{")) > 0) {
+                prefix = substr(rest, 1, start - 1)
+                rest = substr(rest, start + 2)
+                finish = index(rest, "}}")
+                if (!finish) { issue("unterminated_placeholder", line); return text }
+                token = substr(rest, 1, finish - 1)
+                sub(/^[[:blank:]]+/, "", token); sub(/[[:blank:]]+$/, "", token)
+                token = toupper(token)
+                if (token != "README" && token != "SPEC" && token != "IMPL") {
+                    issue("unknown_placeholder", line); return text
+                }
+                value = ENVIRON["APR_MIGRATE_" token]
+                if (value == "") { issue("unmapped_document", line); return text }
+                rest = substr(rest, finish + 2)
+                if (substr(rest, 1, 1) == "}") { issue("ambiguous_placeholder", line); return text }
+                result = result prefix value
+                replacements++
+            }
+            return result rest
+        }
+        {
+            lines[NR] = $0
+            text = $0; sub(/\r$/, "", text)
+            match(text, /^[[:blank:]]*/); indent = RLENGTH
+            if (block && (text ~ /^[[:blank:]]*$/ || indent > level)) {
+                if (selected) {
+                    if (text !~ /^[[:blank:]]*$/) {
+                        if (!content_indent) content_indent = indent
+                        if (indent < content_indent) issue("ambiguous_indentation", NR)
+                    }
+                    lines[NR] = rewrite($0, NR)
+                }
+                next
+            }
+            block = selected = 0
+            if (text ~ /^[[:blank:]]*(#|$)/) next
+            if (indent == 0 && text ~ /^---[[:blank:]]*(#.*)?$/) {
+                if (document_start || document_end || seen_content) issue("multiple_yaml_documents", NR)
+                document_start = NR; next
+            }
+            if (indent == 0 && text ~ /^\.\.\.[[:blank:]]*(#.*)?$/) {
+                if (document_end) issue("multiple_document_ends", NR)
+                document_end = NR; next
+            }
+            if (document_end) issue("content_after_document_end", NR)
+            if (indent == 0 && text ~ /^%/) issue("unsupported_yaml_directive", NR)
+            seen_content = 1
+            if (text ~ /^[[:blank:]]*[[:alnum:]_.-]+:[[:blank:]]*[|>][-+]?[[:blank:]]*(#.*)?$/) {
+                block = 1; level = indent; content_indent = 0
+                selected = (indent == 0 && text ~ /^(template|template_with_impl):/)
+                next
+            }
+            if (indent == 0 && text ~ /^template_directives:/) {
+                if (toggle) issue("duplicate_directive_toggle", NR)
+                toggle = NR
+                if (text !~ /^template_directives:[[:blank:]]*(true|false|"true"|"false"|\047true\047|\047false\047)[[:blank:]]*(#.*)?$/)
+                    issue("invalid_directive_toggle", NR)
+            }
+            if (indent == 0 && text ~ /^(template|template_with_impl):/)
+                issue("unsupported_template_scalar", NR)
+        }
+        END {
+            report = ENVIRON["APR_MIGRATE_SCAN"]
+            printf "{\"valid\":%s,\"replacements\":%d,\"errors\":[", error_count ? "false" : "true", replacements > report
+            for (index_error = 1; index_error <= error_count; index_error++)
+                printf "%s%s", index_error == 1 ? "" : ",", errors[index_error] > report
+            print "]}" > report
+            close(report)
+            if (error_count) exit 4
+            if (replacements) {
+                if (toggle) {
+                    comment = lines[toggle]
+                    sub(/\r$/, "", comment)
+                    if (match(comment, /[[:blank:]]+#/)) comment = substr(comment, RSTART)
+                    else comment = ""
+                    lines[toggle] = "template_directives: true" comment (lines[toggle] ~ /\r$/ ? "\r" : "")
+                } else if (!document_start) print "template_directives: true" (lines[1] ~ /\r$/ ? "\r" : "")
+            }
+            for (line_number = 1; line_number <= NR; line_number++) {
+                print lines[line_number]
+                if (replacements && !toggle && line_number == document_start)
+                    print "template_directives: true" (lines[line_number] ~ /\r$/ ? "\r" : "")
+            }
+        }
+    ' "$config" > "$candidate"; then
+        return "$EXIT_CONFIG_ERROR"
     fi
-    cmd_lint "${LINT_ROUND:-1}" explain
+    # An already migrated workflow is byte-identical, including its EOF newline.
+    if [[ $(jq -r .replacements "$scan") == 0 ]]; then
+        cp "$config" "$candidate" || return "$EXIT_CONFIG_ERROR"
+    fi
+}
+
+# The original copy is retained. Check source bytes again after preparing the
+# replacement; a cooperative migration lock serializes APR writers, while the
+# byte checks also catch edits made by other tools during review.
+workflow_migration_publish() {
+    local source="$1" original="$2" candidate="$3" original_hash="$4" candidate_hash="$5" replacement
+    if [[ ! -f "$source" || -L "$source" || ! -w "$source" || -L "$original" || -L "$candidate" ]] ||
+        [[ $(document_sha256_stdin < "$original") != "$original_hash" || $(document_sha256_stdin < "$candidate") != "$candidate_hash" ]] ||
+        ! cmp -s "$source" "$original"; then
+        print_error "Workflow changed or is not writable: $source"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    replacement=$(umask 077; mktemp "$source.migrate.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    cp -p "$source" "$replacement" && cat "$candidate" > "$replacement" || return "$EXIT_CONFIG_ERROR"
+    if [[ ! -f "$source" || -L "$source" ]] || ! cmp -s "$source" "$original" ||
+        [[ $(document_sha256_stdin < "$source") != "$original_hash" || $(document_sha256_stdin < "$replacement") != "$candidate_hash" ]]; then
+        print_error "Workflow changed during migration; preserved source and staged files: $source"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    mv "$replacement" "$source" || return "$EXIT_CONFIG_ERROR"
+}
+
+workflow_migration_emit() {
+    local code="$1" data="$2" hint="$3"
+    [[ -n "$data" ]] || data='{"applied":false,"applied_count":0,"workflows":[]}'
+    if ! command -v jq >/dev/null; then
+        print_error "$hint"
+        apr_emit_error_code_tag "$code"
+        return "$(apr_exit_code_for_code "$code")"
+    fi
+    if [[ "$ROBOT_MODE" == true ]]; then
+        robot_json "$([[ "$code" == ok ]] && printf true || printf false)" "$code" "$data" "$hint"
+    elif [[ "${STATS_JSON:-false}" == true ]]; then
+        printf '%s\n' "$data"
+    else
+        printf '%s' "$data" | jq -r '
+            .workflows[]? |
+            "Workflow \(.workflow): \(if .applied then "applied" elif .changed then "proposed" else "unchanged" end)",
+            (.diff // ""),
+            (.validations[]?.errors[]?.message | "  " + .)
+        ' >&2
+        if [[ "$code" == ok ]]; then print_info "$hint"; else print_error "$hint"; fi
+    fi
+    [[ "$code" == ok ]] || apr_emit_error_code_tag "$code"
+    return "$(apr_exit_code_for_code "$code")"
+}
+
+workflow_migration_failure() {
+    local result="$1" data="$2" hint="$3" code=config_error
+    [[ "$result" -ne "$EXIT_DEPENDENCY_ERROR" ]] || code=dependency_missing
+    [[ "$result" -ne "$EXIT_BUSY_ERROR" ]] || code=busy
+    workflow_migration_emit "$code" "$data" "$hint"
+}
+
+cmd_workflow_migrate() (
+    local all=false apply=false yes=false option workflow source original candidate scan review_dir
+    local validation validations diff_file diff_result scan_result row data='' code=ok hint changed=false original_hash candidate_hash next_data
+    local workflows=() sources=() snapshots=() candidates=() changed_workflows=() original_hashes=() candidate_hashes=()
+    local usage="Usage: apr workflow migrate [-w NAME|--all] [--apply|--yes] [--json]"
+    for option in "$@"; do
+        case "$option" in --all) all=true ;; --apply) apply=true ;; --yes) apply=true; yes=true ;;
+            *) workflow_migration_emit usage_error '{}' "$usage"; return $? ;;
+        esac
+    done
+    if [[ "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${COPY:-false}" == true || "${SHOW_MANIFEST:-false}" == true ]]; then
+        workflow_migration_emit usage_error '{}' "Migration previews by default; use --apply or --yes only when ready to write"
+        return $?
+    fi
+    if ! command -v jq >/dev/null || ! command -v diff >/dev/null; then
+        workflow_migration_emit dependency_missing '{}' "Workflow migration requires jq and diff"
+        return $?
+    fi
+    if [[ ! -d "$CONFIG_DIR/workflows" ]]; then
+        workflow_migration_emit not_configured '{}' "Initialize APR and create a workflow before migrating"
+        return $?
+    fi
+    if [[ "$all" == true ]]; then
+        shopt -s nullglob
+        for source in "$CONFIG_DIR"/workflows/*.yaml; do
+            workflow=${source##*/}; workflows+=("${workflow%.yaml}")
+        done
+    else
+        workflows+=("${WORKFLOW:-default}")
+    fi
+    if [[ "${#workflows[@]}" -eq 0 ]]; then
+        workflow_migration_emit usage_error '{}' "No workflows found to migrate"
+        return $?
+    fi
+    umask 077
+    mkdir -p "$CONFIG_DIR/migrations" || { workflow_migration_failure "$?" "$data" "Cannot create migration staging directory; workflows are unchanged"; return $?; }
+    review_dir=$(mktemp -d "$CONFIG_DIR/migrations/migrate.XXXXXX") || { workflow_migration_failure "$?" "$data" "Cannot create a private migration directory; workflows are unchanged"; return $?; }
+    mkdir "$review_dir/originals" "$review_dir/workflows" "$review_dir/reports" || { workflow_migration_failure "$?" "$data" "Cannot prepare migration files in $review_dir; workflows are unchanged"; return $?; }
+    data=$(jq -nc --arg dir "$review_dir" '{review_dir:$dir,mode:"preview",applied:false,applied_count:0,workflows:[]}') || { workflow_migration_failure "$?" "$data" "Cannot prepare migration results; workflows are unchanged"; return $?; }
+    for workflow in "${workflows[@]}"; do
+        source="$CONFIG_DIR/workflows/$workflow.yaml"
+        if ! is_valid_workflow_name "$workflow" || [[ ! -f "$source" || -L "$source" || ! -r "$source" ]]; then
+            workflow_migration_emit config_error "$data" "Workflow must be a readable regular file with a valid name: $source"
+            return $?
+        fi
+        original="$review_dir/originals/$workflow.yaml"
+        candidate="$review_dir/workflows/$workflow.yaml"
+        scan="$review_dir/reports/$workflow.scan.json"
+        diff_file="$review_dir/reports/$workflow.diff"
+        row="$review_dir/reports/$workflow.json"
+        cp -p "$source" "$original" || { workflow_migration_failure "$?" "$data" "Cannot retain the original workflow: $source"; return $?; }
+        if [[ -L "$source" ]] || ! cmp -s "$source" "$original"; then
+            workflow_migration_emit config_error "$data" "Workflow changed while taking its snapshot: $source"
+            return $?
+        fi
+        original_hash=$(document_sha256_stdin < "$original") || { workflow_migration_failure "$?" "$data" "Cannot hash the original workflow: $source"; return $?; }
+        scan_result=0; validations='[]'; changed=false; candidate_hash=''
+        workflow_migration_candidate "$original" "$candidate" "$scan" || scan_result=$?
+        : > "$diff_file" || { workflow_migration_failure "$?" "$data" "Cannot retain migration diff: $diff_file"; return $?; }
+        if [[ "$scan_result" -eq 0 ]]; then
+            candidate_hash=$(document_sha256_stdin < "$candidate") || { workflow_migration_failure "$?" "$data" "Cannot hash the migration candidate: $candidate"; return $?; }
+            local selection
+            for selection in false true; do
+                validation=$(CONFIG_DIR="$review_dir" validate_workflow_local "$workflow" 1 "$selection") || { workflow_migration_failure "$?" "$data" "Cannot validate the migration candidate: $candidate"; return $?; }
+                validations=$(printf '%s' "$validations" | jq -c --argjson result "$validation" '.+[$result]') || { workflow_migration_failure "$?" "$data" "Cannot retain candidate validation results"; return $?; }
+                [[ $(jq -r .valid <<< "$validation") == true ]] || code=validation_failed
+            done
+            if [[ $(document_sha256_stdin < "$candidate") != "$candidate_hash" ]]; then
+                workflow_migration_emit config_error "$data" "Candidate changed during validation; no workflows changed: $candidate"
+                return $?
+            fi
+            if ! cmp -s "$original" "$candidate"; then
+                changed=true
+                diff_result=0
+                diff -u -L "$source" -L "$source (migrated)" "$original" "$candidate" > "$diff_file" || diff_result=$?
+                if [[ "$diff_result" -gt 1 ]]; then workflow_migration_failure "$diff_result" "$data" "Cannot compare the migration candidate: $candidate"; return $?; fi
+                sources+=("$source"); snapshots+=("$original"); candidates+=("$candidate"); changed_workflows+=("$workflow")
+                original_hashes+=("$original_hash"); candidate_hashes+=("$candidate_hash")
+            fi
+        else
+            code=validation_failed
+        fi
+        jq -nc --arg workflow "$workflow" --arg path "$source" --arg candidate "$candidate" --arg backup "$original" \
+            --arg original_hash "$original_hash" --arg candidate_hash "$candidate_hash" \
+            --argjson changed "$changed" --argjson validations "$validations" --slurpfile scan "$scan" --rawfile diff "$diff_file" \
+            '{workflow:$workflow,path:$path,candidate_path:$candidate,backup_path:$backup,original_sha256:$original_hash,
+              candidate_sha256:$candidate_hash,changed:$changed,applied:false,
+              scan:$scan[0],validations:$validations,diff:$diff}' > "$row" || { workflow_migration_failure "$?" "$data" "Cannot retain migration results for $workflow"; return $?; }
+        data=$(printf '%s' "$data" | jq -c --slurpfile row "$row" '.workflows += $row') || { workflow_migration_failure "$?" "$data" "Cannot assemble migration results"; return $?; }
+    done
+    if [[ "$code" != ok ]]; then
+        workflow_migration_emit "$code" "$data" "No workflows changed. Repair the candidate findings and preview again; files are retained in $review_dir"
+        return $?
+    fi
+    if [[ "$apply" != true || "${#sources[@]}" -eq 0 ]]; then
+        hint="Preview only; no workflows changed. Inspect the diff, then repeat with --yes to apply. Candidates are in $review_dir"
+        [[ "${#sources[@]}" -ne 0 ]] || hint="No legacy placeholders need migration; workflows are unchanged"
+        workflow_migration_emit ok "$data" "$hint"
+        return $?
+    fi
+    if [[ "$yes" != true ]]; then
+        if [[ "$ROBOT_MODE" == true || "${STATS_JSON:-false}" == true ]] || ! can_prompt; then
+            workflow_migration_emit usage_error "$data" "Applying without an interactive terminal requires explicit --yes"
+            return $?
+        fi
+        printf '%s' "$data" | jq -r '.workflows[] | select(.changed) | .diff' >&2
+        if ! confirm "Apply the validated workflow migrations and retain originals?"; then
+            workflow_migration_emit ok "$data" "Canceled; workflows are unchanged"
+            return $?
+        fi
+    fi
+    local lock_file="$CONFIG_DIR/workflows/.migrate.lock" lock_result=0 index
+    if [[ -L "$lock_file" || ( -e "$lock_file" && ! -f "$lock_file" ) ]]; then
+        workflow_migration_emit config_error "$data" "Migration lock must be a regular file"
+        return $?
+    fi
+    exec 8>> "$lock_file" || { workflow_migration_failure "$?" "$data" "Cannot open migration ownership file; workflows are unchanged"; return $?; }
+    apr_kernel_lock 8 || lock_result=$?
+    if [[ "$lock_result" -ne 0 ]]; then
+        code=config_error
+        [[ "$lock_result" -ne "$EXIT_BUSY_ERROR" ]] || code=busy
+        [[ "$lock_result" -ne "$EXIT_DEPENDENCY_ERROR" ]] || code=dependency_missing
+        workflow_migration_emit "$code" "$data" "Cannot acquire workflow migration ownership; no workflows changed"
+        return $?
+    fi
+    # Check every source before the first write. Each publication rechecks it
+    # again; a late failure reports already applied workflows without rollback.
+    for ((index=0; index<${#sources[@]}; index++)); do
+        if [[ -L "${sources[index]}" || ! -f "${sources[index]}" || ! -w "${sources[index]}" ]] ||
+            ! cmp -s "${sources[index]}" "${snapshots[index]}"; then
+            workflow_migration_emit config_error "$data" "Workflow changed or is not writable; no workflows changed: ${sources[index]}"
+            return $?
+        fi
+    done
+    data=$(printf '%s' "$data" | jq -c '.mode="apply"') || { workflow_migration_failure "$?" "$data" "Cannot prepare apply results; workflows are unchanged"; return $?; }
+    for ((index=0; index<${#sources[@]}; index++)); do
+        next_data=$(printf '%s' "$data" | jq -c --arg wf "${changed_workflows[index]}" '
+            .applied=true | .applied_count += 1 |
+            .workflows |= map(if .workflow==$wf then .applied=true else . end)') || {
+                workflow_migration_failure "$?" "$data" "Cannot record further migration results; inspect prior applied flags"; return $?;
+            }
+        if ! workflow_migration_publish "${sources[index]}" "${snapshots[index]}" "${candidates[index]}" \
+            "${original_hashes[index]}" "${candidate_hashes[index]}"; then
+            workflow_migration_emit config_error "$data" "Migration stopped; inspect applied flags and retained originals in $review_dir before retrying"
+            return $?
+        fi
+        data="$next_data"
+    done
+    workflow_migration_emit ok "$data" "Applied workflow migrations. Original files are retained in $review_dir/originals"
+)
+
+cmd_workflow() {
+    case "${1:-}" in
+        explain)
+            if [[ "$#" -eq 1 ]]; then cmd_lint "${LINT_ROUND:-1}" explain; return $?; fi ;;
+        migrate)
+            shift
+            cmd_workflow_migrate "$@"
+            return $? ;;
+    esac
+    local usage="Usage: apr workflow explain [--workflow NAME] [--round N], or apr workflow migrate [-w NAME|--all] [--apply|--yes]"
+    if [[ "$ROBOT_MODE" == true ]]; then robot_fail usage_error '{}' "$usage"; return $?; fi
+    print_error "$usage"; apr_emit_error_code_tag usage_error; return "$EXIT_USAGE_ERROR"
 }
 
 # Queue history is append-only. Reads tolerate only a trailing partial/invalid
@@ -9482,7 +9810,7 @@ robot_help() {
             validate: "Pre-run validation (apr robot validate <round>)",
             lint: "Offline local workflow validation (apr robot lint [round])",
             render: "Preview exact Oracle prompt bytes, SHA-256 and selected document manifest offline (apr robot render <round>)",
-            workflow: "Resolve the effective run settings offline (apr robot workflow explain --round N)",
+            workflow: "Offline workflow explain, or migrate [-w NAME|--all] [--yes] for validated legacy-template migration",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
             queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--once|--until-empty|--max N], doctor",
@@ -9584,6 +9912,10 @@ cmd_robot() {
             --include-bytes)
                 [[ "$robot_cmd" == replay ]] || { robot_fail usage_error '{}' "--include-bytes requires replay"; return $?; }
                 REPLAY_INCLUDE_BYTES=true; shift
+                ;;
+            --all|--apply|--yes)
+                [[ "$robot_cmd" == workflow ]] || { robot_fail usage_error '{}' "Migration options require workflow migrate"; return $?; }
+                robot_args+=("$1"); shift
                 ;;
             --once|--until-empty|--max)
                 if [[ "$robot_cmd" != queue ]]; then robot_fail usage_error '{}' "Queue option requires the queue command"; return $?; fi
@@ -9725,6 +10057,7 @@ show_help() {
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
+        echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
         echo "    queue <action>       Add/status/cancel/run/doctor persistent work" >&2
         echo "    $(gum style --foreground 82 'run <round>')        Run a revision round" >&2
         echo "    $(gum style --foreground 82 'setup')              Interactive workflow setup wizard" >&2
@@ -9846,6 +10179,7 @@ show_help() {
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
+        echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
         echo "    queue <action>       Add/status/cancel/run/doctor persistent work" >&2
         echo -e "    ${GREEN}run <round>${NC}        Run a revision round" >&2
         echo -e "    ${GREEN}setup${NC}              Interactive workflow setup wizard" >&2
@@ -10075,6 +10409,10 @@ main() {
                 [[ "$command" == replay ]] || { print_error "--include-bytes requires replay"; return "$EXIT_USAGE_ERROR"; }
                 REPLAY_INCLUDE_BYTES=true; shift
                 ;;
+            --apply|--yes)
+                [[ "$command" == workflow ]] || { print_error "Migration options require workflow migrate"; return "$EXIT_USAGE_ERROR"; }
+                positional_args+=("$1"); shift
+                ;;
             --once|--until-empty|--max)
                 if [[ "$command" != queue ]]; then print_error "Queue option requires the queue command"; return "$EXIT_USAGE_ERROR"; fi
                 positional_args+=("$1")
@@ -10165,7 +10503,7 @@ main() {
                 shift 2
                 ;;
             --all)
-                BACKFILL_ALL=true
+                if [[ "$command" == workflow ]]; then positional_args+=("$1"); else BACKFILL_ALL=true; fi
                 shift
                 ;;
             --force)
