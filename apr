@@ -987,31 +987,67 @@ doctor_local_checks() {
     fi
 }
 
-doctor_remote_checks() {
-    local host="${ORACLE_REMOTE_HOST:-}" token="${ORACLE_REMOTE_TOKEN:-}" response http body summary
-    local address_re='^([[:alnum:]_.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})$'
-    if [[ -z "$host" && -z "$token" ]]; then
-        doctor_check remote skipped ok "No Oracle remote configured in the environment"
-        return
+# A pool is an ordered routing request, distinct from the host observed for
+# one execution. Parse it without network access so completed runs can resume
+# even when the servers (or their credentials) are unavailable.
+oracle_remote_address_valid() {
+    local address_re='^([A-Za-z0-9_.-]+|\[[0-9A-Fa-f:.]+\]):([0-9]{1,5})$'
+    [[ "$1" =~ $address_re ]] &&
+        ((10#${BASH_REMATCH[2]} >= 1 && 10#${BASH_REMATCH[2]} <= 65535))
+}
+
+oracle_remote_pool_hosts() {
+    local pool="${ORACLE_REMOTE_POOL:-}" host existing
+    local hosts=()
+    if [[ -z "$pool" ]]; then printf '%s\n' '[]'; return 0; fi
+    if [[ -n "${ORACLE_REMOTE_HOST:-}" || "$pool" == *[[:cntrl:]]* ||
+          "$pool" == ,* || "$pool" == *, || "$pool" == *,,* ]]; then
+        return "$EXIT_CONFIG_ERROR"
     fi
-    if [[ ! "$host" =~ $address_re ]] || ((10#${BASH_REMATCH[2]} < 1 || 10#${BASH_REMATCH[2]} > 65535)); then
-        doctor_check remote error config_error "Invalid or missing Oracle remote address" "Set ORACLE_REMOTE_HOST to host:port or [IPv6]:port"
+    while :; do
+        host="${pool%%,*}"
+        # Surrounding spaces are harmless; embedded spaces are not addresses.
+        host="${host#"${host%%[! ]*}"}"
+        host="${host%"${host##*[! ]}"}"
+        oracle_remote_address_valid "$host" || return "$EXIT_CONFIG_ERROR"
+        for existing in ${hosts[@]+"${hosts[@]}"}; do
+            [[ "$existing" != "$host" ]] || return "$EXIT_CONFIG_ERROR"
+        done
+        hosts+=("$host")
+        [[ "${#hosts[@]}" -le 16 ]] || return "$EXIT_CONFIG_ERROR"
+        [[ "$pool" == *,* ]] || break
+        pool="${pool#*,}"
+    done
+    jq -nc --args '$ARGS.positional' "${hosts[@]}"
+}
+
+oracle_remote_observation() {
+    jq -nc --arg host "$1" --arg code "$2" --arg detail "$3" --arg hint "$4" \
+        --argjson health "${5:-null}" \
+        '{host:$host,code:$code,detail:$detail,hint:$hint,
+          capacity:($health.capacity // null),version:($health.version // null)}'
+}
+
+# Use Oracle's authenticated direct HTTP transport. Never follow redirects,
+# consult proxies, put the probe token in argv, or retain untrusted reply text.
+oracle_remote_health() {
+    local host="$1" token="${ORACLE_REMOTE_TOKEN:-}" response http body summary
+    if ! oracle_remote_address_valid "$host"; then
+        oracle_remote_observation "$host" config_error "Invalid Oracle remote address" "Use host:port or [IPv6]:port"
         return
     fi
     if [[ -z "$token" || "$token" == *[[:cntrl:]]* ]]; then
-        doctor_check remote error config_error "Missing or invalid Oracle remote token" "Set ORACLE_REMOTE_TOKEN to the token used by oracle serve"
+        oracle_remote_observation "$host" config_error "Missing or invalid Oracle remote token" "Set ORACLE_REMOTE_TOKEN to the token used by oracle serve"
         return
     fi
     if ! command -v curl >/dev/null; then
-        doctor_check remote error dependency_missing "Remote diagnosis requires curl" "Install curl and repeat apr doctor"
+        oracle_remote_observation "$host" dependency_missing "Remote diagnosis requires curl" "Install curl and repeat apr doctor"
         return
     fi
-    # Match Oracle's direct HTTP transport. Keep the token out of argv and
-    # never send it to a configured proxy or follow an HTTP redirect.
     if ! response=$(printf 'Authorization: Bearer %s\n' "$token" | curl -q --silent --noproxy '*' --globoff \
         --connect-timeout 2 --max-time 5 --max-filesize 65536 --header @- --header 'Accept: application/json' \
         --write-out $'\n%{http_code}' "http://$host/health" 2>/dev/null); then
-        doctor_check remote error network_error "Could not read the remote health endpoint" "Check oracle serve, the host and port, and your tunnel or network"
+        oracle_remote_observation "$host" network_error "Could not read the remote health endpoint" "Check oracle serve, the host and port, and your tunnel or network"
         return
     fi
     http=${response##*$'\n'}
@@ -1019,13 +1055,14 @@ doctor_remote_checks() {
     case "$http" in
         200) ;;
         401|403)
-            doctor_check remote error config_error "Oracle remote rejected the token (HTTP $http)" "Match ORACLE_REMOTE_TOKEN to the running server token"
+            oracle_remote_observation "$host" config_error "Oracle remote rejected the token (HTTP $http)" "Match ORACLE_REMOTE_TOKEN to the running server token"
             return ;;
         404|405)
-            doctor_check remote error config_error "Remote endpoint does not expose Oracle /health (HTTP $http)" "Verify the port and upgrade oracle serve on the remote host"
+            oracle_remote_observation "$host" config_error "Remote endpoint does not expose Oracle /health (HTTP $http)" "Verify the port and upgrade oracle serve on the remote host"
             return ;;
         *)
-            doctor_check remote error network_error "Remote /health returned HTTP $http" "Verify the port and upgrade oracle serve if it lacks /health"
+            # Do not interpolate arbitrary response suffixes into diagnostics.
+            oracle_remote_observation "$host" network_error "Remote /health returned an unsuccessful HTTP status" "Verify the port and check oracle serve"
             return ;;
     esac
     if ! summary=$(jq -cse '
@@ -1035,15 +1072,109 @@ doctor_remote_checks() {
         {version, capacity:(if (.activeRuns|count) and (.maxConcurrentRuns|count and .>0) then
           (if .activeRuns>=.maxConcurrentRuns then "busy" else "available" end) else "unknown" end)}
         ' <<< "$body" 2>/dev/null); then
-        doctor_check remote error config_error "Endpoint returned an unrecognized Oracle health response" "Verify ORACLE_REMOTE_HOST points to oracle serve and check its version"
+        oracle_remote_observation "$host" config_error "Endpoint returned an unrecognized Oracle health response" "Verify the address points to oracle serve and check its version"
         return
     fi
-    local version capacity
-    version=$(jq -r .version <<< "$summary")
-    capacity=$(jq -r .capacity <<< "$summary")
-    doctor_check remote ok ok "Authenticated to Oracle $version at $host"
-    if [[ -n "${doctor_local_version:-}" && "$doctor_local_version" != "$version" ]]; then
-        doctor_check remote_version warning ok "Local Oracle $doctor_local_version and remote Oracle $version differ" "Align versions if browser runs fail"
+    oracle_remote_observation "$host" ok "Authenticated Oracle health response" "" "$summary"
+}
+
+APR_REMOTE_ROUTING=null
+APR_REMOTE_ERROR_CODE=ok
+APR_REMOTE_ARGS=()
+
+# Select before any review starts, then pin this route through all retries and
+# harvest. A failed transport after submission is not permission to resubmit
+# the review on another host.
+oracle_select_remote_pool() {
+    local quiet="${1:-false}" hosts host observation code capacity selected='' reason=''
+    local first_unknown='' first_busy='' observations='[]' failure=network_error
+    APR_REMOTE_ROUTING=null
+    APR_REMOTE_ERROR_CODE=ok
+    APR_REMOTE_ARGS=()
+    if ! hosts=$(oracle_remote_pool_hosts); then
+        APR_REMOTE_ERROR_CODE=config_error
+        [[ "$quiet" == true ]] || print_error "Invalid Oracle remote pool: use 1-16 distinct host:port addresses and unset ORACLE_REMOTE_HOST"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    [[ "$hosts" != '[]' ]] || return 0
+    while IFS= read -r host; do
+        observation=$(oracle_remote_health "$host") || { APR_REMOTE_ERROR_CODE=config_error; return "$EXIT_CONFIG_ERROR"; }
+        observations=$(jq -c --argjson item "$observation" '.+[$item]' <<< "$observations") || return "$EXIT_CONFIG_ERROR"
+        code=$(jq -r .code <<< "$observation")
+        if [[ "$code" != ok ]]; then
+            [[ "$code" != config_error ]] || failure=config_error
+            [[ "$code" != dependency_missing ]] || failure=dependency_missing
+            continue
+        fi
+        capacity=$(jq -r .capacity <<< "$observation")
+        case "$capacity" in
+            available) selected="$host"; reason=available; break ;;
+            unknown) [[ -n "$first_unknown" ]] || first_unknown="$host" ;;
+            busy) [[ -n "$first_busy" ]] || first_busy="$host" ;;
+        esac
+    done < <(jq -r '.[]' <<< "$hosts")
+    if [[ -z "$selected" && -n "$first_unknown" ]]; then selected="$first_unknown"; reason=unknown; fi
+    if [[ -z "$selected" && -n "$first_busy" ]]; then selected="$first_busy"; reason=busy; fi
+    APR_REMOTE_ROUTING=$(jq -nc --argjson hosts "$hosts" --argjson observations "$observations" \
+        --arg selected "$selected" --arg reason "${reason:-unavailable}" \
+        '{schema_version:"1.0.0",hosts:$hosts,selected_host:(if $selected=="" then null else $selected end),
+          selection_reason:$reason,observations:$observations}') || return "$EXIT_CONFIG_ERROR"
+    if [[ -z "$selected" ]]; then
+        APR_REMOTE_ERROR_CODE="$failure"
+        [[ "$quiet" == true ]] || print_error "No Oracle pool host passed authenticated health checks; run apr doctor for per-host remediation"
+        return "$(apr_exit_code_for_code "$failure")"
+    fi
+    # Oracle config takes precedence over env, so pin both values explicitly.
+    # APR's existing argument redactor hides the token from logs and ledgers.
+    export ORACLE_REMOTE_HOST="$selected"
+    APR_REMOTE_ARGS=(--remote-host "$selected" --remote-token "$ORACLE_REMOTE_TOKEN")
+    [[ "$quiet" == true ]] || print_info "Selected Oracle remote host: $selected (capacity=$reason)"
+    return 0
+}
+
+doctor_remote_checks() {
+    local host="${ORACLE_REMOTE_HOST:-}" observation code detail hint version capacity
+    if [[ -n "${ORACLE_REMOTE_POOL:-}" ]]; then
+        local result=0 row status
+        oracle_select_remote_pool true || result=$?
+        if [[ "$APR_REMOTE_ROUTING" == null ]]; then
+            doctor_check remote_pool error config_error "Invalid Oracle remote pool" "Use 1-16 distinct host:port addresses and unset ORACLE_REMOTE_HOST"
+            return
+        fi
+        while IFS= read -r row; do
+            code=$(jq -r .code <<< "$row")
+            status=ok
+            [[ "$code" == ok ]] || status=warning
+            doctor_check "remote:$(jq -r .host <<< "$row")" "$status" "$code" \
+                "$(jq -r .detail <<< "$row")" "$(jq -r .hint <<< "$row")"
+        done < <(jq -c '.observations[]' <<< "$APR_REMOTE_ROUTING")
+        if [[ "$result" -ne 0 ]]; then
+            doctor_check remote_pool error "$APR_REMOTE_ERROR_CODE" "No Oracle pool host passed authenticated health checks" "Resolve the per-host findings and repeat apr doctor"
+            return
+        fi
+        capacity=$(jq -r .selection_reason <<< "$APR_REMOTE_ROUTING")
+        doctor_check remote_pool ok ok "Selected Oracle remote host: $ORACLE_REMOTE_HOST"
+    else
+        if [[ -z "$host" && -z "${ORACLE_REMOTE_TOKEN:-}" ]]; then
+            doctor_check remote skipped ok "No Oracle remote configured in the environment"
+            return
+        fi
+        # Never echo a malformed authority: it may accidentally contain a token.
+        if ! oracle_remote_address_valid "$host"; then
+            doctor_check remote error config_error "Invalid or missing Oracle remote address" "Set ORACLE_REMOTE_HOST to host:port or [IPv6]:port"
+            return
+        fi
+        observation=$(oracle_remote_health "$host") || return "$EXIT_CONFIG_ERROR"
+        code=$(jq -r .code <<< "$observation")
+        detail=$(jq -r .detail <<< "$observation")
+        hint=$(jq -r .hint <<< "$observation")
+        if [[ "$code" != ok ]]; then doctor_check remote error "$code" "$detail" "$hint"; return; fi
+        version=$(jq -r .version <<< "$observation")
+        capacity=$(jq -r .capacity <<< "$observation")
+        doctor_check remote ok ok "Authenticated to Oracle $version at $host"
+        if [[ -n "${doctor_local_version:-}" && "$doctor_local_version" != "$version" ]]; then
+            doctor_check remote_version warning ok "Local Oracle $doctor_local_version and remote Oracle $version differ" "Align versions if browser runs fail"
+        fi
     fi
     case "$capacity" in
         busy) doctor_check remote_capacity error busy "All reported Oracle execution slots are occupied" "Queue the round or retry when a slot is free" ;;
@@ -3823,7 +3954,7 @@ apr_reconcile_terminal_record() (
 apr_completed_run_data() {
     local workflow="$1" round="$2" validation="$3"
     local canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
-    local run_id private output expected_output hash metadata remote
+    local run_id private output expected_output hash metadata remote pool
     [[ -f "$canonical" && ! -L "$canonical" ]] || return 1
     run_id=$(jq -er --arg wf "$workflow" --argjson round "$round" \
         'select(.workflow==$wf and .round==$round and .state=="finished")|.run_id' "$canonical") || return 1
@@ -3844,18 +3975,21 @@ apr_completed_run_data() {
     metadata=$(document_file_metadata "$output" readme required) || return $?
     hash=$(document_sha256_stdin < "$CONFIG_DIR/workflows/$workflow.yaml") || return "$EXIT_CONFIG_ERROR"
     remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
+    pool=$(oracle_remote_pool_hosts) || return 1
     jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" \
-        --arg config "$hash" --arg remote "$remote" --argjson metadata "$metadata" '
+        --arg config "$hash" --arg remote "$remote" --argjson pool "$pool" --argjson metadata "$metadata" '
         .inputs.manifest==$current.manifest and .inputs.prompt_hash==$current.prompt_hash and
         .config.sha256==$config and .invocation.model==$current.model and
-        (.invocation.thinking_time // "")==$current.thinking_time and (.invocation.remote_host // "")==$remote and
+        (.invocation.thinking_time // "")==$current.thinking_time and
+        (if ($pool|length)>0 then .invocation.remote_pool.hosts==$pool
+         else .invocation.remote_pool==null and (.invocation.remote_host // "")==$remote end) and
         .outcome.output_path==$output and .output_observation.sha256==$metadata.sha256 and .output_observation.bytes==$metadata.bytes
     ' "$private" >/dev/null || return 1
     jq -c --arg ledger "$canonical" --arg private "$private" --arg stamp "$(iso_timestamp)" '
         {ok:true,code:"ok",exit_code:0,output_path:.outcome.output_path,output_file:.outcome.output_path,slug,
          requested_slug:.slug,finished_at:$stamp,run_id,workflow,round,status:"completed",reused:true,
          include_impl:(any(.inputs.files[];.role=="implementation" and .included)),
-         run_record_path:$private,ledger_path:$ledger,
+         run_record_path:$private,ledger_path:$ledger,remote_pool:(.invocation.remote_pool // null),
          execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]}}
     ' "$private"
 }
@@ -4095,6 +4229,27 @@ ledger_validate() {
         def code: IN("ok","usage_error","not_configured","config_error","validation_failed",
             "dependency_missing","busy","network_error","update_error","attachment_mismatch",
             "not_implemented","internal_error");
+        def authority: type=="string" and
+            test("^([A-Za-z0-9_.-]+|\\[[0-9A-Fa-f:.]+\\]):[0-9]{1,5}$") and
+            (split(":")[-1]|tonumber|.>=1 and .<=65535);
+        def remote_pool($host):
+            . as $pool | type=="object" and .schema_version=="1.0.0" and
+            (.hosts|type=="array" and length>0 and length<=16 and all(.[];authority)) and
+            (.hosts|unique|length)==(.hosts|length) and
+            (.observations|type=="array" and length>0 and length<=($pool.hosts|length)) and
+            ([.observations[].host]|unique|length)==(.observations|length) and
+            all(.observations[];
+                . as $observation | ($pool.hosts|index($observation.host))!=null and
+                (.code|IN("ok","config_error","network_error","dependency_missing")) and
+                (.detail|type=="string") and (.hint|type=="string") and
+                (if .code=="ok" then
+                    (.capacity|IN("available","unknown","busy")) and
+                    (.version|type=="string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+[0-9A-Za-z.+-]*$"))
+                 else .capacity==null and .version==null end)) and
+            .selected_host==$host and
+            (if .selected_host==null then .selection_reason=="unavailable" and all(.observations[];.code!="ok")
+             else (.hosts|index($pool.selected_host))!=null and
+                any(.observations[];.host==$pool.selected_host and .code=="ok" and .capacity==$pool.selection_reason) end);
         if length!=1 then false else .[0] |
         (has("schema_version") and has("run_id") and has("workflow") and has("round") and
          has("slug") and has("state") and has("started_at") and has("finished_at") and has("duration_ms")) and
@@ -4158,6 +4313,8 @@ ledger_validate() {
         (.invocation.model | .==null or type=="string") and
         (.invocation.thinking_time | .==null or type=="string") and
         (.invocation.remote_host | .==null or (type=="string" and test("^[A-Za-z0-9_.:\\[\\]-]+$"))) and
+        ((.invocation|has("remote_pool")|not) or
+            (.invocation as $invocation | .invocation.remote_pool | remote_pool($invocation.remote_host))) and
         (.invocation.oracle_flags_used | type=="array" and all(.[];type=="string")) and
         (.invocation.oracle_args | type=="array" and all(.[];type=="string")) and
         (.execution | type=="object") and
@@ -4514,7 +4671,8 @@ apr_replay_data() {
     printf '%s\n%s\n' "$files" "$prompt" | jq -sc --arg wf "$workflow" --arg id "$id" --argjson round "$(jq .round <<< "$record")" \
         --argjson expansion "$(jq -c '.template_expansion // null' <<< "$bundle")" \
         --argjson config "$config" --argjson manifest "$(jq -c .manifest <<< "$bundle")" \
-        '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0]}+
+        --argjson routing "$(jq -c '.invocation.remote_pool // null' <<< "$record")" \
+        '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0],remote_pool:$routing}+
           (if $expansion==null then {} else {template_expansion:$expansion} end)'
 }
 
@@ -4538,6 +4696,22 @@ cmd_replay() {
     fi
 }
 
+# Retain selection diagnostics even when no host can accept a new execution.
+# This is separate from input binding so failures never claim a producer ran.
+apr_prepare_remote_pool() {
+    local result=0 candidate
+    oracle_select_remote_pool || result=$?
+    if [[ "$APR_REMOTE_ROUTING" != null ]]; then
+        candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-routing.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+        jq -c --argjson routing "$APR_REMOTE_ROUTING" \
+            '.invocation.remote_pool=$routing | .invocation.remote_host=$routing.selected_host' \
+            "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+        ledger_publish "$candidate" || return $?
+        APR_LEDGER_RECORD="$candidate"
+    fi
+    return "$result"
+}
+
 ledger_bind_inputs() {
     local manifest="$1" prompt="$2" readme="$3" spec="$4" implementation="$5" model="$6" thinking="$7"
     shift 7
@@ -4559,12 +4733,14 @@ ledger_bind_inputs() {
         --arg ack "${APR_REQUIRE_ACK:-0}" \
         --arg readme "$readme" --arg spec "$spec" --arg impl "$implementation" --arg model "$model" \
         --arg thinking "$thinking" --arg authority "$authority" --argjson invocation "$invocation" --argjson expansion "$expansion" \
+        --argjson routing "$APR_REMOTE_ROUTING" \
         '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,ack_requested:($ack=="1"),
           files:($manifest.files | map(.display_path=.path | .path=(if .role=="readme" then $readme elif .role=="spec" then $spec else $impl end) |
             .inclusion_reason=.reason | del(.reason)))} |
          (if $expansion==null then . else .inputs.template_expansion=$expansion end) |
          .invocation=($invocation+{engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
-            remote_host:(if $authority=="" then null else $authority end)})' "$APR_LEDGER_RECORD" \
+            remote_host:(if $authority=="" then null else $authority end)} +
+            (if $routing==null then {} else {remote_pool:$routing} end))' "$APR_LEDGER_RECORD" \
         > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || result=$?
     [[ "$result" -eq 0 ]] || return "$result"
@@ -5063,7 +5239,7 @@ metrics_execution_records() {
              outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),
              oracle_failure_kind:(if (.oracle_failure_kind|IN("ok","busy","oracle_error","capture_error"))
                 then .oracle_failure_kind else null end),
-             queue_entry_id:(.queue_entry_id // null)}}' <<< "$record" || return 1
+             queue_entry_id:(.queue_entry_id // null),remote_pool:(.invocation.remote_pool // null)}}' <<< "$record" || return 1
     done
 }
 
@@ -5689,7 +5865,7 @@ collect_round_document_metrics() {
 }
 
 metrics_run_provenance() {
-    jq -c '{run_id,execution,outcome,duration_ms,trust:((.trust // {}) + {ledger_schema_version:.schema_version,
+    jq -c '{run_id,execution,outcome,duration_ms,remote_pool:(.invocation.remote_pool // null),trust:((.trust // {}) + {ledger_schema_version:.schema_version,
         prompt_sha256:.inputs.prompt_hash,ack_requested:.inputs.ack_requested,
         files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes}]})}' "$1"
 }
@@ -6300,6 +6476,7 @@ run_round() (
     APR_RUN_ERROR_CODE=""
     APR_RUN_OUTPUT=""
     APR_RUN_VALIDATION='{}'
+    APR_REMOTE_ROUTING=null; APR_REMOTE_ERROR_CODE=ok; APR_REMOTE_ARGS=()
     APR_REPLAY_BUNDLE='null'; APR_REPLAY_CONFIG_FILE=''; APR_REPLAY_FILE_ARGS=()
     if [[ "$show_manifest" != true && "$dry_run" != true && "$render" != true ]]; then
         # Resume inspection must not publish a failed record over earlier work.
@@ -6690,6 +6867,15 @@ run_round() (
     fi
     file_args=("${APR_REPLAY_FILE_ARGS[@]}")
 
+    local remote_result=0
+    apr_prepare_remote_pool || remote_result=$?
+    if [[ "$remote_result" -ne 0 ]]; then
+        APR_RUN_ERROR_CODE="$APR_REMOTE_ERROR_CODE"
+        [[ "$APR_RUN_ERROR_CODE" != ok ]] || APR_RUN_ERROR_CODE=config_error
+        apr_emit_error_code_tag "$APR_RUN_ERROR_CODE"
+        return "$remote_result"
+    fi
+
     # Build Oracle command
     local oracle_args=(
         --engine browser
@@ -6706,6 +6892,7 @@ run_round() (
     [[ "$manual_login" == "true" ]] && oracle_args+=(--browser-manual-login)
     [[ "$keep_browser" == "true" ]] && oracle_args+=(--browser-keep-browser)
     [[ -n "$thinking_time" ]] && oracle_args+=(--browser-thinking-time "$thinking_time")
+    if [[ "${#APR_REMOTE_ARGS[@]}" -gt 0 ]]; then oracle_args+=("${APR_REMOTE_ARGS[@]}"); fi
     oracle_args+=(-p "$prompt")
     ledger_bind_inputs "$manifest" "$prompt" "$readme_path" "$spec_path" "$impl_path" "$model" "$thinking_time" "${oracle_args[@]}" || return $?
 
@@ -9114,6 +9301,7 @@ robot_run() (
     APR_RUN_OUTPUT=""
     APR_RUN_ERROR_CODE=""
     APR_RUN_VALIDATION='{}'
+    APR_REMOTE_ROUTING=null; APR_REMOTE_ERROR_CODE=ok; APR_REMOTE_ARGS=()
     APR_REPLAY_BUNDLE='null'; APR_REPLAY_CONFIG_FILE=''; APR_REPLAY_FILE_ARGS=()
     # Preserve robot's ordinary retry policy unless waiting is explicitly
     # requested. A positive budget/infinite opts its worker into the same loop.
@@ -9340,12 +9528,22 @@ robot_run() (
         robot_fail attachment_mismatch '{"kind":"input_capture"}' "Accepted inputs changed or could not be retained; inspect the private attempt before retrying"
         return $?
     fi
+    local remote_result=0
+    apr_prepare_remote_pool || remote_result=$?
+    if [[ "$remote_result" -ne 0 ]]; then
+        APR_RUN_ERROR_CODE="$APR_REMOTE_ERROR_CODE"
+        [[ "$APR_RUN_ERROR_CODE" != ok ]] || APR_RUN_ERROR_CODE=config_error
+        robot_fail "$APR_RUN_ERROR_CODE" "$(jq -nc --argjson pool "$APR_REMOTE_ROUTING" '{kind:"remote_pool",remote_pool:$pool}')" \
+            "Run apr doctor to inspect remote pool configuration and host health"
+        return $?
+    fi
     local oracle_args=(--engine browser -m "$model" "${APR_REPLAY_FILE_ARGS[@]}" --browser-attachments never --slug "$slug" \
         --write-output "$APR_RUN_OUTPUT" --heartbeat 30 -p "$prompt")
 
     [[ "$ORACLE_SUPPORTS_NOTIFY" == "true" ]] && oracle_args+=(--notify)
     [[ "$ORACLE_SUPPORTS_FILES_REPORT" == "true" ]] && oracle_args+=(--files-report)
     [[ -z "$thinking_time" ]] || oracle_args+=(--browser-thinking-time "$thinking_time")
+    if [[ "${#APR_REMOTE_ARGS[@]}" -gt 0 ]]; then oracle_args+=("${APR_REMOTE_ARGS[@]}"); fi
     ledger_bind_inputs "$manifest" "$prompt" "$readme_path" "$spec_path" "$impl_path" "$model" "$thinking_time" "${oracle_args[@]}" || return $?
 
     verbose "robot_run Oracle invocation: $(ledger_redact_args "${oracle_args[@]}")"
@@ -9437,6 +9635,7 @@ robot_run() (
         --arg status "$launch_status" \
         --arg busy_policy "$busy_policy" \
         --arg ledger "$APR_LEDGER_FILE" --arg run_id "$APR_LEDGER_RUN_ID" --arg record "$APR_LEDGER_DIR/terminal.meta.json" \
+        --argjson routing "$APR_REMOTE_ROUTING" \
         --argjson include_impl "$include_impl" \
         '{
             slug: (if $slug == "" then null else $slug end),
@@ -9453,7 +9652,8 @@ robot_run() (
             ledger_path: $ledger,
             run_id: $run_id,
             run_record_path: $record,
-            busy_policy: $busy_policy
+            busy_policy: $busy_policy,
+            remote_pool: $routing
         }')
 
     robot_json true "ok" "$data" "$monitoring_hint"
@@ -10119,6 +10319,7 @@ show_help() {
         gum style --faint "  APR_CHECK_UPDATES    Enable daily update checking (set to 1)" >&2
         gum style --faint "  APR_STATUS_HOURS     Default status time window (default: 72)" >&2
         gum style --faint "  APR_VERBOSE          Enable verbose mode (set to true)" >&2
+        gum style --faint "  ORACLE_REMOTE_POOL   Ordered host:port pool (shared ORACLE_REMOTE_TOKEN; no ORACLE_REMOTE_HOST)" >&2
         gum style --faint "  APR_MAX_RETRIES      Max retry attempts (default: 3)" >&2
         gum style --faint "  APR_INITIAL_BACKOFF  Initial retry backoff in seconds (default: 10)" >&2
         gum style --faint "  APR_BUSY_WAIT_SECONDS Busy wait budget: 0 disables, infinite opts in (human: 300; robot: 0)" >&2
@@ -10239,6 +10440,7 @@ show_help() {
         echo "  APR_CHECK_UPDATES    Enable daily update checking (set to 1)" >&2
         echo "  APR_STATUS_HOURS     Default status time window (default: 72)" >&2
         echo "  APR_VERBOSE          Enable verbose mode (set to true)" >&2
+        echo "  ORACLE_REMOTE_POOL   Ordered host:port pool (shared ORACLE_REMOTE_TOKEN; no ORACLE_REMOTE_HOST)" >&2
         echo "  APR_MAX_RETRIES      Max retry attempts (default: 3)" >&2
         echo "  APR_INITIAL_BACKOFF  Initial retry backoff in seconds (default: 10)" >&2
         echo "  APR_BUSY_WAIT_SECONDS Busy wait budget: 0 disables, infinite opts in (human: 300; robot: 0)" >&2

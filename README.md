@@ -2484,6 +2484,48 @@ If successful, you'll see GPT Pro's response. APR will now work normally:
 apr run 1  # Works over the remote connection
 ```
 
+### Multiple Oracle Hosts
+
+Use an ordered pool when you have more than one `oracle serve` host:
+
+```bash
+unset ORACLE_REMOTE_HOST
+export ORACLE_REMOTE_POOL="mac-a:9333,mac-b:9333"
+export ORACLE_REMOTE_TOKEN="your-shared-server-token"
+
+apr doctor
+apr run 1 --wait
+# Queued rounds select a host separately when each new execution begins.
+apr queue run --until-empty
+```
+
+The pool accepts 1–16 distinct `host:port` or `[IPv6]:port` addresses, separated
+by commas; surrounding spaces are ignored. All hosts use the shared token.
+Setting both `ORACLE_REMOTE_POOL` and `ORACLE_REMOTE_HOST` is an error.
+
+Before starting a new review, APR checks authenticated `/health` endpoints in
+the configured order. It chooses the first host reporting available capacity.
+If none reports availability, it chooses the first authenticated host whose
+capacity is unknown, then the first authenticated busy host. Busy selections
+use the existing retry/wait policy; health is an observation, not a reservation.
+Unreachable hosts are skipped. If no host passes health checks, APR returns
+`network_error` for transport failures or `config_error` for rejected credentials
+or incompatible responses, without starting a review. Each probe has a
+five-second maximum and never follows redirects or uses a proxy.
+
+A selected host remains fixed through retries and recovery: a failed connection
+after submission may still have started a browser review. APR explicitly pins
+Oracle's host and token options so an Oracle config file cannot silently choose
+a different route. APR diagnostics and ledgers redact the token; Oracle receives
+it in its child-process arguments, as with its ordinary `--remote-token` option.
+
+The ledger, robot response, replay JSON, and execution statistics retain the
+ordered pool, selected host, selection reason, and sanitized probe observations.
+Probe calls do not count as review attempts. `--resume` and queue reuse compare
+the original ordered pool locally and can reuse verified completed work with
+servers offline and the token unset. Changing pool membership or order requires
+an intentional new execution. Preview/render commands do not probe the pool.
+
 ### Tailscale Setup (Recommended)
 
 If your local and remote machines are both on a Tailscale network, use Tailscale IPs for reliable connectivity:
