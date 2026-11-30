@@ -455,7 +455,8 @@ case "${1:-}" in
             id="$slug" n=2
             while ! mkdir "$sessions/$id" 2>/dev/null; do id="$slug-$n"; n=$((n + 1)); done
             jq -nc --arg id "$id" --arg out "${SESSION_ORACLE_UNBOUND:-$out}" --arg created "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-                '{id:$id,createdAt:$created,status:"completed",options:{writeOutputPath:$out,slug:$id}}' > "$sessions/$id/meta.json"
+                '{id:$id,createdAt:$created,status:"completed",mode:"browser",options:{writeOutputPath:$out,slug:$id},
+                  browser:{runtime:{conversationId:("conversation-"+$id)}}}' > "$sessions/$id/meta.json"
             echo "Reattach with: oracle session $id"
             if [[ -n "${SESSION_ORACLE_VALID_OUTPUT:-}" ]]; then
                 for i in $(seq 1 80); do echo "Line $i of the complete producer review answer."; done > "$out"
@@ -490,7 +491,27 @@ if [[ -n "${ORACLE_HARVEST_ERROR:-}" ]]; then
 fi
 answer="$(for i in $(seq 1 60); do echo "Line $i of the complete harvested review answer."; done)
 Harvested from session $id."
-[[ -n "$out" ]] && printf '%s\n' "$answer" > "$out"
+if [[ -n "$out" ]]; then
+    if [[ "${SESSION_ORACLE_SYMLINK_HARVEST:-0}" == 1 ]]; then
+        printf '%s\n' "$answer" > "$out.target"
+        ln -s "$out.target" "$out"
+    else
+        printf '%s\n' "$answer" > "$out"
+    fi
+    if [[ "${SESSION_ORACLE_CHANGE_IDENTITY:-0}" == 1 ]]; then
+        jq '.browser.runtime.conversationId="changed-conversation"' "$sessions/$id/meta.json" > "$out.changed-meta"
+        cp "$out.changed-meta" "$sessions/$id/meta.json"
+    fi
+    if [[ "${SESSION_ORACLE_CHANGE_MARKER:-0}" == 1 ]]; then
+        printf 'another-attempt\n' >> "${out%/*}/../oracle-session-start"
+    fi
+    if [[ "${SESSION_ORACLE_REPLACE_PRODUCER:-0}" == 1 ]]; then
+        destination=$(jq -r .options.writeOutputPath "$sessions/$id/meta.json")
+        printf '%s\n' "$answer" > "$destination"
+    fi
+fi
+printf 'Session: %s\nState: %s\nCapture identity: %s\n---\n' "$id" \
+    "${SESSION_ORACLE_CAPTURE_STATE:-completed}" "${SESSION_ORACLE_CAPTURE_IDENTITY:-matched}"
 printf '%s\n' "$answer"
 EOF
     chmod +x "$bin_dir/oracle"
@@ -1052,4 +1073,111 @@ EOF
 
     assert_failure
     [[ "$output" == *"not found"* ]] || [[ "$output" == *"config"* ]] || [[ "$output" == *"workflow"* ]]
+}
+
+
+# Observe the retained terminal evidence; launch acknowledgement is not success.
+wait_for_recovery_terminal() {
+    local round="$1" count
+    for count in {1..240}; do
+        if [[ -f ".apr/rounds/default/round_${round}.meta.json" ]] &&
+            jq -e '.state!="started"' ".apr/rounds/default/round_${round}.meta.json" >/dev/null; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    printf 'No terminal recovery record for round %s\n' "$round" >&2
+    return 1
+}
+
+assert_recovered_run() {
+    local round="$1" ledger attempt
+    ledger=".apr/rounds/default/round_${round}.meta.json"
+    wait_for_recovery_terminal "$round"
+    jq -e '.state=="finished" and .outcome.ok and .execution.attempts_count==1 and
+        .execution.retries_count==0 and .recovery.status=="recovered" and
+        .recovery.output_sha256==.output_observation.sha256' "$ledger"
+    attempt=$(jq -r .recovery.attempt_path "$ledger")
+    cmp "$attempt/output.md" ".apr/rounds/default/round_${round}.md"
+    [[ ! "$attempt/output.md" -ef "$attempt/harvest.md" ]]
+    [[ -s "$attempt/producer.partial.md" && -s "$attempt/session.before.json" ]]
+    grep -q 'incomplet$' "$attempt/producer.partial.md"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ $(grep -c -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "recovery: detached human review harvests the same session without another producer" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_DELAY=2
+    capture_streams "$APR_SCRIPT" run 1 --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    assert_recovered_run 1
+}
+
+@test "recovery: detached robot review publishes only completed identity-matched output" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_DELAY=2
+    capture_streams "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and (.data.status=="running" or .data.status=="completed")' <<< "$CAPTURED_STDOUT"
+    assert_recovered_run 1
+}
+
+@test "recovery: queue waits for recovered completion and records one producer" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0
+    capture_streams "$APR_SCRIPT" robot queue add 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.counts.done==1 and .data.counts.failed==0' <<< "$CAPTURED_STDOUT"
+    assert_recovered_run 1
+}
+
+@test "recovery: a running capture cannot succeed when Oracle also changes the original sink" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_CAPTURE_STATE=running SESSION_ORACLE_REPLACE_PRODUCER=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json attempt
+    jq -e '.state=="failed" and (.outcome.ok|not) and .recovery.status=="unconfirmed_capture" and
+        .execution.attempts_count==1 and .recovery.output_path==null' "$ledger"
+    attempt=$(jq -r .recovery.attempt_path "$ledger")
+    [[ -s "$attempt/harvest.md" && -s "$attempt/producer.partial.md" ]]
+    grep -q 'incomplet$' "$attempt/producer.partial.md"
+}
+
+@test "recovery: mismatched capture identity remains failed with harvest evidence retained" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_CAPTURE_IDENTITY=mismatch
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e '.state=="failed" and .recovery.status=="unconfirmed_capture"' .apr/rounds/default/round_1.meta.json
+}
+
+@test "recovery: a changed conversation after harvest cannot qualify the captured answer" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_CHANGE_IDENTITY=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e '.state=="failed" and .recovery.status=="identity_changed"' .apr/rounds/default/round_1.meta.json
+}
+
+@test "recovery: changed producer creation evidence cannot rebind the captured answer" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_CHANGE_MARKER=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e '.state=="failed" and .recovery.status=="identity_changed"' .apr/rounds/default/round_1.meta.json
+}
+
+@test "recovery: symlink harvest output is retained but never accepted" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_SYMLINK_HARVEST=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json attempt
+    jq -e '.state=="failed" and .recovery.status=="incomplete_output"' "$ledger"
+    attempt=$(jq -r .recovery.attempt_path "$ledger")
+    [[ -L "$attempt/harvest.md" && -s "$attempt/harvest.md.target" ]]
 }

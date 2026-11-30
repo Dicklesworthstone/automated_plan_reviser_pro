@@ -14,6 +14,9 @@ teardown() {
     if [[ -n "${APR_CLI_RELEASE_FILE:-}" ]]; then
         touch "$APR_CLI_RELEASE_FILE" 2>/dev/null || true
     fi
+    if [[ -n "${APR_CLI_HARVEST_RELEASE_FILE:-}" ]]; then
+        touch "$APR_CLI_HARVEST_RELEASE_FILE" 2>/dev/null || true
+    fi
     log_test_end "${BATS_TEST_NAME}" "$([[ ${status:-0} -eq 0 ]] && echo pass || echo fail)"
     teardown_test_environment
 }
@@ -365,6 +368,14 @@ case "${1:-}" in
     status) exit 0 ;;
     session)
         if [[ "$APR_CLI_MODE" == harvest_success ]]; then
+            if [[ -n "${APR_CLI_HARVEST_RELEASE_FILE:-}" ]]; then
+                touch "$APR_CLI_COUNT.harvesting"
+                for ((waited=0;waited<300;waited++)); do
+                    [[ ! -f "$APR_CLI_HARVEST_RELEASE_FILE" ]] || break
+                    sleep 0.05
+                done
+            fi
+            printf 'Session: %s\nState: completed\nCapture identity: matched\n---\n' "$2"
             while [[ $# -gt 0 ]]; do
                 if [[ "$1" == --write-output ]]; then
                     for ((i=0;i<100;i++)); do printf 'A complete useful recovered review response.\n'; done > "$2"
@@ -410,7 +421,8 @@ if [[ "$APR_CLI_MODE" == harvest_partial || "$APR_CLI_MODE" == harvest_success ]
     sessions="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions"
     mkdir -p "$sessions/$id"
     jq -nc --arg id "$id" --arg output "$output" --arg created "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-        '{id:$id,createdAt:$created,options:{writeOutputPath:$output}}' > "$sessions/$id/meta.json"
+        '{id:$id,createdAt:$created,mode:"browser",options:{writeOutputPath:$output},
+          browser:{runtime:{conversationId:("conversation-"+$id)}}}' > "$sessions/$id/meta.json"
     printf 'Reattach with: oracle session %s\n' "$id"
 fi
 case "$APR_CLI_MODE" in
@@ -515,7 +527,7 @@ EOF
     capture_streams env BASH_ENV="$TEST_DIR/deny-output-retention.bash" bash "$APR_SCRIPT" run 1 --wait --no-preflight
     [[ "$CAPTURED_STATUS" -ne 0 ]]
     [[ $(cat "$APR_CLI_COUNT") -eq 1 ]]
-    jq -e '.state=="failed" and .outcome.ok==false and .execution.attempts_count==1 and .execution.retries_count==0 and .oracle_failure_kind=="capture_error"' .apr/rounds/default/round_1.meta.json
+    jq -e '.state=="failed" and .outcome.ok==false and .outcome.oracle_exit_code==19 and .execution.attempts_count==1 and .execution.retries_count==0 and .oracle_failure_kind=="capture_error"' .apr/rounds/default/round_1.meta.json
     grep -q 'FAILED producer attempt' .apr/runs/default/round_1.*/output.md
 }
 
@@ -530,6 +542,88 @@ EOF
     [[ $(jq -r .inputs.prompt_hash "$ledger") == "$(document_sha256_stdin < "$APR_CLI_COUNT.prompt")" ]]
     [[ $(jq -r .outcome.output_path "$ledger") == .apr/rounds/default/round_1.md ]]
     validate_output_file .apr/rounds/default/round_1.md
+}
+
+@test "ledger cleanup: stale parent cannot publish its started record as terminal" {
+    start_runtime_ledger
+    bind_runtime_ledger
+    APR_RUN_ACTIVE=true
+    APR_RUN_WORKFLOW=default
+    APR_RUN_ROUND=1
+    APR_RUN_OUTPUT="$APR_LEDGER_DIR/output.md"
+    local worker_record
+    worker_record=$(apr_run_worker_owner; printf '%s\n' "$APR_LEDGER_RECORD")
+    [[ "$worker_record" != "$APR_LEDGER_RECORD" ]]
+    ( apr_run_cleanup 143 )
+    cmp "$worker_record" "$APR_LEDGER_FILE"
+    [[ ! -e "$APR_LEDGER_DIR/terminal.meta.json" && ! -L "$APR_LEDGER_DIR/terminal.meta.json" ]]
+    APR_LEDGER_RECORD="$worker_record"
+    ledger_write_finish_error internal_error 19
+    ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json"
+    ledger_validate < "$APR_LEDGER_DIR/terminal.meta.json"
+    jq -e '.state=="failed" and .outcome.exit_code==19' "$APR_LEDGER_DIR/terminal.meta.json"
+}
+
+@test "ledger recovery: detached human and robot workers finalize recovery evidence errors" {
+    runtime_cli_fixture harvest_success
+    export APR_TEST_REAL_CHMOD
+    APR_TEST_REAL_CHMOD=$(command -v chmod)
+    cat > "$TEST_DIR/oracle-bin/chmod" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == 400 && "${2:-}" == */auto-recovery.*/output.md ]]; then
+    printf 'Injected recovery output sealing failure.\n' >&2
+    exit 1
+fi
+exec "$APR_TEST_REAL_CHMOD" "$@"
+EOF
+    "$APR_TEST_REAL_CHMOD" +x "$TEST_DIR/oracle-bin/chmod"
+    local round ledger id count
+    for round in 1 2; do
+        if [[ "$round" -eq 1 ]]; then
+            capture_streams bash "$APR_SCRIPT" run "$round" --no-retry --no-preflight
+        else
+            capture_streams bash "$APR_SCRIPT" robot run "$round" --compact
+        fi
+        ledger=".apr/rounds/default/round_${round}.meta.json"
+        for count in {1..120}; do
+            [[ $(jq -r .state "$ledger") == started ]] || break
+            sleep 0.05
+        done
+        ledger_validate < "$ledger"
+        jq -e '.state=="failed" and .outcome.code=="config_error" and
+            .outcome.exit_code==4 and .outcome.oracle_exit_code==0 and
+            .execution.attempts_count==1' "$ledger"
+        id=$(jq -r .run_id "$ledger")
+        cmp "$ledger" ".apr/runs/default/$id/terminal.meta.json"
+        [[ ! -e ".apr/rounds/default/round_${round}.md" ]]
+    done
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
+}
+
+@test "ledger recovery: terminated detached worker retains a terminal failure" {
+    runtime_cli_fixture harvest_success
+    export APR_CLI_HARVEST_RELEASE_FILE="$TEST_DIR/release-harvest"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json owner id count
+    for count in {1..120}; do
+        [[ ! -f "$APR_CLI_COUNT.harvesting" ]] || break
+        sleep 0.05
+    done
+    [[ -f "$APR_CLI_COUNT.harvesting" ]]
+    owner=$(jq -r .owner_pid "$ledger")
+    kill -TERM "$owner"
+    touch "$APR_CLI_HARVEST_RELEASE_FILE"
+    for count in {1..120}; do
+        [[ $(jq -r .state "$ledger") == started ]] || break
+        sleep 0.05
+    done
+    ledger_validate < "$ledger"
+    jq -e '.state=="failed" and .outcome.exit_code==143 and
+        .outcome.oracle_exit_code==0 and .execution.attempts_count==1' "$ledger"
+    id=$(jq -r .run_id "$ledger")
+    cmp "$ledger" ".apr/runs/default/$id/terminal.meta.json"
+    [[ ! -e .apr/rounds/default/round_1.md && $(cat "$APR_CLI_COUNT") -eq 1 ]]
 }
 
 @test "ledger integration: robot completed result and terminal record agree on owned output and run identity" {
@@ -766,8 +860,11 @@ EOF
     local ledger=.apr/rounds/default/round_1.meta.json id directory
     id=$(jq -r .run_id "$ledger"); directory=".apr/runs/default/$id"
     [[ $(cat "$directory/output.md") == 'Incomplete response.' ]]
-    [[ $(cat "$directory/output.md.recovery") == 'Useful separately harvested partial answer.' ]]
-    [[ $(cat "$directory/output.md.recovery.err") == 'Retained harvest failure diagnostics.' ]]
+    local attempt
+    attempt=$(jq -r .recovery.attempt_path "$ledger")
+    [[ $(cat "$attempt/harvest.md") == 'Useful separately harvested partial answer.' ]]
+    [[ $(cat "$attempt/oracle.stderr.log") == 'Retained harvest failure diagnostics.' ]]
+    jq -e '.recovery.status=="harvest_failed" and .recovery.oracle_exit_code==19' "$ledger"
     local markers=("$directory"/oracle-session-start) diagnostics=("$directory"/apr-oracle-stderr.*)
     [[ -f "${markers[0]}" && -f "${diagnostics[0]}" ]]
     [[ ! -s "$APR_REMOVE_AUDIT" ]]
@@ -779,9 +876,15 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
     local ledger=.apr/rounds/default/round_1.meta.json id directory
     id=$(jq -r .run_id "$ledger"); directory=".apr/runs/default/$id"
-    [[ $(cat "$directory/producer.partial.md") == 'Incomplete response.' ]]
-    validate_output_file "$directory/output.md.recovery"
-    cmp "$directory/output.md.recovery" .apr/rounds/default/round_1.md
+    local attempt
+    attempt=$(jq -r .recovery.attempt_path "$ledger")
+    [[ $(cat "$attempt/producer.partial.md") == 'Incomplete response.' ]]
+    [[ $(cat "$directory/output.md") == 'Incomplete response.' ]]
+    validate_output_file "$attempt/output.md"
+    [[ ! "$attempt/output.md" -ef "$directory/output.md" ]]
+    cmp "$attempt/harvest.md" "$attempt/output.md"
+    cmp "$attempt/output.md" .apr/rounds/default/round_1.md
+    jq -e '.recovery.status=="recovered" and .recovery.output_sha256==.output_observation.sha256' "$ledger"
     cmp "$ledger" "$directory/terminal.meta.json"
     ledger_validate < "$ledger"
     jq -e '.state=="finished" and .execution.attempts_count==1 and .outcome.oracle_exit_code==0' "$ledger"
@@ -872,4 +975,20 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     jq -e '.ok' <<< "$CAPTURED_STDOUT"
     jq -e '.inputs.status=="complete" and (.invocation.oracle_flags_used|index("--files-report")==null)' .apr/rounds/default/round_2.meta.json
+}
+
+@test "ledger integration: diagnostic capture failure before launch has no native Oracle exit" {
+    runtime_cli_fixture
+    cat > "$TEST_DIR/deny-diagnostic-capture.bash" <<'EOF'
+mktemp() {
+    if [[ "${1:-}" == */apr-oracle-stderr.XXXXXX ]]; then return 73; fi
+    command mktemp "$@"
+}
+EOF
+    capture_streams env BASH_ENV="$TEST_DIR/deny-diagnostic-capture.bash" bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    [[ $(cat "$APR_CLI_COUNT" 2>/dev/null || printf '0') -eq 0 ]]
+    [[ ! -e .apr/rounds/default/round_1.md ]]
+    ledger_validate < .apr/rounds/default/round_1.meta.json
+    jq -e '.state=="failed" and .outcome.ok==false and .outcome.oracle_exit_code==null and .execution.attempts_count==0 and .execution.retries_count==0 and .oracle_failure_kind=="capture_error"' .apr/rounds/default/round_1.meta.json
 }

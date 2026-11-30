@@ -1437,8 +1437,8 @@ run_oracle_once() {
     if [[ "${APR_RUN_ACTIVE:-false}" == true && -n "${APR_LEDGER_DIR:-}" ]]; then
         capture_template="$APR_LEDGER_DIR/apr-oracle-stderr.XXXXXX"
     fi
+    # Setup failure is not a new Oracle exit; retain the last observed native status.
     ORACLE_FAILURE_KIND="capture_error"
-    ORACLE_EXIT_CODE=1
     if ! stderr_file=$(mktemp "$capture_template"); then
         print_error "Cannot capture Oracle diagnostics; Oracle was not started"
         return 1
@@ -1783,6 +1783,145 @@ oracle_session_wait() {
         if [[ -n "$id" ]]; then printf '%s\n' "$id"; return 0; fi
         sleep 0.1
     done
+}
+
+# Snapshot only identity-bearing fields, not prompts, cookies or browser
+# credentials. Exactly one metadata object must describe this exact directory.
+recovery_session_evidence() {
+    local metadata="$1" id="$2" destination="$3"
+    [[ -f "$metadata" && -r "$metadata" && ! -L "$metadata" ]] || return 1
+    jq -sce --arg id "$id" --arg destination "$destination" '
+        select(length==1) | .[0] |
+        select(type=="object" and .id==$id and .options.writeOutputPath==$destination and
+            (.createdAt|type=="string") and (.mode // .options.mode)=="browser") |
+        # Pin the logical conversation, not a Chrome target that legitimate
+        # recovery may replace. Never allow Oracle to fall back to "current".
+        ([.browser.runtime.conversationId, .browser.harvest.conversationId,
+         ((.browser.runtime.tabUrl // "") | try capture("/c/(?<id>[^/?#]+)").id catch null),
+         ((.browser.harvest.url // "") | try capture("/c/(?<id>[^/?#]+)").id catch null)] |
+         map(select(.!=null and .!="")) | unique) as $conversations |
+        select(($conversations|length)==1 and all($conversations[];type=="string")) |
+        {id,createdAt,writeOutputPath:.options.writeOutputPath,conversation_id:$conversations[0],
+         submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
+    ' "$metadata"
+}
+
+# Oracle 0.21.5 prints this summary before the separator and answer. A zero
+# exit and a long, punctuated answer do not establish completed generation.
+# Ignore answer-body text: it may quote other Session/State lines verbatim.
+recovery_harvest_confirmed() {
+    local transcript="$1" expected="$2"
+    [[ -f "$transcript" && ! -L "$transcript" ]] || return 1
+    LC_ALL=C awk -v expected="$expected" '
+        {
+            gsub(/\033\[[0-9;]*m/, "")
+            sub(/\r$/, "")
+            if ($0=="---") {separator=1; exit}
+            if ($0 ~ /^Session:/) {
+                if (NF!=2 || $2!=expected) bad=1
+                sessions++
+            }
+            if ($0 ~ /^State:/) {
+                if (NF!=2 || $2!="completed") bad=1
+                states++
+            }
+            if ($0 ~ /^Capture identity:/) {
+                if (NF!=3 || $3!="matched") bad=1
+                identities++
+            }
+        }
+        END {exit !(separator && sessions==1 && states==1 && identities==1 && !bad)}
+    ' "$transcript"
+}
+
+# Repair an incomplete answer by harvesting its existing bound conversation.
+# A fresh private attempt preserves all diagnostics and the original producer.
+apr_recover_run_output() {
+    local session_id='' metadata evidence after marker marker_hash record_hash
+    local attempt='' status=unverified_session result=0 output_hash='' output_bytes=null candidate recovery
+    print_warning "Output validation failed: $OUTPUT_VALIDATION_REASON"
+    print_info "Attempting automatic recovery via Oracle session reattach..."
+    if (( APR_RECOVERY_WAIT_SECS > 0 )); then
+        local model
+        model=$(jq -r '.invocation.model // "the model"' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
+        print_dim "Waiting ${APR_RECOVERY_WAIT_SECS}s for $model to complete generation (APR_RECOVERY_WAIT_SECS)..."
+        sleep "$APR_RECOVERY_WAIT_SECS" || return $?
+    fi
+    marker="$APR_LEDGER_DIR/oracle-session-start"
+    session_id=$(oracle_session_for_run) || return "$EXIT_CONFIG_ERROR"
+    if [[ -z "$session_id" || ! -f "$marker" || -L "$marker" ]]; then
+        print_warning "Could not verify this run's Oracle session; refusing to harvest an unverified session"
+    else
+        metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$session_id/meta.json"
+        if ! evidence=$(recovery_session_evidence "$metadata" "$session_id" "$APR_RUN_OUTPUT"); then
+            print_warning "Oracle session has no unique saved conversation; refusing automatic harvest"
+        else
+            attempt=$(umask 077; mktemp -d "$APR_LEDGER_DIR/auto-recovery.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+            marker_hash=$(document_sha256_stdin < "$marker") || return "$EXIT_CONFIG_ERROR"
+            record_hash=$(document_sha256_stdin < "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
+            printf '%s\n' "$evidence" > "$attempt/session.before.json" || return "$EXIT_CONFIG_ERROR"
+            if [[ -f "$APR_RUN_OUTPUT" && ! -L "$APR_RUN_OUTPUT" ]]; then
+                cp "$APR_RUN_OUTPUT" "$attempt/producer.partial.md" || return "$EXIT_CONFIG_ERROR"
+            fi
+            "${ORACLE_CMD[@]}" session "$session_id" --harvest --write-output "$attempt/harvest.md" \
+                > "$attempt/oracle.stdout.log" 2> "$attempt/oracle.stderr.log" || result=$?
+            status=harvest_failed
+            if [[ "$result" -ne 0 ]]; then
+                print_warning "Oracle session reattach failed for session: $session_id"
+                if [[ -s "$attempt/oracle.stderr.log" ]]; then
+                    tail -n 20 "$attempt/oracle.stderr.log" | sed 's/^/    /' >&2
+                    if grep -q "unknown option '--harvest'" "$attempt/oracle.stderr.log"; then
+                        print_warning "This Oracle is too old for 'session --harvest'; upgrade it: npm install -g @steipete/oracle@latest"
+                    fi
+                fi
+            elif ! recovery_harvest_confirmed "$attempt/oracle.stdout.log" "$session_id"; then
+                status=unconfirmed_capture
+                print_warning "Oracle did not confirm a completed, identity-matched harvest"
+            elif [[ -L "$marker" || ! -f "$marker" ||
+                    $(document_sha256_stdin < "$marker") != "$marker_hash" ||
+                    $(document_sha256_stdin < "$APR_LEDGER_RECORD") != "$record_hash" ||
+                    $(oracle_session_for_run) != "$session_id" ]] ||
+                 ! after=$(recovery_session_evidence "$metadata" "$session_id" "$APR_RUN_OUTPUT") || [[ "$after" != "$evidence" ]]; then
+                status=identity_changed
+                print_warning "Run/session identity changed during harvest; recovered bytes retained but not accepted"
+            elif [[ ! -f "$attempt/harvest.md" || -L "$attempt/harvest.md" ]]; then
+                status=incomplete_output
+                print_warning "Oracle did not produce a regular harvest file; retained diagnostics for inspection"
+            else
+                # Accept an independent inode: Oracle may still hold either
+                # original sink open. Validate and publish this same copy.
+                cp "$attempt/harvest.md" "$attempt/output.md" || return "$EXIT_CONFIG_ERROR"
+                chmod 400 "$attempt/output.md" || return "$EXIT_CONFIG_ERROR"
+                if ! validate_output_file "$attempt/output.md"; then
+                    status=incomplete_output
+                    print_warning "Harvested output is still incomplete; retained it for inspection"
+                else
+                    APR_RUN_SELECTED_OUTPUT="$attempt/output.md"
+                    output_hash=$(document_sha256_stdin < "$APR_RUN_SELECTED_OUTPUT") || return "$EXIT_CONFIG_ERROR"
+                    output_bytes=$(LC_ALL=C wc -c < "$APR_RUN_SELECTED_OUTPUT" | tr -d '[:space:]') || return "$EXIT_CONFIG_ERROR"
+                    status=recovered
+                    OUTPUT_VALIDATION_REASON=""
+                    print_success "Recovery successful! Full output retrieved via session reattach."
+                fi
+            fi
+        fi
+    fi
+    recovery=$(jq -nc --arg status "$status" --arg session "$session_id" --argjson exit "$result" \
+        --arg attempt "$attempt" --arg sha "$output_hash" --argjson bytes "$output_bytes" '
+        {status:$status,session_id:(if $session=="" then null else $session end),
+         oracle_exit_code:(if $attempt=="" then null else $exit end),
+         attempt_path:(if $attempt=="" then null else $attempt end),
+         output_path:(if $status=="recovered" then $attempt+"/output.md" else null end),
+         output_sha256:(if $sha=="" then null else $sha end),output_bytes:$bytes}') || return "$EXIT_CONFIG_ERROR"
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-recovery.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson recovery "$recovery" '.recovery=$recovery' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+    if [[ "$status" != recovered ]]; then
+        print_error "Automatic recovery failed; producer output and recovery diagnostics retained in $APR_LEDGER_DIR"
+        print_info "Inspect this run with: apr attach run:$APR_RUN_WORKFLOW:$APR_LEDGER_RUN_ID"
+        return 1
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -3733,6 +3872,7 @@ APR_RUN_ROUND=""
 APR_RUN_WORKFLOW=""
 APR_RUN_ERROR_CODE=""
 APR_RUN_OUTPUT=""
+APR_RUN_SELECTED_OUTPUT=""
 APR_RUN_OUTPUT_PATH=""
 APR_RUN_PRIOR_OUTPUT=""
 
@@ -3778,6 +3918,7 @@ apr_run_begin() {
     # Pass an absolute path so metadata matching is independent of cwd/spelling.
     APR_RUN_OUTPUT="$(cd "$APR_LEDGER_DIR" && pwd -P)/output.md" || return "$EXIT_CONFIG_ERROR"
     APR_RUN_OUTPUT_PATH="$output"
+    APR_RUN_SELECTED_OUTPUT=""
     APR_RUN_PRIOR_OUTPUT=""
     if [[ -e "$output" || -L "$output" ]]; then
         [[ -f "$output" && ! -L "$output" ]] || return "$EXIT_CONFIG_ERROR"
@@ -3791,17 +3932,17 @@ apr_run_begin() {
 # the fresh sink before publishing a same-directory copy into the public path.
 apr_run_publish_output() {
     local producer_exit="${1:-0}"
-    local candidate
-    [[ -f "$APR_RUN_OUTPUT" && ! -L "$APR_RUN_OUTPUT" ]] || return 1
+    local candidate source="${APR_RUN_SELECTED_OUTPUT:-$APR_RUN_OUTPUT}"
+    [[ -f "$source" && ! -L "$source" ]] || return 1
     [[ ! -L "$APR_RUN_OUTPUT_PATH" ]] || return "$EXIT_BUSY_ERROR"
     if [[ -n "$APR_RUN_PRIOR_OUTPUT" ]]; then
         [[ "$producer_exit" -eq 0 ]] || return 1
-        validate_output_file "$APR_RUN_OUTPUT" || return 1
+        validate_output_file "$source" || return 1
     elif [[ -e "$APR_RUN_OUTPUT_PATH" || -L "$APR_RUN_OUTPUT_PATH" ]]; then
         return "$EXIT_BUSY_ERROR"
     fi
     candidate=$(umask 077; mktemp "${APR_RUN_OUTPUT_PATH%/*}/.apr-output.XXXXXX") || return "$EXIT_CONFIG_ERROR"
-    cp "$APR_RUN_OUTPUT" "$candidate" || return "$EXIT_CONFIG_ERROR"
+    cp "$source" "$candidate" || return "$EXIT_CONFIG_ERROR"
     if ! ln -n "$candidate" "$APR_RUN_OUTPUT_PATH"; then
         if [[ -e "$APR_RUN_OUTPUT_PATH" || -L "$APR_RUN_OUTPUT_PATH" ]]; then
             return "$EXIT_BUSY_ERROR"
@@ -3811,15 +3952,22 @@ apr_run_publish_output() {
 }
 
 apr_run_finish() {
-    local producer_exit="$1" failure_exit="${2:-$1}" result=0 code=internal_error
+    local producer_exit="$1" failure_exit="${2:-$1}" result=0 code=internal_error recovery_exit=0 native=null
+    [[ "$APR_ATTEMPTS_COUNT" -eq 0 ]] || native=$ORACLE_EXIT_CODE
+    # All run modes harvest through the same identity-bound finalizer. A
+    # rejected capture remains a failure even if the original sink changes.
+    if [[ "$producer_exit" -eq 0 ]] && ! validate_output_file "$APR_RUN_OUTPUT"; then
+        apr_recover_run_output || recovery_exit=$?
+        [[ "$recovery_exit" -eq 0 || "$recovery_exit" -eq 1 ]] || return "$recovery_exit"
+    fi
     apr_run_publish_output "$producer_exit" || result=$?
-    if [[ "$producer_exit" -eq 0 && "$result" -eq 0 ]] && validate_output_file "$APR_RUN_OUTPUT"; then
-        cmp -s "$APR_RUN_OUTPUT" "$APR_RUN_OUTPUT_PATH" || return "$EXIT_BUSY_ERROR"
+    if [[ "$producer_exit" -eq 0 && "$result" -eq 0 && "$recovery_exit" -eq 0 ]] &&
+        validate_output_file "${APR_RUN_SELECTED_OUTPUT:-$APR_RUN_OUTPUT}"; then
+        cmp -s "${APR_RUN_SELECTED_OUTPUT:-$APR_RUN_OUTPUT}" "$APR_RUN_OUTPUT_PATH" || return "$EXIT_BUSY_ERROR"
         ledger_write_finish_success "$APR_RUN_OUTPUT_PATH" || return $?
         ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || return "$EXIT_CONFIG_ERROR"
         APR_RUN_ACTIVE=false
-        # The metrics index represents one canonical answer per round. A
-        # separately named rerun retains its own observation in its ledger.
+        # Convergence indexes one canonical successful answer per round.
         if [[ -z "$APR_RUN_PRIOR_OUTPUT" ]]; then
             record_completed_round_metrics || print_warning "Could not write analytics for round $APR_RUN_ROUND; its run ledger is available"
         fi
@@ -3828,7 +3976,7 @@ apr_run_finish() {
     [[ "$failure_exit" -ne 0 ]] || failure_exit=1
     if [[ "$result" -eq "$EXIT_BUSY_ERROR" ]]; then code=busy; failure_exit=$EXIT_BUSY_ERROR; fi
     if [[ "$ORACLE_FAILURE_KIND" == busy ]]; then code=busy; failure_exit=$EXIT_BUSY_ERROR; fi
-    ledger_write_finish_error "$code" "$failure_exit" "$APR_RUN_OUTPUT" "$ORACLE_EXIT_CODE" || return $?
+    ledger_write_finish_error "$code" "$failure_exit" "$APR_RUN_OUTPUT" "$native" || return $?
     ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || return "$EXIT_CONFIG_ERROR"
     APR_RUN_ACTIVE=false
     return "$failure_exit"
@@ -3859,7 +4007,13 @@ apr_run_cleanup() {
         else
             apr_run_early_error "$APR_RUN_WORKFLOW" "$APR_RUN_ROUND" "$code" "$result" || print_error "Could not persist this refused attempt; existing work was retained"
         fi
-        if [[ -n "$APR_LEDGER_RECORD" && ! -e "$APR_LEDGER_DIR/terminal.meta.json" && ! -L "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
+        # A launcher can lose ownership to its detached worker before receiving
+        # a signal. Never publish that launcher's stale started record as the
+        # terminal result: doing so blocks the worker's eventual real result.
+        if [[ -n "$APR_LEDGER_RECORD" && ! -e "$APR_LEDGER_DIR/terminal.meta.json" && ! -L "$APR_LEDGER_DIR/terminal.meta.json" ]] &&
+            ledger_validate < "$APR_LEDGER_RECORD" &&
+            jq -e --arg id "$APR_LEDGER_RUN_ID" '.run_id==$id and
+                (.state=="finished" or .state=="failed" or .state=="canceled")' "$APR_LEDGER_RECORD" >/dev/null; then
             ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || print_error "Could not retain private terminal record"
         fi
     fi
@@ -5927,83 +6081,7 @@ run_round() (
         echo "" >&2
 
         if [[ $oracle_exit -eq 0 ]]; then
-            # Validate output file for completeness
-            if ! validate_output_file "$output_file"; then
-                print_warning "Output validation failed: $OUTPUT_VALIDATION_REASON"
-                print_info "Attempting automatic recovery via Oracle session reattach..."
-                echo "" >&2
-
-                # Try to recover via Oracle session reattach
-                local recovery_success=false
-                local recovery_output_file="${output_file}.recovery"
-
-                # Wait a bit for the model to finish if it's still generating
-                if (( APR_RECOVERY_WAIT_SECS > 0 )); then
-                    print_dim "Waiting ${APR_RECOVERY_WAIT_SECS}s for $model to complete generation (APR_RECOVERY_WAIT_SECS)..."
-                    sleep "$APR_RECOVERY_WAIT_SECS"
-                fi
-
-                # Try to get the full output via session reattach. Oracle only
-                # writes a session's output with --harvest (re-read the bound
-                # browser tab) or --live; plain `session --write-output` is
-                # rejected (GH #6). Harvest also prints the answer on stdout,
-                # which would flood the terminal, so stdout is discarded;
-                # stderr is kept so a failure says why.
-                local recovery_err_file="${output_file}.recovery.err"
-                local session_id
-                session_id=$(oracle_session_for_run)
-                if [[ -z "$session_id" ]]; then
-                    print_warning "Could not verify this run's Oracle session; refusing to harvest an unverified session (it may belong to an earlier run)"
-                elif "${ORACLE_CMD[@]}" session "$session_id" --harvest --write-output "$recovery_output_file" \
-                        >/dev/null 2>"$recovery_err_file"; then
-                    if validate_output_file "$recovery_output_file"; then
-                        # Keep both producer and harvested bytes before selecting
-                        # the recovered answer for this run's final publication.
-                        if [[ -f "$output_file" ]]; then
-                            cp "$output_file" "$APR_LEDGER_DIR/producer.partial.md" || return "$EXIT_CONFIG_ERROR"
-                        fi
-                        cp "$recovery_output_file" "$output_file" || return "$EXIT_CONFIG_ERROR"
-                        OUTPUT_VALIDATION_REASON=""
-                        recovery_success=true
-                        print_success "Recovery successful! Full output retrieved via session reattach."
-                    else
-                        verbose "Recovery output also invalid: $OUTPUT_VALIDATION_REASON"
-                    fi
-                else
-                    # Retain partial harvest output and diagnostics for inspection.
-                    print_warning "Oracle session reattach failed for session: $session_id"
-                    if [[ -s "$recovery_err_file" ]]; then
-                        print_dim "Oracle said:"
-                        # Last lines only: the reason comes last, and a
-                        # browser-automation trace can run long.
-                        tail -n 20 "$recovery_err_file" | sed 's/^/    /' >&2
-                        if grep -q "unknown option '--harvest'" "$recovery_err_file" 2>/dev/null; then
-                            print_warning "This Oracle is too old for 'session --harvest'; upgrade it: npm install -g @steipete/oracle@latest"
-                        fi
-                    fi
-                fi
-
-                if [[ "$recovery_success" != "true" ]]; then
-                    print_error "Automatic recovery failed"
-                    print_warning "The response was truncated by Oracle's browser automation."
-                    print_info "This happens when GPT Pro Extended Thinking pauses during reasoning."
-                    print_info "A longer Oracle completion gate can help: export ORACLE_TERMINAL_MIN_STABLE_MS=30000 (Oracle 0.16+)"
-                    echo "" >&2
-                    print_info "Manual recovery options:"
-                    print_info "  1. Re-run the round: apr run $round_num --wait"
-                    if [[ -n "$session_id" ]]; then
-                        print_info "  2. Harvest the answer by hand: oracle session $session_id --harvest --write-output \"$output_file\""
-                        print_info "  3. Check the Oracle session: apr attach $session_id"
-                    else
-                        print_info "  2. Inspect oracle status and verify the session's output destination against: $output_file"
-                        print_info "  3. Retained creation evidence: $APR_LEDGER_DIR/oracle-session-start"
-                    fi
-                    print_info "  4. File an issue if this persists: https://github.com/steipete/oracle/issues"
-                    echo "" >&2
-                    print_info "Partial output saved to: $output_file"
-                    # Continue but mark as incomplete for metrics
-                fi
-            fi
+            # Common finalization validates and harvests the same session in every mode.
             local finish_result=0
             apr_run_finish 0 || finish_result=$?
             [[ "$finish_result" -eq 0 ]] || return "$finish_result"
@@ -6035,6 +6113,11 @@ run_round() (
             # Bash will SIGHUP background jobs on shell exit. Ignore HUP so the
             # background run keeps going after `apr run` returns.
             trap "" HUP
+            # Async subshells reset the launcher's traps. Keep recovery and
+            # finalization errors, including signals, in this worker's ledger.
+            trap 'apr_run_cleanup "$?"' EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
             local worker_exit=0
             APR_LAUNCH_READY_FILE="$ready_file"
             apr_run_worker_owner || exit $?
@@ -6044,10 +6127,10 @@ run_round() (
         local oracle_pid=$!
 
         # Wait for worker startup and observe immediate launch result
-        apr_wait_background_launch "$oracle_pid" "$result_file" "$ready_file"
+        apr_wait_background_launch "$oracle_pid" "$APR_LEDGER_DIR/terminal.meta.json" "$ready_file"
 
         # Verify the process is actually running
-        if [[ -s "$result_file" ]] || ! kill -0 "$oracle_pid" 2>/dev/null; then
+        if [[ -s "$APR_LEDGER_DIR/terminal.meta.json" ]] || ! kill -0 "$oracle_pid" 2>/dev/null; then
             local result_exit=0 result_kind="" result_oracle_exit=""
             wait "$oracle_pid" || result_exit=$?
             APR_RUN_ACTIVE=false
@@ -8622,6 +8705,10 @@ robot_run() (
         # Bash will SIGHUP background jobs on shell exit. Ignore HUP so the
         # detached robot run can survive after `apr` exits.
         trap "" HUP
+        # Async subshells reset the launcher's traps; this worker owns cleanup.
+        trap 'apr_run_cleanup "$?"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
         local worker_exit=0
         APR_LAUNCH_READY_FILE="$ready_file"
         apr_run_worker_owner || exit $?
@@ -8631,11 +8718,11 @@ robot_run() (
     local oracle_pid=$!
 
     # Wait for worker startup and observe immediate launch result
-    apr_wait_background_launch "$oracle_pid" "$result_file" "$ready_file"
+    apr_wait_background_launch "$oracle_pid" "$APR_LEDGER_DIR/terminal.meta.json" "$ready_file"
 
     # Verify the process is actually running
     local launch_status="running"
-    if [[ -s "$result_file" ]] || ! kill -0 "$oracle_pid" 2>/dev/null; then
+    if [[ -s "$APR_LEDGER_DIR/terminal.meta.json" ]] || ! kill -0 "$oracle_pid" 2>/dev/null; then
         local result_exit=0 result_kind="" result_oracle_exit=""
         wait "$oracle_pid" || result_exit=$?
         APR_RUN_ACTIVE=false

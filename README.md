@@ -1375,7 +1375,31 @@ Oracle 0.16 and later do not rely on that alone. A turn counts as finished only 
 
 APR versions up to 1.3.1 tried to sed-patch Oracle's `assistantResponse.js`. That patch only ever matched Oracle 0.8.0-0.8.4 and has been removed, together with its `APR_ORACLE_*` threshold variables and its per-run "may be truncated" warnings. If one of those variables is still set, pre-flight names it and points to the Oracle variables above.
 
-**Automatic recovery:** If truncation is detected anyway (output ends mid-word), APR waits 30 seconds (`APR_RECOVERY_WAIT_SECS`) and harvests the Oracle session (`oracle session <slug> --harvest --write-output ...`) to capture the complete response. If that fails, Oracle's own error is shown.
+**Automatic recovery:** When Oracle exits successfully with an incomplete answer, APR waits 30 seconds (`APR_RECOVERY_WAIT_SECS`) and harvests the same verified Oracle conversation. The shared completion path below applies to foreground, detached, robot, and queued runs.
+
+### Automatic Recovery in Every Run Mode
+
+Foreground, detached human, robot, and queued runs share one completion path.
+When Oracle exits successfully but its answer fails APR's completeness checks,
+APR attempts one harvest of that same run's verified Oracle conversation.
+
+Recovery requires a unique session bound to the private output destination and
+pre-launch inventory, a consistent saved conversation before and after capture,
+and an Oracle harvest summary confirming both completion and matching capture
+identity. Unknown, changed, or still-generating captures remain failed; a zero
+harvest exit alone is insufficient. Recovery never submits another review.
+
+Each attempt retains the producer's partial output, session evidence, harvest,
+stdout and stderr in a private `auto-recovery.*` directory. Accepted bytes are
+copied into an independent read-only file before normal guarded publication.
+The terminal ledger's `recovery` object records the outcome and retained paths.
+Detached workers continue recovery after the launch acknowledgement; queues wait
+for the terminal record before treating the request as done.
+
+`APR_RECOVERY_WAIT_SECS` controls the wait before harvest in all run modes.
+Oracle failures with a nonzero native exit retain the existing failure/manual
+recovery path. Automatic recovery observations establish local capture
+provenance, not the correctness of the review's recommendations.
 
 ### Session Locking
 

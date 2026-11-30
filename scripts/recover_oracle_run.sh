@@ -26,7 +26,7 @@ load_apr_recovery_functions() {
     [[ -f "$core" && -r "$core" ]] || { fail 3 "Cannot read APR core: $core"; return $?; }
     definitions=$(awk '
         BEGIN {
-            split("resolve_oracle_session_id validate_output_file document_sha256_stdin check_oracle apr_kernel_lock ledger_validate", names, " ")
+            split("resolve_oracle_session_id validate_output_file document_sha256_stdin check_oracle apr_kernel_lock ledger_validate recovery_session_evidence recovery_harvest_confirmed", names, " ")
             for (i in names) required[names[i]]=1
         }
         /^[a-z_][a-z_0-9]*\(\) \{$/ {
@@ -36,7 +36,7 @@ load_apr_recovery_functions() {
         }
         copying {print}
         copying && /^}$/ {copying=0; count++}
-        END {if (copying || count!=6) exit 1}
+        END {if (copying || count!=8) exit 1}
     ' "$core") || { fail 3 "APR recovery helper layout is unsupported"; return $?; }
     minimum=$(awk '/^readonly MIN_OUTPUT_SIZE_BYTES=[0-9]+$/ {sub(/^.*=/, ""); print}' "$core")
     [[ "$minimum" =~ ^[0-9]+$ ]] || { fail 3 "APR output validation threshold is unavailable"; return $?; }
@@ -48,55 +48,6 @@ load_apr_recovery_functions() {
 }
 
 file_digest() { document_sha256_stdin < "$1"; }
-
-# Snapshot only identity-bearing fields, not prompts, cookies or browser
-# credentials. Exactly one metadata object must describe this exact directory.
-recovery_session_evidence() {
-    local metadata="$1" id="$2" destination="$3"
-    [[ -f "$metadata" && -r "$metadata" && ! -L "$metadata" ]] || return 1
-    jq -sce --arg id "$id" --arg destination "$destination" '
-        select(length==1) | .[0] |
-        select(type=="object" and .id==$id and .options.writeOutputPath==$destination and
-            (.createdAt|type=="string") and (.mode // .options.mode)=="browser") |
-        # Pin the logical conversation, not a Chrome target that legitimate
-        # recovery may replace. Never allow Oracle to fall back to "current".
-        ([.browser.runtime.conversationId, .browser.harvest.conversationId,
-         ((.browser.runtime.tabUrl // "") | try capture("/c/(?<id>[^/?#]+)").id catch null),
-         ((.browser.harvest.url // "") | try capture("/c/(?<id>[^/?#]+)").id catch null)] |
-         map(select(.!=null and .!="")) | unique) as $conversations |
-        select(($conversations|length)==1 and all($conversations[];type=="string")) |
-        {id,createdAt,writeOutputPath:.options.writeOutputPath,conversation_id:$conversations[0],
-         submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
-    ' "$metadata"
-}
-
-# Oracle 0.21.5 prints this summary before the separator and answer. A zero
-# exit and a long, punctuated answer do not establish completed generation.
-# Ignore answer-body text: it may quote other Session/State lines verbatim.
-recovery_harvest_confirmed() {
-    local transcript="$1" expected="$2"
-    [[ -f "$transcript" && ! -L "$transcript" ]] || return 1
-    LC_ALL=C awk -v expected="$expected" '
-        {
-            gsub(/\033\[[0-9;]*m/, "")
-            sub(/\r$/, "")
-            if ($0=="---") {separator=1; exit}
-            if ($0 ~ /^Session:/) {
-                if (NF!=2 || $2!=expected) bad=1
-                sessions++
-            }
-            if ($0 ~ /^State:/) {
-                if (NF!=2 || $2!="completed") bad=1
-                states++
-            }
-            if ($0 ~ /^Capture identity:/) {
-                if (NF!=3 || $3!="matched") bad=1
-                identities++
-            }
-        }
-        END {exit !(separator && sessions==1 && states==1 && identities==1 && !bad)}
-    ' "$transcript"
-}
 
 recovery_report() {
     local receipt="$1" reused="$2"
