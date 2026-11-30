@@ -9,7 +9,7 @@ setup() {
     setup_test_workflow default
     export APR_NO_NPX=1 APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=1
     export APR_RESUME_CALLS="$TEST_DIR/oracle-calls" APR_RESUME_REVIEWS="$TEST_DIR/reviews"
-    export APR_RESUME_NETWORK="$TEST_DIR/network-calls" APR_RESUME_BLOCK=0
+    export APR_RESUME_NETWORK="$TEST_DIR/network-calls" APR_RESUME_BLOCK=0 APR_RESUME_EXIT=0
     mkdir -p "$TEST_DIR/provider-bin"
     cat > "$TEST_DIR/provider-bin/oracle" <<'EOF'
 #!/usr/bin/env bash
@@ -29,6 +29,7 @@ done
 [[ -n "$output" ]] || exit 92
 printf 'review\n' >> "$APR_RESUME_REVIEWS"
 for ((line=0;line<100;line++)); do printf 'A complete review with meaningful architecture and integration feedback.\n'; done > "$output"
+exit "$APR_RESUME_EXIT"
 EOF
     cat > "$TEST_DIR/provider-bin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -218,4 +219,162 @@ resume_completed_fixture() {
     cmp "$TEST_DIR/original-ledger" .apr/rounds/default/round_1.meta.json
     cmp "$TEST_DIR/original-answer" .apr/rounds/default/round_1.md
     cmp "$TEST_DIR/original-calls" "$APR_RESUME_CALLS"
+}
+
+resume_missing_terminal_fixture() {
+    resume_completed_fixture
+    RESUME_RUN_ID=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    RESUME_PRIVATE=".apr/runs/default/$RESUME_RUN_ID/terminal.meta.json"
+    # Model death between canonical publication and the private hardlink,
+    # keeping the original terminal bytes as independent test evidence.
+    mv -n "$RESUME_PRIVATE" "$TEST_DIR/unpublished-terminal"
+}
+
+@test "resume: interrupted terminal publication repairs the private record offline" {
+    resume_missing_terminal_fixture
+    export APR_CHECK_UPDATES=1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$RESUME_RUN_ID" '.ok and .data.reused and .data.run_id==$id' <<< "$CAPTURED_STDOUT"
+    cmp "$RESUME_PRIVATE" "$TEST_DIR/unpublished-terminal"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
+    local snapshots_before=(.apr/runs/default/"$RESUME_RUN_ID"/terminal-reconcile.*)
+    capture_streams bash "$APR_SCRIPT" run 1 --resume
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local snapshots_after=(.apr/runs/default/"$RESUME_RUN_ID"/terminal-reconcile.*)
+    [[ "${#snapshots_after[@]}" -eq "${#snapshots_before[@]}" ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" && $(wc -l < "$APR_RESUME_REVIEWS") -eq 1 ]]
+}
+
+@test "queue: interrupted terminal publication reconciles the original request without another review" {
+    queue_append_event default enqueue interrupted '{"round":1,"include_impl":false}'
+    queue_append_event default start interrupted "$(jq -nc --arg stamp "$(iso_timestamp)" '{runner_id:"interrupted-controller",started_at:$stamp}')"
+    export APR_QUEUE_ENTRY_ID=interrupted
+    resume_missing_terminal_fixture
+    unset APR_QUEUE_ENTRY_ID
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$RESUME_RUN_ID" '.ok and .data.counts.done==1 and .data.entries[0].run_id==$id' <<< "$CAPTURED_STDOUT"
+    cmp "$RESUME_PRIVATE" "$TEST_DIR/unpublished-terminal"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    [[ $(wc -l < "$APR_RESUME_REVIEWS") -eq 1 ]]
+}
+
+@test "resume: terminal repair refuses an occupied round lock" {
+    resume_missing_terminal_fixture
+    acquire_lock default 1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && ! -e "$RESUME_PRIVATE" ]]
+    release_lock
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "resume: terminal repair refuses a live recorded owner" {
+    resume_missing_terminal_fixture
+    jq --argjson pid "${BASHPID:-$$}" '.owner_pid=$pid' "$TEST_DIR/original-ledger" > "$TEST_DIR/live-owner"
+    cp "$TEST_DIR/live-owner" .apr/rounds/default/round_1.meta.json
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$RESUME_PRIVATE" ]]
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/live-owner"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "resume: terminal repair refuses altered answer bytes and retains the canonical record" {
+    resume_missing_terminal_fixture
+    # Same length and still complete; only digest verification distinguishes it.
+    { printf '!'; tail -c +2 .apr/rounds/default/round_1.md; } > "$TEST_DIR/tampered-answer"
+    cp "$TEST_DIR/tampered-answer" .apr/rounds/default/round_1.md
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$RESUME_PRIVATE" ]]
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp .apr/rounds/default/round_1.md "$TEST_DIR/tampered-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "resume: terminal repair refuses a different recorded answer location even with matching bytes" {
+    resume_missing_terminal_fixture
+    cp .apr/rounds/default/round_1.md "$TEST_DIR/unrelated-answer.md"
+    jq --arg path "$TEST_DIR/unrelated-answer.md" '.outcome.output_path=$path' "$TEST_DIR/original-ledger" > "$TEST_DIR/other-output"
+    cp "$TEST_DIR/other-output" .apr/rounds/default/round_1.meta.json
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$RESUME_PRIVATE" ]]
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/other-output"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "resume: terminal repair refuses altered retained inputs" {
+    resume_missing_terminal_fixture
+    local prompt=".apr/runs/default/$RESUME_RUN_ID/inputs/prompt.txt"
+    chmod u+w "$prompt"
+    printf '\nChanged after execution.\n' >> "$prompt"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$RESUME_PRIVATE" ]]
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "resume: terminal repair never replaces a conflicting or redirected private record" {
+    resume_missing_terminal_fixture
+    printf '{"unrelated":true}\n' > "$RESUME_PRIVATE"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    [[ $(cat "$RESUME_PRIVATE") == '{"unrelated":true}' ]]
+    mv -n "$RESUME_PRIVATE" "$TEST_DIR/conflicting-terminal"
+    ln -s "$TEST_DIR/unpublished-terminal" "$RESUME_PRIVATE"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && -L "$RESUME_PRIVATE" ]]
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "queue: interrupted failed terminal publication retains its failure without relaunching" {
+    queue_append_event default enqueue interrupted '{"round":1,"include_impl":false}'
+    queue_append_event default start interrupted "$(jq -nc --arg stamp "$(iso_timestamp)" '{runner_id:"interrupted-controller",started_at:$stamp}')"
+    export APR_QUEUE_ENTRY_ID=interrupted APR_RESUME_EXIT=19
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    local record=.apr/rounds/default/round_1.meta.json id private expected
+    jq -e '.state=="failed" and .inputs.status=="complete" and .outcome.oracle_exit_code==19' "$record"
+    id=$(jq -r .run_id "$record")
+    expected=$(jq -r .outcome.exit_code "$record")
+    private=".apr/runs/default/$id/terminal.meta.json"
+    cp "$record" "$TEST_DIR/failed-canonical"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    mv -n "$private" "$TEST_DIR/unpublished-terminal"
+    export APR_RESUME_BLOCK=1
+    unset APR_QUEUE_ENTRY_ID
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq "$expected" ]]
+    jq -e '.ok==false and .data.counts.failed==1 and .data.counts.running==0' <<< "$CAPTURED_STDOUT"
+    cmp "$private" "$TEST_DIR/unpublished-terminal"
+    cmp "$record" "$TEST_DIR/failed-canonical"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    [[ $(wc -l < "$APR_RESUME_REVIEWS") -eq 1 ]]
+}
+
+@test "queue: a conflicting private terminal fails promptly instead of spinning" {
+    local timeout_cmd=timeout
+    if ! command -v timeout >/dev/null 2>&1; then
+        command -v gtimeout >/dev/null 2>&1 || skip "Requires timeout or gtimeout"
+        timeout_cmd=gtimeout
+    fi
+    queue_append_event default enqueue interrupted '{"round":1,"include_impl":false}'
+    queue_append_event default start interrupted "$(jq -nc --arg stamp "$(iso_timestamp)" '{runner_id:"interrupted-controller",started_at:$stamp}')"
+    export APR_QUEUE_ENTRY_ID=interrupted
+    resume_missing_terminal_fixture
+    unset APR_QUEUE_ENTRY_ID
+    jq '.queue_entry_id="another-request"' "$TEST_DIR/unpublished-terminal" > "$RESUME_PRIVATE"
+    cp "$RESUME_PRIVATE" "$TEST_DIR/conflicting-terminal"
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/original-queue"
+    capture_streams "$timeout_cmd" 10 bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error"' <<< "$CAPTURED_STDOUT"
+    cmp "$RESUME_PRIVATE" "$TEST_DIR/conflicting-terminal"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/original-queue"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
 }

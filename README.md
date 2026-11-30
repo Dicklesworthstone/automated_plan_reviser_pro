@@ -1299,6 +1299,17 @@ original run ID and provenance are preserved; robot output reports
 `status: "completed"` and `reused: true` with zero new producer attempts.
 No Oracle discovery or update check is needed for this reuse.
 
+If a worker exits after publishing its terminal ledger but before retaining the
+private terminal record, resume and queue restart can repair that interrupted
+publication offline. APR requires the round lock, a dead recorded owner, an
+intact retained input bundle, and unchanged canonical ledger bytes. Successful
+answers must also match their original output location, byte count, and digest.
+The repair retains the exact terminal record without changing the ledger or
+answer, or starting another review. Failed terminal outcomes with complete
+retained inputs can likewise be reconciled by the queue and retain their
+original failure. Conflicting private records fail validation instead of
+blocking queue restart in a polling loop.
+
 If there is no prior output or run record, `--resume` starts the ordinary
 validated run. Changed, unverified, or incomplete evidence is refused instead
 of silently starting another review. A started record remains busy even if

@@ -3327,9 +3327,22 @@ queue_observe_run() {
             # Publication of the canonical terminal record precedes the
             # private terminal link. Wait through that real handoff window.
             if [[ "$file" != "$private" ]]; then
-                if [[ -f "$private" && ! -L "$private" ]]; then continue; fi
+                if [[ -f "$private" && ! -L "$private" ]]; then
+                    # A conflicting private record is never selected by
+                    # queue_find_run. Repeating that lookup would spin forever.
+                    cmp -s "$private" "$file" || return "$EXIT_CONFIG_ERROR"
+                    continue
+                fi
                 if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then sleep 0.2; continue; fi
                 [[ ! -f "$private" || -L "$private" ]] || continue
+                # The worker can die after publishing its terminal canonical
+                # record but before linking the immutable private record.
+                # Reconcile only that verified terminal outcome, under the
+                # same round lock a live producer would still own.
+                if (trap - EXIT INT TERM; acquire_lock "$workflow" "$round" &&
+                    apr_reconcile_terminal_record "$workflow" "$round" "$run_id"); then
+                    continue
+                fi
                 print_error "Queue entry $id lacks its private terminal record; preserving the canonical outcome"
                 return "$EXIT_BUSY_ERROR"
             fi
@@ -3375,6 +3388,61 @@ queue_record_outcome() {
     queue_mutate "$workflow" "$event" "$id" "$payload" >/dev/null
 }
 
+# Repair only the interrupted canonical-to-private terminal publication. The
+# caller already owns this round's kernel lock; reacquiring it would deadlock
+# resume and queue reuse. A started record is never promoted by this helper.
+# Canonical bytes and public output remain unchanged, including on refusal.
+apr_reconcile_terminal_record() (
+    trap - EXIT INT TERM
+    local workflow="$1" round="$2" run_id="$3" directory canonical private component
+    local snapshot owner replay state output expected metadata
+    is_valid_workflow_name "$workflow" && [[ "$round" =~ ^(0|[1-9][0-9]{0,8})$ &&
+        "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ ]] || return 1
+    directory="$CONFIG_DIR/runs/$workflow/$run_id"
+    canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    private="$directory/terminal.meta.json"
+    [[ -n "${APR_LOCK_FD:-}" && "${APR_LOCK_FILE:-}" == "$CONFIG_DIR/.locks/${workflow}_round_${round}.lock" &&
+        ! -L "$APR_LOCK_FILE" ]] || return 1
+    for component in "$CONFIG_DIR" "$CONFIG_DIR/runs" "$CONFIG_DIR/runs/$workflow" "$directory" \
+        "$CONFIG_DIR/rounds" "$CONFIG_DIR/rounds/$workflow" "$CONFIG_DIR/.locks"; do
+        [[ -d "$component" && ! -L "$component" ]] || return 1
+    done
+    [[ -f "$canonical" && -r "$canonical" && ! -L "$canonical" &&
+        ! -e "$private" && ! -L "$private" && ! -L "${canonical}.lock" ]] || return 1
+    # Also serialize with the canonical writer, which compares complete record
+    # bytes. Retain an independent snapshot rather than linking a mutable file.
+    exec 8>>"${canonical}.lock" || return 1
+    apr_kernel_lock 8 || return 1
+    snapshot=$(umask 077; mktemp "$directory/terminal-reconcile.XXXXXX") || return 1
+    cat "$canonical" > "$snapshot" || return 1
+    ledger_validate < "$snapshot" || return 1
+    jq -e --arg wf "$workflow" --arg id "$run_id" --argjson round "$round" '
+        .workflow==$wf and .run_id==$id and .round==$round and
+        (.state|IN("finished","failed","canceled")) and .inputs.status=="complete"
+    ' "$snapshot" >/dev/null || return 1
+    owner=$(jq -r '.owner_pid // empty' "$snapshot") || return 1
+    [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)) &&
+        ! kill -0 "$owner" 2>/dev/null || return 1
+    replay=$(apr_replay_data "$snapshot") || return 1
+    state=$(jq -r .state "$snapshot") || return 1
+    if [[ "$state" == finished ]]; then
+        output=$(jq -er .outcome.output_path "$snapshot") || return 1
+        expected=$(jq -er --arg round "$round" \
+            '.resolved_config.output_dir | select(type=="string" and length>0) | .+"/round_"+$round+".md"' <<< "$replay") || return 1
+        [[ "$output" == "$expected" || "$output" == "${expected%.md}.${run_id}.md" ]] || return 1
+        [[ -f "$output" && ! -L "$output" ]] && validate_output_file "$output" || return 1
+        metadata=$(document_file_metadata "$output" readme required) || return 1
+        jq -e --argjson observed "$metadata" \
+            '.output_observation.sha256==$observed.sha256 and .output_observation.bytes==$observed.bytes' "$snapshot" >/dev/null || return 1
+    fi
+    cmp -s "$canonical" "$snapshot" || return 1
+    [[ ! -e "$private" && ! -L "$private" ]] || return 1
+    chmod 400 "$snapshot" || return 1
+    ln -n "$snapshot" "$private" || return 1
+    [[ -f "$private" && ! -L "$private" && "$private" -ef "$snapshot" ]] || return 1
+    print_info "Recovered terminal record for $workflow round $round without another Oracle run"
+)
+
 # Match the current request against retained successful execution evidence.
 # Callers own the round lock. A matching slug or a bare answer is insufficient:
 # inputs, routing, prompt, private terminal record and answer bytes must agree.
@@ -3388,6 +3456,9 @@ apr_completed_run_data() {
         'select(.workflow==$wf and .round==$round and .state=="finished")|.run_id' "$canonical") || return 1
     [[ "$run_id" =~ ^round_${round}\.[[:alnum:]]+$ ]] || return 1
     private="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
+    if [[ ! -e "$private" && ! -L "$private" ]]; then
+        apr_reconcile_terminal_record "$workflow" "$round" "$run_id" || return 1
+    fi
     [[ -f "$private" && ! -L "$private" ]] || return 1
     cmp -s "$private" "$canonical" && ledger_validate < "$private" || return 1
     jq -e '.valid' <<< "$validation" >/dev/null || return 1
