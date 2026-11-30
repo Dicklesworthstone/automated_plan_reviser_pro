@@ -2013,6 +2013,21 @@ recovery_session_evidence() {
     ' "$metadata"
 }
 
+# A disconnected producer may already have pinned its session before exiting.
+# A later inventory match cannot replace that identity, even if the original
+# session was pruned and the replacement uses the same private output path.
+recovery_session_matches_guard() {
+    local record="$1" evidence="$2"
+    jq -e --argjson evidence "$evidence" '
+        if has("retry_guard") or .oracle_failure_kind=="session_running" then
+            .retry_guard | type=="object" and .status=="running" and
+                (.session_id|type=="string" and test("^[a-zA-Z0-9][a-zA-Z0-9_-]*$")) and
+                .session_id==$evidence.id and
+                (.created_at|type=="string" and length>0) and .created_at==$evidence.createdAt
+        else true end
+    ' "$record" >/dev/null
+}
+
 # Oracle 0.21.5 prints this summary before the separator and answer. A zero
 # exit and a long, punctuated answer do not establish completed generation.
 # Ignore answer-body text: it may quote other Session/State lines verbatim.
@@ -2814,6 +2829,89 @@ workflow_output_dir() {
         output=$(yaml_unquote "$output")
     fi
     printf '%s' "${output:-$CONFIG_DIR/rounds/$workflow}"
+}
+
+# A round can have several preserved answers after --force. Follow publication
+# order through the retained predecessor records, not mtimes or filename order.
+# A failed/unfinished attempt does not displace an earlier successful review.
+# This is an offline read, so changed live inputs do not invalidate old reviews.
+round_review_error() {
+    print_error "Cannot select review for $1 round $2: $3"
+    print_info "Inspect the retained run records and answers before integrating this round"
+    apr_emit_error_code_tag config_error
+    return "$EXIT_CONFIG_ERROR"
+}
+
+round_review_path() {
+    local workflow="$1" round="$2" output_dir="${3:-}" optional="${4:-false}"
+    local record content run_id output metadata base retained=false
+    local -A seen=()
+    if ! is_valid_workflow_name "$workflow" || ! [[ "$round" =~ ^[0-9]{1,9}$ ]]; then
+        round_review_error "$workflow" "$round" "invalid workflow or round"
+        return $?
+    fi
+    while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
+    [[ -n "$output_dir" ]] || output_dir=$(workflow_output_dir "$workflow") || return $?
+    base=$(round_output_path "$output_dir" "$round")
+    record="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    while [[ -e "$record" || -L "$record" ]]; do
+        if [[ ! -f "$record" ]] || ! metrics_execution_path_safe "$record" ||
+            ! content=$(cat "$record") || ! ledger_validate <<< "$content"; then
+            round_review_error "$workflow" "$round" "invalid or unsafe ledger: $record"
+            return $?
+        fi
+        if ! run_id=$(jq -er --arg wf "$workflow" --argjson round "$round" '
+            select(.workflow==$wf and .round==$round) | .run_id' <<< "$content") ||
+            ! [[ "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ ]] || [[ -n "${seen[$run_id]:-}" ]]; then
+            round_review_error "$workflow" "$round" "conflicting or cyclic run lineage: $record"
+            return $?
+        fi
+        seen[$run_id]=1
+        retained=true
+        if [[ $(jq -r .state <<< "$content") == finished ]]; then
+            output=$(jq -r .outcome.output_path <<< "$content") || return "$EXIT_CONFIG_ERROR"
+            if [[ "$output" != "$base" && "$output" != "${base%.md}.${run_id}.md" ]]; then
+                round_review_error "$workflow" "$round" "successful record names an unexpected output path"
+                return $?
+            fi
+            if [[ ! -f "$output" ]] || ! metrics_execution_path_safe "$output" ||
+                ! metadata=$(document_file_metadata "$output" readme required) ||
+                ! jq -e --argjson observed "$metadata" '
+                    .output_observation.sha256==$observed.sha256 and .output_observation.bytes==$observed.bytes
+                ' <<< "$content" >/dev/null; then
+                round_review_error "$workflow" "$round" "latest successful answer is missing, unsafe, or changed: $output"
+                return $?
+            fi
+            printf '%s' "$output"
+            return 0
+        fi
+        record="$CONFIG_DIR/runs/$workflow/$run_id/prior.meta.json"
+    done
+    if [[ "$retained" == true ]]; then
+        # A missing predecessor is not proof of a legacy archive. In particular,
+        # prior.output.md is only a preservation copy and may contain a failed
+        # producer's output or an answer superseded by an earlier forced rerun.
+        [[ "$optional" != true ]] || return 0
+        round_review_error "$workflow" "$round" "no successful published review is retained"
+        return $?
+    fi
+    # Archives created before run ledgers retain the original round path.
+    printf '%s' "$base"
+}
+
+# Enumerate logical rounds, including a retained rerun whose first answer is no
+# longer present. Arbitrary suffixed files are not evidence of a completed run.
+workflow_review_rounds() {
+    local workflow="$1" output_dir="$2" file round
+    for file in "$output_dir"/round_*.md "$CONFIG_DIR/rounds/$workflow"/round_*.meta.json; do
+        [[ -f "$file" || -L "$file" ]] || continue
+        round="${file##*/round_}"
+        round="${round%.meta.json}"
+        round="${round%.md}"
+        [[ "$round" =~ ^[0-9]{1,9}$ ]] || continue
+        while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
+        printf '%s\n' "$round"
+    done | sort -nu
 }
 
 # JSON-quote a document name for prompt text. Braces, '$', angle brackets and
@@ -5311,10 +5409,8 @@ apr_run_finish() {
         ledger_write_finish_success "$APR_RUN_OUTPUT_PATH" || return $?
         ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || return "$EXIT_CONFIG_ERROR"
         APR_RUN_ACTIVE=false
-        # Convergence indexes one canonical successful answer per round.
-        if [[ -z "$APR_RUN_PRIOR_OUTPUT" ]]; then
-            record_completed_round_metrics || print_warning "Could not write analytics for round $APR_RUN_ROUND; its run ledger is available"
-        fi
+        # Convergence indexes the latest successful answer, including reruns.
+        record_completed_round_metrics || print_warning "Could not write analytics for round $APR_RUN_ROUND; its run ledger is available"
         return 0
     fi
     [[ "$failure_exit" -ne 0 ]] || failure_exit=1
@@ -5856,7 +5952,15 @@ metrics_read_round() {
         '(.rounds | map(select(.round == $round)) | .[0]) // null'
 }
 
-metrics_write_round() {
+metrics_write_round() (
+    local workflow="$1"
+    metrics_lock "$workflow" || return 1
+    trap 'metrics_unlock "$workflow"' EXIT
+    metrics_merge_round_locked "$@"
+)
+
+# Caller holds the workflow metrics lock for the entire read/modify/write cycle.
+metrics_merge_round_locked() {
     local workflow="$1"
     local round_num="$2"
     local round_json="$3"
@@ -5870,18 +5974,13 @@ metrics_write_round() {
         return 1
     fi
 
-    # Acquire lock for RMW cycle
-    metrics_lock "$workflow" || return 1
-
     # Initialize if needed (inside lock)
     if ! metrics_init "$workflow"; then
-        metrics_unlock "$workflow"
         return 1
     fi
 
     if ! echo "$round_json" | jq -e '.' >/dev/null 2>&1; then
         print_error "Round metrics JSON is invalid"
-        metrics_unlock "$workflow"
         return 1
     fi
 
@@ -5895,15 +5994,12 @@ metrics_write_round() {
 
     if ! merged=$(echo "$current_json" | jq -c --argjson round "$normalized_round" --argjson num "$round_num" --arg ts "$ts" '.rounds |= (map(select(.round != $num)) + [$round] | sort_by(.round)) | .updated_at = $ts'); then
         print_error "Failed to merge round metrics"
-        metrics_unlock "$workflow"
         return 1
     fi
 
     if ! metrics_write_file "$workflow" "$merged"; then
-        metrics_unlock "$workflow"
         return 1
     fi
-    metrics_unlock "$workflow"
     verbose "metrics_write_round: wrote round $round_num for workflow '$workflow'"
 }
 
@@ -6296,7 +6392,7 @@ metrics_run_provenance() {
 # Use the configured display paths in exports, even after a source is edited.
 record_completed_round_metrics() {
     local workflow="$APR_RUN_WORKFLOW" round="$APR_RUN_ROUND" output="$APR_RUN_OUTPUT_PATH"
-    local readme spec implementation='' docs changes record confidence provenance
+    local readme spec implementation='' docs changes record confidence provenance selected_output
     # apr_capture_replay_bundle orders --file/path pairs as README, optional
     # implementation, spec. These are this producer's retained inputs.
     case "${#APR_REPLAY_FILE_ARGS[@]}" in
@@ -6306,13 +6402,29 @@ record_completed_round_metrics() {
     esac
     readme="${APR_REPLAY_FILE_ARGS[1]}"
     docs=$(collect_round_document_metrics "$workflow" "$round" "$readme" "$spec" "$implementation" "$output") || return 1
-    changes=$(calculate_round_changes "$workflow" "$round" "${output%/*}") || changes=null
     provenance=$(metrics_run_provenance "$APR_LEDGER_RECORD") || return 1
-    record=$(jq -c --argjson docs "$docs" --argjson changes "$changes" --argjson provenance "$provenance" '
-        $provenance + {round,timestamp:.finished_at,output:$docs.output,changes_from_previous:$changes,
-        documents:(reduce .inputs.files[] as $file ($docs|del(.output);
-            if .[$file.role] != null then .[$file.role].path=$file.path else . end))}' "$APR_LEDGER_RECORD") || return 1
-    metrics_write_round "$workflow" "$round" "$record" || return 1
+    # Serialize observing the predecessor, writing this round, and refreshing
+    # its successor. Otherwise a concurrent successor can publish a comparison
+    # it calculated before this round's latest successful answer was published.
+    (
+        metrics_lock "$workflow" || return 1
+        trap 'metrics_unlock "$workflow"' EXIT
+        # A later force of this same round can finish while this writer waits.
+        # Keep its newer output and provenance instead of restoring this run's
+        # superseded metrics after the later writer has already completed.
+        selected_output=$(round_review_path "$workflow" "$round" "${output%/*}") || return 1
+        if [[ "$selected_output" != "$output" ]]; then
+            verbose "Skipping superseded metrics for $workflow round $round"
+            return 0
+        fi
+        changes=$(calculate_round_changes "$workflow" "$round" "${output%/*}") || changes=null
+        record=$(jq -c --argjson docs "$docs" --argjson changes "$changes" --argjson provenance "$provenance" '
+            $provenance + {round,timestamp:.finished_at,output:$docs.output,changes_from_previous:$changes,
+            documents:(reduce .inputs.files[] as $file ($docs|del(.output);
+                if .[$file.role] != null then .[$file.role].path=$file.path else . end))}' "$APR_LEDGER_RECORD") || return 1
+        metrics_merge_round_locked "$workflow" "$round" "$record" || return 1
+        metrics_refresh_successor_changes_locked "$workflow" "$round" "${output%/*}"
+    ) || return 1
     update_convergence_metrics "$workflow" || return 1
     confidence=$(metrics_read "$workflow" | jq -r '.convergence.confidence // 0') || return 1
     if awk -v c="$confidence" 'BEGIN {exit !(c >= 0.75)}'; then
@@ -6320,6 +6432,33 @@ record_completed_round_metrics() {
     else
         print_dim "Convergence confidence: $confidence"
     fi
+}
+
+# Rerunning an earlier round also changes its successor's comparison. Update
+# only that derived field under the metrics lock, preserving concurrent writers.
+metrics_refresh_successor_changes() (
+    local workflow="$1"
+    metrics_lock "$workflow" || return 1
+    trap 'metrics_unlock "$workflow"' EXIT
+    metrics_refresh_successor_changes_locked "$@"
+)
+
+# Caller holds the same lock as metrics_merge_round_locked.
+metrics_refresh_successor_changes_locked() {
+    local workflow="$1" output_dir="$3" changed_round=$((10#$2)) next
+    local current recorded_output selected_output changes merged
+    current=$(metrics_read "$workflow") || return 1
+    next=$(jq -r --argjson changed "$changed_round" '[.rounds[].round | select(. > $changed)] | min // empty' <<< "$current") || return 1
+    [[ -n "$next" ]] || return 0
+    recorded_output=$(jq -r --argjson next "$next" '.rounds[] | select(.round==$next) | .output.path // empty' <<< "$current") || return 1
+    [[ -n "$recorded_output" ]] || return 0
+    selected_output=$(round_review_path "$workflow" "$next" "$output_dir") || return 1
+    # A newly completed successor may be waiting to write its own fresh metrics.
+    [[ "$recorded_output" == "$selected_output" ]] || return 0
+    changes=$(calculate_round_changes "$workflow" "$next" "$output_dir") || return 1
+    merged=$(jq -c --argjson next "$next" --argjson changes "$changes" \
+        '.rounds |= map(if .round==$next then .changes_from_previous=$changes else . end)' <<< "$current") || return 1
+    metrics_write_file "$workflow" "$merged"
 }
 
 # ---------------------------------------------------------------------------
@@ -6450,7 +6589,7 @@ calculate_round_changes() {
 
     local prev_round=$((current_round - 1))
 
-    verbose "Calculating round changes: round $current_round vs round $prev_round"
+    verbose "Calculating round changes: round $current_round vs its previous available review"
 
     # No previous round
     if [[ $prev_round -lt 1 ]]; then
@@ -6466,8 +6605,19 @@ calculate_round_changes() {
         output_dir=$(workflow_output_dir "$workflow") || return $?
     fi
 
-    local prev_output="$output_dir/round_${prev_round}.md"
-    local curr_output="$output_dir/round_${current_round}.md"
+    local prev_output='' curr_output candidate
+    # Match backfill's previous-available-review policy. Inspect candidates in
+    # descending round order and stop after the first verified success, so a
+    # gap or an unsuccessful round does not discard the prior useful review.
+    while IFS= read -r candidate; do
+        ((candidate < current_round)) || continue
+        prev_output=$(round_review_path "$workflow" "$candidate" "$output_dir" true) || return $?
+        if [[ -n "$prev_output" && -f "$prev_output" ]]; then
+            break
+        fi
+        prev_output=''
+    done < <(workflow_review_rounds "$workflow" "$output_dir" | sort -rn)
+    curr_output=$(round_review_path "$workflow" "$current_round" "$output_dir") || return $?
 
     verbose "Comparing outputs:"
     verbose "  Previous: $prev_output"
@@ -7541,7 +7691,7 @@ show_status() {
 # Verify the retained capture without consulting Oracle. This also makes a
 # crash during recovery publication restartable without another harvest.
 apr_orphan_recovery_evidence() {
-    local record="$1" directory="$2" attempt session file expected metadata
+    local record="$1" directory="$2" attempt session file expected metadata evidence
     attempt=$(jq -er '.recovery.attempt_path | select(type=="string")' "$record") || return "$EXIT_CONFIG_ERROR"
     [[ "$attempt" == "$directory"/orphan-recovery.* && "${attempt#"$directory"/}" != */* &&
         -d "$attempt" && ! -L "$attempt" ]] || return "$EXIT_CONFIG_ERROR"
@@ -7570,6 +7720,7 @@ apr_orphan_recovery_evidence() {
             .inputs==$current[0].inputs and .config==$current[0].config and
             .invocation==$current[0].invocation and .replay==$current[0].replay and
             .execution==$current[0].execution and
+            .retry_guard==$current[0].retry_guard and
             .outcome.oracle_exit_code==$current[0].outcome.oracle_exit_code and
             $current[0].recovery.producer_exit_unobserved==(.outcome.oracle_exit_code==null))
     ' "$attempt/source.meta.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
@@ -7578,6 +7729,8 @@ apr_orphan_recovery_evidence() {
         length==1 and (.[0] | .id==$session and .writeOutputPath==$output and
             (.conversation_id|type=="string" and length>0))
     ' "$attempt/session.before.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    evidence=$(cat "$attempt/session.before.json") || return "$EXIT_CONFIG_ERROR"
+    recovery_session_matches_guard "$record" "$evidence" || return "$EXIT_CONFIG_ERROR"
     recovery_harvest_confirmed "$attempt/oracle.stdout.log" "$session" || return "$EXIT_CONFIG_ERROR"
     validate_output_file "$attempt/output.md" || return "$EXIT_CONFIG_ERROR"
     metadata=$(document_file_metadata "$attempt/output.md" readme required) || return "$EXIT_CONFIG_ERROR"
@@ -7597,22 +7750,16 @@ apr_recovered_run_data() {
 }
 
 # Successful publication and analytics are separate writes. Repeated recovery
-# can repair a missing index after a crash, using only the verified snapshots.
-# A forced rerun must never replace the canonical round's convergence entry.
+# can repair the selected round and its successor after a crash, using only the
+# verified snapshots. The metrics writer checks the selected generation under
+# its workflow lock before replacing any observation.
 apr_recovery_restore_metrics() {
-    local APR_LEDGER_RECORD="$1" replay="$2" base_output="$3"
-    local APR_RUN_WORKFLOW APR_RUN_ROUND APR_RUN_OUTPUT_PATH metrics run_id component
+    local APR_LEDGER_RECORD="$1" replay="$2"
+    local APR_RUN_WORKFLOW APR_RUN_ROUND APR_RUN_OUTPUT_PATH component
     local -a APR_REPLAY_FILE_ARGS=()
     APR_RUN_OUTPUT_PATH=$(jq -r .outcome.output_path "$APR_LEDGER_RECORD") || return 1
-    [[ "$APR_RUN_OUTPUT_PATH" == "$base_output" ]] || return 0
     APR_RUN_WORKFLOW=$(jq -r .workflow "$APR_LEDGER_RECORD") || return 1
     APR_RUN_ROUND=$(jq -r .round "$APR_LEDGER_RECORD") || return 1
-    run_id=$(jq -r .run_id "$APR_LEDGER_RECORD") || return 1
-    metrics=$(metrics_file_path "$APR_RUN_WORKFLOW") || return 1
-    if [[ -f "$metrics" && ! -L "$metrics" ]] && jq -e --arg id "$run_id" --argjson round "$APR_RUN_ROUND" \
-        'any(.rounds[]?; .round==$round and .run_id==$id)' "$metrics" >/dev/null; then
-        return 0
-    fi
     while IFS= read -r component; do
         APR_REPLAY_FILE_ARGS+=(--file "$component")
     done < <(jq -r '.files[].snapshot_path' <<< "$replay")
@@ -7683,7 +7830,7 @@ apr_recover_orphan() (
         if jq -e '.recovery.mode=="orphan"' "$snapshot" >/dev/null; then
             apr_orphan_recovery_evidence "$snapshot" "$directory" || return $?
         fi
-        apr_recovery_restore_metrics "$snapshot" "$replay" "$base_output" ||
+        apr_recovery_restore_metrics "$snapshot" "$replay" ||
             print_warning "Recovered review is complete; analytics could not be restored from its ledger"
         apr_recovered_run_data "$snapshot" "$canonical" "$private" true
         return 0
@@ -7727,6 +7874,10 @@ apr_recover_orphan() (
         }
         metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$session/meta.json"
         evidence=$(recovery_session_evidence "$metadata" "$session" "$APR_RUN_OUTPUT") || return "$EXIT_CONFIG_ERROR"
+        recovery_session_matches_guard "$snapshot" "$evidence" || {
+            print_error "The retained disconnected session does not match this capture candidate; the run remains unresolved"
+            return "$EXIT_CONFIG_ERROR"
+        }
         remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
         [[ "$remote" == "$(jq -r '.invocation.remote_host // ""' "$snapshot")" ]] || {
             print_error "Restore this run's original ORACLE_REMOTE_HOST before harvesting its session"
@@ -7809,7 +7960,7 @@ apr_recover_orphan() (
     ledger_write_finish_success "$output" || return $?
     ln -n "$APR_LEDGER_RECORD" "$private" || return "$EXIT_CONFIG_ERROR"
     [[ -f "$private" && ! -L "$private" && "$private" -ef "$APR_LEDGER_RECORD" ]] || return "$EXIT_CONFIG_ERROR"
-    apr_recovery_restore_metrics "$private" "$replay" "$base_output" ||
+    apr_recovery_restore_metrics "$private" "$replay" ||
         print_warning "Recovered review is complete; analytics can be backfilled from its ledger"
     apr_recovered_run_data "$private" "$canonical" "$private" false
 )
@@ -8072,17 +8223,13 @@ show_history() {
     # Collect all round files and find the latest
     local round_entries=()
     local latest_round=0
-    for round_file in "$rounds_dir"/round_*.md; do
+    local num round_file
+    while IFS= read -r num; do
+        round_file=$(round_review_path "$workflow" "$num" "$rounds_dir" true) || return $?
         [[ -f "$round_file" ]] || continue
-        local num
-        num=$(basename "$round_file" .md | sed 's/round_//')
-        if [[ "$num" =~ ^[0-9]+$ ]]; then
-            round_entries+=("${num}|${round_file}")
-            if (( num > latest_round )); then
-                latest_round=$num
-            fi
-        fi
-    done
+        round_entries+=("${num}|${round_file}")
+        if (( num > latest_round )); then latest_round=$num; fi
+    done < <(workflow_review_rounds "$workflow" "$rounds_dir")
 
     if [[ ${#round_entries[@]} -eq 0 ]]; then
         print_warning "No rounds recorded yet for workflow '$workflow'"
@@ -8150,7 +8297,7 @@ show_round() {
 
     local rounds_dir output_file
     rounds_dir=$(workflow_output_dir "$workflow") || return $?
-    output_file=$(round_output_path "$rounds_dir" "$round_num")
+    output_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir") || return $?
 
     if [[ ! -f "$output_file" ]]; then
         print_error "Round $round_num not found for workflow '$workflow'"
@@ -8220,8 +8367,9 @@ diff_rounds() {
         fi
     fi
 
-    local file_old="$rounds_dir/round_${round_old}.md"
-    local file_new="$rounds_dir/round_${round_new}.md"
+    local file_old file_new
+    file_old=$(round_review_path "$workflow" "$round_old" "$rounds_dir") || return $?
+    file_new=$(round_review_path "$workflow" "$round_new" "$rounds_dir") || return $?
 
     # Validate both files exist
     if [[ ! -f "$file_old" ]]; then
@@ -8311,7 +8459,7 @@ generate_integration() {
 
     local rounds_dir round_file
     rounds_dir=$(workflow_output_dir "$workflow") || return $?
-    round_file=$(round_output_path "$rounds_dir" "$round_num")
+    round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir") || return $?
     if [[ ! -f "$round_file" ]]; then
         print_error "Round $round_num not found for workflow '$workflow'"
         print_info "Run 'apr history' to see available rounds"
@@ -9025,6 +9173,14 @@ show_stats() {
         return $?
     fi
 
+    # Modern history distinguishes attempts from successful logical rounds.
+    # Without its reader, filenames cannot safely stand in for that evidence.
+    if metrics_report_available "$workflow" && ! command -v jq &>/dev/null; then
+        print_error "jq is required to read retained review and execution history"
+        apr_emit_error_code_tag dependency_missing
+        return "$EXIT_DEPENDENCY_ERROR"
+    fi
+
     if [[ "$STATS_JSON" == "true" ]]; then
         if command -v jq &>/dev/null && metrics_report_available "$workflow"; then
             metrics_read_with_execution "$workflow" || return "$EXIT_CONFIG_ERROR"
@@ -9039,6 +9195,9 @@ show_stats() {
         if show_stats_full "$workflow"; then
             return 0
         fi
+        print_error "Cannot read retained analytics; repair the report or rebuild it with 'apr backfill --force'"
+        apr_emit_error_code_tag config_error
+        return "$EXIT_CONFIG_ERROR"
     fi
 
     local rounds_dir
@@ -9681,32 +9840,28 @@ backfill_workflow() {
         return 1
     fi
 
-    if [[ "$dry_run" == "true" ]]; then
-        print_info "[DRY RUN] Would backfill workflow '$workflow'"
-    else
-        if metrics_exists "$workflow" && [[ "$force" == "true" ]]; then
-            metrics_write_file "$workflow" "$(metrics_default_json "$workflow")"
-        else
-            metrics_init "$workflow"
-        fi
-    fi
-
-    print_info "Backfilling metrics for workflow '$workflow'..."
-
     local round_entries=()
-    local round_file
-    for round_file in "$rounds_dir"/round_*.md; do
+    local round_file round_num
+    while IFS= read -r round_num; do
+        round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true) || return $?
         [[ -f "$round_file" ]] || continue
-        local round_num
-        round_num=$(basename "$round_file" .md | sed 's/round_//')
-        [[ "$round_num" =~ ^[0-9]+$ ]] || continue
         round_entries+=("${round_num}|${round_file}")
-    done
+    done < <(workflow_review_rounds "$workflow" "$rounds_dir")
 
     if [[ ${#round_entries[@]} -eq 0 ]]; then
         print_warning "No round files found for workflow '$workflow'"
         return 0
     fi
+
+    # Verify every selected review before replacing any existing analytics.
+    if [[ "$dry_run" == "true" ]]; then
+        print_info "[DRY RUN] Would backfill workflow '$workflow'"
+    elif metrics_exists "$workflow" && [[ "$force" == "true" ]]; then
+        metrics_write_file "$workflow" "$(metrics_default_json "$workflow")" || return 1
+    else
+        metrics_init "$workflow" || return 1
+    fi
+    print_info "Backfilling metrics for workflow '$workflow'..."
 
     local sorted_entries=()
     mapfile -t sorted_entries < <(printf '%s\n' "${round_entries[@]}" | sort -n -t '|' -k1,1)
@@ -10530,7 +10685,11 @@ robot_run() (
 robot_history() {
     local workflow="${WORKFLOW:-default}"
     local rounds_dir
-    rounds_dir=$(workflow_output_dir "$workflow") || return $?
+    if ! rounds_dir=$(workflow_output_dir "$workflow"); then
+        robot_fail config_error "$(jq -nc --arg wf "$workflow" '{kind:"workflow_config",workflow:$wf}')" \
+            "Cannot read the workflow output directory; repair the workflow configuration"
+        return $?
+    fi
 
     if [[ ! -d "$rounds_dir" ]]; then
         robot_fail "validation_failed" "$(jq -nc --arg wf "$workflow" '{resource: "rounds", workflow: $wf}')" "No rounds found for workflow"
@@ -10538,13 +10697,16 @@ robot_history() {
     fi
 
     local round_entries=()
-    for round_file in "$rounds_dir"/round_*.md; do
+    local round_num round_file
+    while IFS= read -r round_num; do
+        if ! round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true); then
+            robot_fail config_error "$(jq -nc --arg round "$round_num" '{kind:"review_evidence",round:$round}')" \
+                "Cannot verify the selected review; inspect its retained ledger and answer"
+            return $?
+        fi
         [[ -f "$round_file" ]] || continue
-        local round_num
-        round_num=$(basename "$round_file" .md | sed 's/round_//')
-        [[ "$round_num" =~ ^[0-9]+$ ]] || continue
         round_entries+=("${round_num}|${round_file}")
-    done
+    done < <(workflow_review_rounds "$workflow" "$rounds_dir")
 
     local sorted_entries=()
     if [[ ${#round_entries[@]} -gt 0 ]]; then
@@ -10634,8 +10796,16 @@ robot_show() {
     fi
 
     local rounds_dir round_file
-    rounds_dir=$(workflow_output_dir "$workflow") || return $?
-    round_file=$(round_output_path "$rounds_dir" "$round_num")
+    if ! rounds_dir=$(workflow_output_dir "$workflow"); then
+        robot_fail config_error "$(jq -nc --arg wf "$workflow" '{kind:"workflow_config",workflow:$wf}')" \
+            "Cannot read the workflow output directory; repair the workflow configuration"
+        return $?
+    fi
+    if ! round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir"); then
+        robot_fail config_error "$(jq -nc --arg round "$round_num" '{kind:"review_evidence",round:$round}')" \
+            "Cannot verify the selected review; inspect its retained ledger and answer"
+        return $?
+    fi
     if [[ ! -f "$round_file" ]]; then
         robot_fail "usage_error" "$(jq -nc --arg r "$round_num" --arg wf "$workflow" '{argument: "round", value: $r, workflow: $wf}')" "Round not found"
         return $?
@@ -10702,7 +10872,11 @@ robot_diff() {
     fi
 
     local rounds_dir
-    rounds_dir=$(workflow_output_dir "$workflow") || return $?
+    if ! rounds_dir=$(workflow_output_dir "$workflow"); then
+        robot_fail config_error "$(jq -nc --arg wf "$workflow" '{kind:"workflow_config",workflow:$wf}')" \
+            "Cannot read the workflow output directory; repair the workflow configuration"
+        return $?
+    fi
     local round_old
     local round_new
 
@@ -10724,8 +10898,13 @@ robot_diff() {
         fi
     fi
 
-    local file_old="$rounds_dir/round_${round_old}.md"
-    local file_new="$rounds_dir/round_${round_new}.md"
+    local file_old file_new
+    if ! file_old=$(round_review_path "$workflow" "$round_old" "$rounds_dir") ||
+        ! file_new=$(round_review_path "$workflow" "$round_new" "$rounds_dir"); then
+        robot_fail config_error '{"kind":"review_evidence"}' \
+            "Cannot verify the selected reviews; inspect their retained ledgers and answers"
+        return $?
+    fi
 
     if [[ ! -f "$file_old" ]]; then
         robot_fail "usage_error" "$(jq -nc --arg r "$round_old" --arg wf "$workflow" '{argument: "round", value: $r, workflow: $wf}')" "Round $round_old not found"
@@ -10810,8 +10989,16 @@ robot_integrate() {
     reviewer=$(integration_reviewer_label "$workflow_file")
 
     local rounds_dir round_file
-    rounds_dir=$(workflow_output_dir "$workflow") || return $?
-    round_file=$(round_output_path "$rounds_dir" "$round_num")
+    if ! rounds_dir=$(workflow_output_dir "$workflow"); then
+        robot_fail config_error "$(jq -nc --arg wf "$workflow" '{kind:"workflow_config",workflow:$wf}')" \
+            "Cannot read the workflow output directory; repair the workflow configuration"
+        return $?
+    fi
+    if ! round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir"); then
+        robot_fail config_error "$(jq -nc --arg round "$round_num" '{kind:"review_evidence",round:$round}')" \
+            "Cannot verify the selected review; inspect its retained ledger and answer"
+        return $?
+    fi
     if [[ ! -f "$round_file" ]]; then
         robot_fail "usage_error" "$(jq -nc --arg r "$round_num" --arg wf "$workflow" '{argument: "round", value: $r, workflow: $wf}')" "Round not found"
         return $?

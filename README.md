@@ -1485,6 +1485,22 @@ named answer. It does not bypass active run ownership or local validation.
 `--resume` and `--force` are mutually exclusive. Queue reuse follows the same
 completed-result verification as direct resume.
 
+After a successful rerun, `show`, `history`, `diff`, `integrate`, and their robot
+equivalents select the latest successful published answer for that round.
+They follow the retained run lineage and verify the answer's path, byte count,
+and SHA-256. A newer failed or still-running attempt leaves the preceding
+successful review selected. A missing, changed, or unsafe latest successful
+answer is an error; APR will not silently integrate an older review instead.
+An answer from a failed first attempt is kept for diagnosis but is excluded
+from review history and integration. Legacy archives without a run ledger
+continue to use their original `round_N.md` files.
+
+Analytics also use the latest successful answer, retaining one entry per
+logical round. Rerunning an earlier round refreshes its successor's comparison
+and the convergence calculation. `backfill --force` uses the same verified
+selection and checks all selected answers before replacing existing metrics.
+Original answers and each attempt's run records remain available on disk.
+
 #### Inspect a retained run offline
 
 Use the exact `attach_target` returned by a robot launch or resume response
@@ -1531,6 +1547,9 @@ apr queue run --once                    # Reconcile a queue entry held by that r
 Use the actual reference from the run/resume response. Recovery requires the
 round lock, a dead recorded worker, the current matching run ledger, intact saved
 inputs, and one verified Oracle session bound to that run's private output.
+When APR retained a running session after a client disconnect, recovery also
+requires that exact session ID and creation time; a later session cannot replace
+it even if Oracle has pruned the original metadata.
 Restore the original `ORACLE_REMOTE_HOST` for a remote review (the recorded
 selected host if the review used a pool). Recovery does not select another pool
 host. Oracle harvest uses the session's saved browser connection and conversation;
@@ -1544,7 +1563,10 @@ ID, allowing resume and queue restart to reuse it normally. Forced reruns retain
 the prior public answer and publish their distinct result. Verified capture
 evidence is retained before publication, so an interrupted recovery can finish
 offline; repeating a completed recovery also verifies and returns the retained
-result without contacting Oracle.
+result without contacting Oracle. Recovery refreshes analytics from the selected
+successful result, including a forced rerun, and recomputes the next recorded
+round's comparison. Repeating recovery repairs interrupted analytics updates
+from the same verified inputs and answer.
 
 Execution counters come from the last durable launch checkpoint. Older runs
 without those checkpoints are explicitly marked `legacy_record`, so their counts

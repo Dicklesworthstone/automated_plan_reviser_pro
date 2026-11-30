@@ -66,13 +66,13 @@ teardown() {
 # Build the exact started record/input bundle using production writers. The
 # Oracle fixture permits harvest only, so any accidental new review fails.
 orphan_fixture() {
-    local validation manifest prompt expected candidate
+    local round="${1:-1}" validation manifest prompt expected candidate
     local -a oracle_arguments=()
-    acquire_lock default 1
-    validation=$(validate_workflow_local default 1 false)
+    acquire_lock default "$round"
+    validation=$(validate_workflow_local default "$round" false)
     jq -e .valid <<< "$validation" >/dev/null
-    APR_RUN_VALIDATION="$validation"; APR_RUN_WORKFLOW=default; APR_RUN_ROUND=1
-    apr_run_begin default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    APR_RUN_VALIDATION="$validation"; APR_RUN_WORKFLOW=default; APR_RUN_ROUND="$round"
+    apr_run_begin default "$round" "apr-default-round-$round" .apr/workflows/default.yaml ".apr/rounds/default/round_${round}.md"
     manifest=$(jq -c .resolved.manifest <<< "$validation")
     prompt=$(build_revision_prompt false .apr/workflows/default.yaml "$manifest")
     expected=$(jq -c '.resolved | {readme:.readme_path,spec:.spec_path,implementation:.implementation_path,
@@ -104,7 +104,7 @@ orphan_fixture() {
     printf 'The producer had not yet captured the completed review' > "$APR_RUN_OUTPUT"
     export APR_ORPHAN_EXPECTED="$TEST_DIR/complete-answer.md"
     for ((line=0;line<100;line++)); do printf 'Completed architecture review recommendation %s from the bound conversation.\n' "$line"; done > "$APR_ORPHAN_EXPECTED"
-    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-started.json"
+    cp ".apr/rounds/default/round_${round}.meta.json" "$TEST_DIR/original-started.json"
     release_lock
 }
 
@@ -234,6 +234,46 @@ orphan_fixture() {
     cmp "$TEST_DIR/original-started.json" .apr/rounds/default/round_1.meta.json
 }
 
+@test "orphan recovery: a held session cannot be replaced or recreated at the same producer sink" {
+    orphan_fixture
+    local held_session="$APR_ORPHAN_SESSION" recreated_at
+    ORACLE_RETRY_SESSION=$(jq -c '{session_id:.id,status:"running",created_at:.createdAt,observed_at:.createdAt}' "$APR_ORPHAN_METADATA")
+    ledger_hold_running_session 7
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/held-started.json"
+    mv "${APR_ORPHAN_METADATA%/*}" "$ORACLE_HOME_DIR/original-session-retained"
+
+    # A later session is now the only candidate with this private output path.
+    # The earlier retained observation still binds the run to its original ID.
+    export APR_ORPHAN_SESSION=unrelated-replacement-session
+    export APR_ORPHAN_METADATA="$ORACLE_HOME_DIR/sessions/$APR_ORPHAN_SESSION/meta.json"
+    mkdir -p "${APR_ORPHAN_METADATA%/*}"
+    jq --arg id "$APR_ORPHAN_SESSION" '.id=$id' "$ORACLE_HOME_DIR/original-session-retained/meta.json" > "$APR_ORPHAN_METADATA"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    jq -c '{ok,code,status:.data.status,session_id:.data.session_id}' <<< "$CAPTURED_STDOUT"
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_ORPHAN_CALLS" ]]
+    jq -e '.ok==false and .code=="validation_failed"' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/held-started.json" .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e "$APR_ORPHAN_DIRECTORY/terminal.meta.json" ]]
+
+    # Reusing the same session ID is also insufficient when its creation
+    # timestamp differs from the observation retained by the disconnected run.
+    mv "${APR_ORPHAN_METADATA%/*}" "$ORACLE_HOME_DIR/replacement-session-retained"
+    mv "$ORACLE_HOME_DIR/original-session-retained" "$ORACLE_HOME_DIR/sessions/$held_session"
+    export APR_ORPHAN_SESSION="$held_session"
+    export APR_ORPHAN_METADATA="$ORACLE_HOME_DIR/sessions/$held_session/meta.json"
+    recreated_at=$(iso_timestamp)
+    if [[ "$recreated_at" == "$(jq -r .createdAt "$APR_ORPHAN_METADATA")" ]]; then
+        sleep 1
+        recreated_at=$(iso_timestamp)
+    fi
+    jq --arg stamp "$recreated_at" '.createdAt=$stamp' "$APR_ORPHAN_METADATA" > "$TEST_DIR/recreated-session.json"
+    cp "$TEST_DIR/recreated-session.json" "$APR_ORPHAN_METADATA"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_ORPHAN_CALLS" ]]
+    cmp "$TEST_DIR/held-started.json" .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e "$APR_ORPHAN_DIRECTORY/terminal.meta.json" ]]
+}
+
 @test "orphan recovery: wrong remote authority and unrelated occupied output are refused before harvesting" {
     orphan_fixture
     capture_streams env ORACLE_REMOTE_HOST=another-host:9222 bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
@@ -350,7 +390,7 @@ orphan_fixture() {
     [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
 }
 
-@test "orphan recovery: a forced rerun retains the original answer and publishes its distinct result" {
+@test "orphan recovery: a forced rerun retains the original answer and indexes its recovered result" {
     printf 'A prior complete answer.\n%.0s' {1..120} > .apr/rounds/default/round_1.md
     cp .apr/rounds/default/round_1.md "$TEST_DIR/prior-answer.md"
     orphan_fixture
@@ -359,7 +399,54 @@ orphan_fixture() {
     jq -e --arg id "$APR_ORPHAN_ID" '.output_file==(".apr/rounds/default/round_1."+$id+".md")' <<< "$CAPTURED_STDOUT"
     cmp "$TEST_DIR/prior-answer.md" .apr/rounds/default/round_1.md
     cmp "$APR_ORPHAN_EXPECTED" ".apr/rounds/default/round_1.$APR_ORPHAN_ID.md"
-    [[ ! -e .apr/analytics/default/metrics.json ]]
+    jq -e --arg id "$APR_ORPHAN_ID" --slurpfile started "$TEST_DIR/original-started.json" '
+        .rounds[0].run_id==$id and
+        .rounds[0].output.path==(".apr/rounds/default/round_1."+$id+".md") and
+        .rounds[0].execution==$started[0].execution and
+        .rounds[0].trust.prompt_sha256==$started[0].inputs.prompt_hash
+    ' .apr/analytics/default/metrics.json
+}
+
+@test "orphan recovery: offline reuse repairs existing comparisons and a forced recovery refreshes its successor" {
+    orphan_fixture
+    printf 'Original architecture recommendations remain available for audit.\n%.0s' {1..100} > "$APR_ORPHAN_EXPECTED"
+    capture_streams bash "$APR_SCRIPT" recover "$APR_ORPHAN_REFERENCE" --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    cp .apr/rounds/default/round_1.md "$TEST_DIR/first-original.md"
+
+    export APR_ORPHAN_SESSION=successor-exact-session
+    orphan_fixture 2
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local metrics comparison successor_before
+    metrics=.apr/analytics/default/metrics.json
+    comparison=$(jq -c '.rounds[] | select(.round==2) | .changes_from_previous' "$metrics")
+    jq -e '.identical==false and .total_changes>0' <<< "$comparison"
+    successor_before=$(jq -c '.rounds[] | select(.round==2) | del(.changes_from_previous)' "$metrics")
+
+    # Model interruption after the row is indexed but before its derived
+    # comparison is complete. The current run ID still matches that row.
+    jq '(.rounds[] | select(.round==2) | .changes_from_previous)=null' "$metrics" > "$TEST_DIR/interrupted-metrics.json"
+    cp "$TEST_DIR/interrupted-metrics.json" "$metrics"
+    export APR_ORPHAN_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_ORPHAN_CALLS") -eq 2 ]]
+    jq -e '.ok and .data.reused and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    jq -e --argjson comparison "$comparison" '.rounds[] | select(.round==2) | .changes_from_previous==$comparison' "$metrics"
+
+    # This earlier replacement is identical to round 2, so its successor's
+    # original nonzero delta must become zero without replacing provenance.
+    export APR_ORPHAN_BLOCK=0 APR_ORPHAN_SESSION=replacement-exact-session
+    orphan_fixture
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_ORPHAN_CALLS") -eq 3 ]]
+    cmp "$TEST_DIR/first-original.md" .apr/rounds/default/round_1.md
+    cmp "$APR_ORPHAN_EXPECTED" ".apr/rounds/default/round_1.$APR_ORPHAN_ID.md"
+    jq -e --arg id "$APR_ORPHAN_ID" '.rounds[] | select(.round==1) |
+        .run_id==$id and .output.path==(".apr/rounds/default/round_1."+$id+".md")' "$metrics"
+    jq -e '.rounds[] | select(.round==2) | .changes_from_previous.identical and
+        .changes_from_previous.total_changes==0' "$metrics"
+    [[ $(jq -c '.rounds[] | select(.round==2) | del(.changes_from_previous)' "$metrics") == "$successor_before" ]]
 }
 
 @test "producer checkpoint: ordinary retry counters are durable before the second actual launch" {

@@ -10,6 +10,7 @@ setup() {
     export APR_NO_NPX=1 APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=1
     export APR_RESUME_CALLS="$TEST_DIR/oracle-calls" APR_RESUME_REVIEWS="$TEST_DIR/reviews"
     export APR_RESUME_NETWORK="$TEST_DIR/network-calls" APR_RESUME_BLOCK=0 APR_RESUME_EXIT=0
+    export APR_RESUME_REVIEW_TEXT='A complete review with meaningful architecture and integration feedback.'
     mkdir -p "$TEST_DIR/provider-bin"
     cat > "$TEST_DIR/provider-bin/oracle" <<'EOF'
 #!/usr/bin/env bash
@@ -28,7 +29,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$output" ]] || exit 92
 printf 'review\n' >> "$APR_RESUME_REVIEWS"
-for ((line=0;line<100;line++)); do printf 'A complete review with meaningful architecture and integration feedback.\n'; done > "$output"
+for ((line=0;line<100;line++)); do printf '%s\n' "$APR_RESUME_REVIEW_TEXT"; done > "$output"
 exit "$APR_RESUME_EXIT"
 EOF
     cat > "$TEST_DIR/provider-bin/curl" <<'EOF'
@@ -50,6 +51,57 @@ resume_completed_fixture() {
     cp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
     cp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
     export APR_RESUME_BLOCK=1
+}
+
+# Give each generation unmistakable content and retain both public files.
+# Readers must use execution evidence, never the original name or file mtime.
+resume_forced_reader_fixture() {
+    local output_dir="${1:-.apr/rounds/default}" configuration
+    if [[ "$output_dir" != .apr/rounds/default ]]; then
+        configuration=$(cat .apr/workflows/default.yaml)
+        printf '%s\n' "${configuration//.apr\/rounds\/default/$output_dir}" > .apr/workflows/default.yaml
+    fi
+    export APR_RESUME_REVIEW_TEXT='Original-generation recommendations retained as a historical review.'
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || {
+        printf 'Original review failed: %s\n' "$CAPTURED_STDERR" >&2
+        return 1
+    }
+    RESUME_READER_ORIGINAL="$output_dir/round_1.md"
+    cp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    export APR_RESUME_REVIEW_TEXT='Revised-generation recommendations from the latest successful review.'
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || {
+        printf 'Forced review failed: %s\n' "$CAPTURED_STDERR" >&2
+        return 1
+    }
+    RESUME_READER_OUTPUT=$(jq -r .outcome.output_path .apr/rounds/default/round_1.meta.json)
+    RESUME_READER_ID=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    [[ "$RESUME_READER_OUTPUT" != "$RESUME_READER_ORIGINAL" && -s "$RESUME_READER_OUTPUT" ]]
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-success-ledger"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    export APR_RESUME_BLOCK=1
+}
+
+assert_latest_review_readers() {
+    capture_streams bash "$APR_SCRIPT" show 1
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *Revised-generation* && "$CAPTURED_STDOUT" != *Original-generation* ]]
+    capture_streams bash "$APR_SCRIPT" robot show 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg path "$RESUME_READER_OUTPUT" '.ok and .data.path==$path and (.data.content|contains("Revised-generation")) and (.data.content|contains("Original-generation")|not)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" integrate 1 --quiet
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *Revised-generation* && "$CAPTURED_STDOUT" != *Original-generation* ]]
+    capture_streams bash "$APR_SCRIPT" robot integrate 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and (.data.prompt|contains("Revised-generation")) and (.data.prompt|contains("Original-generation")|not)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" history
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *Revised-generation* && "$CAPTURED_STDERR" != *Original-generation* ]]
+    capture_streams bash "$APR_SCRIPT" robot history --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg path "$RESUME_READER_OUTPUT" '.ok and .data.count==1 and .data.rounds[0].file==$path' <<< "$CAPTURED_STDOUT"
+    cmp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
 }
 
 @test "resume: human and robot reuse identical completed work offline without replacing provenance" {
@@ -175,6 +227,158 @@ resume_completed_fixture() {
     cmp "$TEST_DIR/forced-ledger" .apr/rounds/default/round_1.meta.json
     cmp "$TEST_DIR/forced-calls" "$APR_RESUME_CALLS"
     cmp "$TEST_DIR/original-answer" .apr/rounds/default/round_1.md
+}
+
+@test "review readers: a successful force supplies show history integration diff and analytics" {
+    resume_forced_reader_fixture
+    assert_latest_review_readers
+
+    # An older unledgered next round remains readable, but comparisons must
+    # use the selected generation of round 1 rather than its preserved name.
+    local line
+    for ((line=0;line<100;line++)); do
+        printf 'A subsequent round with independent feedback.\n'
+    done > .apr/rounds/default/round_2.md
+    capture_streams bash "$APR_SCRIPT" diff 1 2
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *Revised-generation* && "$CAPTURED_STDOUT" != *Original-generation* ]]
+    capture_streams bash "$APR_SCRIPT" robot diff 1 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and (.data.diff|contains("Revised-generation")) and (.data.diff|contains("Original-generation")|not)' <<< "$CAPTURED_STDOUT"
+
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$RESUME_READER_ID" --arg path "$RESUME_READER_OUTPUT" '.ok and any(.data.rounds[]; .round==1 and .run_id==$id and .output.path==$path)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$RESUME_READER_ID" --arg path "$RESUME_READER_OUTPUT" '.ok and any(.data.rounds[]; .round==1 and .run_id==$id and .output.path==$path)' <<< "$CAPTURED_STDOUT"
+    cmp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+
+    # The successor initially differs on all 100 lines. Rerunning its
+    # predecessor with exactly those lines must refresh the cached delta,
+    # without requiring another backfill or another round-2 execution.
+    jq -e '.data.rounds[] | select(.round==2) | .changes_from_previous |
+        .lines_added==100 and .lines_deleted==100 and .total_changes==200 and .similarity_score==0' <<< "$CAPTURED_STDOUT"
+    export APR_RESUME_BLOCK=0
+    export APR_RESUME_REVIEW_TEXT='A subsequent round with independent feedback.'
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_RESUME_REVIEWS") -eq 3 ]]
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    export APR_RESUME_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and any(.data.rounds[]; .round==2 and .changes_from_previous.identical and
+        .changes_from_previous.total_changes==0 and .changes_from_previous.similarity_score==1)' <<< "$CAPTURED_STDOUT"
+    cmp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+}
+
+@test "review readers: failed and unfinished reruns keep the most recent successful generation" {
+    resume_forced_reader_fixture
+    export APR_RESUME_BLOCK=0 APR_RESUME_EXIT=19
+    export APR_RESUME_REVIEW_TEXT='Failed-generation content must never displace a successful published answer.'
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.state=="failed" and .outcome.oracle_exit_code==19' .apr/rounds/default/round_1.meta.json
+    local failed_run_id
+    failed_run_id=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    export APR_RESUME_BLOCK=1
+    assert_latest_review_readers
+
+    # A newer active attempt has no successful answer to select. Reading
+    # history must remain offline and leave its ownership/evidence intact.
+    ledger_write_start default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-started-ledger"
+    assert_latest_review_readers
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-started-ledger"
+    [[ $(wc -l < "$APR_RESUME_REVIEWS") -eq 3 ]]
+
+    # Losing a predecessor link is not proof that the original filename is a
+    # pre-ledger archive. The failed attempt also saved that original, so a
+    # matching prior.output.md must not silently select the stale generation.
+    mv -n ".apr/runs/default/$failed_run_id/prior.meta.json" "$TEST_DIR/reader-retained-predecessor"
+    capture_streams bash "$APR_SCRIPT" show 1
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    capture_streams bash "$APR_SCRIPT" robot history --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.count==0 and .data.rounds==[]' <<< "$CAPTURED_STDOUT"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-started-ledger"
+    cmp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+}
+
+@test "review readers: forced results in a custom output directory remain discoverable" {
+    resume_forced_reader_fixture 'published reviews'
+    printf 'Shadow-generation content in the unused default directory.\n' > .apr/rounds/default/round_1.md
+    assert_latest_review_readers
+    [[ "$RESUME_READER_OUTPUT" == 'published reviews/'* ]]
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$RESUME_READER_ID" --arg path "$RESUME_READER_OUTPUT" '.ok and .data.round_count==1 and .data.rounds[0].run_id==$id and .data.rounds[0].output.path==$path' <<< "$CAPTURED_STDOUT"
+    [[ "$(cat .apr/rounds/default/round_1.md)" == 'Shadow-generation content in the unused default directory.' ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+}
+
+@test "review readers: altered latest successful bytes fail instead of silently using an older answer" {
+    resume_forced_reader_fixture
+    cp .apr/analytics/default/metrics.json "$TEST_DIR/reader-prior-metrics"
+    printf '\nChanged after the successful review was recorded.\n' >> "$RESUME_READER_OUTPUT"
+    local command
+    for command in show integrate; do
+        capture_streams bash "$APR_SCRIPT" "$command" 1
+        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+        capture_streams bash "$APR_SCRIPT" robot "$command" 1 --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e '.ok==false and (.code=="config_error" or .code=="validation_failed")' <<< "$CAPTURED_STDOUT"
+        [[ "$CAPTURED_STDOUT" != *Original-generation* && "$CAPTURED_STDOUT" != *Revised-generation* ]]
+    done
+    capture_streams bash "$APR_SCRIPT" robot history --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    cmp .apr/analytics/default/metrics.json "$TEST_DIR/reader-prior-metrics"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-success-ledger"
+    cmp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+}
+
+@test "review readers: a failed first attempt is never presented as a successful review" {
+    export APR_RESUME_EXIT=19
+    export APR_RESUME_REVIEW_TEXT='Failed-generation output looks complete but the provider exited unsuccessfully.'
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -ne 0 && -s .apr/rounds/default/round_1.md ]]
+    jq -e '.state=="failed" and .outcome.oracle_exit_code==19' .apr/rounds/default/round_1.meta.json
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-failed-ledger"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    export APR_RESUME_BLOCK=1
+
+    local command
+    for command in show integrate; do
+        capture_streams bash "$APR_SCRIPT" "$command" 1
+        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+        capture_streams bash "$APR_SCRIPT" robot "$command" 1 --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+        [[ "$CAPTURED_STDOUT" != *Failed-generation* ]]
+    done
+    capture_streams bash "$APR_SCRIPT" history
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" != *Failed-generation* ]]
+    capture_streams bash "$APR_SCRIPT" robot history --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.count==0 and .data.rounds==[]' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    if [[ -f .apr/analytics/default/metrics.json ]]; then
+        jq -e '.rounds==[]' .apr/analytics/default/metrics.json
+    fi
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-failed-ledger"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
 }
 
 @test "resume: incompatible options and unrelated commands refuse before any review" {
@@ -485,4 +689,118 @@ resume_missing_terminal_fixture() {
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     jq -e '.ok and .data.status=="failed" and .data.terminal and (.data.outcome.ok|not) and .data.outcome.oracle_exit_code==19 and .data.output_verified==null' <<< "$CAPTURED_STDOUT"
     cmp "$TEST_DIR/original-calls" "$APR_RESUME_CALLS"
+}
+
+@test "review readers: robot configuration failures return typed errors without provider discovery" {
+    mkdir -p .apr/rounds/default
+    printf 'Archived review for round one.\n' > .apr/rounds/default/round_1.md
+    printf 'Archived review for round two.\n' > .apr/rounds/default/round_2.md
+    export APR_RESUME_BLOCK=1
+    export APR_READER_REAL_AWK="$(command -v awk)"
+    export APR_READER_FAILURE_LOG="$TEST_DIR/reader-scalar-failures"
+    # Exercise the real configuration function in each public subprocess.
+    # Other scalar reads still work, including integration's spec/model fields.
+    cat > "$TEST_DIR/provider-bin/awk" <<'EOF'
+#!/usr/bin/env bash
+for argument in "$@"; do
+    if [[ "$argument" == key=output_dir ]]; then
+        printf 'fixture output_dir scalar reader failed\n' >&2
+        printf 'output_dir\n' >> "$APR_READER_FAILURE_LOG"
+        exit 9
+    fi
+done
+exec "$APR_READER_REAL_AWK" "$@"
+EOF
+    chmod +x "$TEST_DIR/provider-bin/awk"
+
+    local command
+    for command in history show diff integrate; do
+        case "$command" in
+            history) capture_streams bash "$APR_SCRIPT" robot history --compact ;;
+            diff) capture_streams bash "$APR_SCRIPT" robot diff 1 2 --compact ;;
+            *) capture_streams bash "$APR_SCRIPT" robot "$command" 1 --compact ;;
+        esac
+        [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDERR" == *'fixture output_dir scalar reader failed'* ]]
+        jq -se 'length==1 and (.[0] | .ok==false and .code=="config_error" and
+            .data.kind=="workflow_config" and .data.workflow=="default" and
+            (.hint | type=="string" and length>0))' <<< "$CAPTURED_STDOUT"
+    done
+    [[ $(wc -l < "$APR_READER_FAILURE_LOG") -eq 4 ]]
+    [[ ! -e "$APR_RESUME_CALLS" && ! -e "$APR_RESUME_REVIEWS" && ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+# Keep ordinary filesystem tools and provider-call sentinels available while
+# genuinely removing jq from the public subprocess's command search path.
+resume_stats_without_jq_path() {
+    local binary target
+    RESUME_STATS_BIN="$TEST_DIR/stats-without-jq"
+    mkdir -p "$RESUME_STATS_BIN"
+    for binary in awk basename bash cat cut date dirname du sed sort stat tr wc; do
+        target=$(command -v "$binary")
+        ln -s "$target" "$RESUME_STATS_BIN/$binary"
+    done
+    ln -s "$TEST_DIR/provider-bin/oracle" "$RESUME_STATS_BIN/oracle"
+    ln -s "$TEST_DIR/provider-bin/curl" "$RESUME_STATS_BIN/curl"
+    env PATH="$RESUME_STATS_BIN" "$RESUME_STATS_BIN/bash" -c '! command -v jq'
+}
+
+@test "review stats: corrupt analytics after a force cannot fall back to the original answer" {
+    resume_forced_reader_fixture
+    local metrics_path
+    metrics_path=$(metrics_file_path default)
+    printf '{"schema_version":"1.0.0","rounds":[\n' > "$metrics_path"
+    cp "$metrics_path" "$TEST_DIR/corrupt-stats"
+
+    capture_streams bash "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=config_error'* ]]
+    [[ "$CAPTURED_STDERR" != *'Rounds completed:'* && "$CAPTURED_STDERR" != *'convergence signal'* ]]
+    capture_streams bash "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+
+    cmp "$metrics_path" "$TEST_DIR/corrupt-stats"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/reader-success-ledger"
+    cmp "$RESUME_READER_ORIGINAL" "$TEST_DIR/reader-original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "review stats: modern history requires jq in human JSON and robot interfaces" {
+    ledger_write_start default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    printf 'An unfinished attempt is not a completed review.\n' > .apr/rounds/default/round_1.md
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/stats-started-ledger"
+    export APR_RESUME_BLOCK=1
+    resume_stats_without_jq_path
+
+    capture_streams env PATH="$RESUME_STATS_BIN" "$RESUME_STATS_BIN/bash" "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 3 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=dependency_missing'* && "$CAPTURED_STDERR" != *'Rounds completed:'* ]]
+    capture_streams env PATH="$RESUME_STATS_BIN" "$RESUME_STATS_BIN/bash" "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 3 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=dependency_missing'* ]]
+    capture_streams env PATH="$RESUME_STATS_BIN" "$RESUME_STATS_BIN/bash" "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 3 ]]
+    jq -e '.ok==false and .code=="dependency_missing"' <<< "$CAPTURED_STDOUT"
+
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/stats-started-ledger"
+    [[ ! -e .apr/analytics/default/metrics.json ]]
+    [[ ! -e "$APR_RESUME_CALLS" && ! -e "$APR_RESUME_REVIEWS" && ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "review stats: legacy archives retain basic statistics with and without jq" {
+    mkdir -p .apr/rounds/default
+    printf 'Legacy round one.\n' > .apr/rounds/default/round_1.md
+    printf 'Legacy round two.\n' > .apr/rounds/default/round_2.md
+    export APR_RESUME_BLOCK=1
+    resume_stats_without_jq_path
+
+    capture_streams bash "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'Rounds completed:    2'* && "$CAPTURED_STDERR" == *'Average output size: 18B'* ]]
+    capture_streams env PATH="$RESUME_STATS_BIN" "$RESUME_STATS_BIN/bash" "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" ]]
+    [[ "$CAPTURED_STDERR" == *'Rounds completed:    2'* && "$CAPTURED_STDERR" == *'Average output size: 18B'* ]]
+
+    [[ ! -e .apr/analytics/default/metrics.json && ! -e .apr/rounds/default/round_1.meta.json ]]
+    [[ ! -e "$APR_RESUME_CALLS" && ! -e "$APR_RESUME_REVIEWS" && ! -e "$APR_RESUME_NETWORK" ]]
 }
