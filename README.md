@@ -1431,6 +1431,8 @@ QC rejects unfilled mustache markers, `${VAR}`/uppercase `$VAR`, high-signal
 `<REPLACE_ME>`/`<INSERT>`/`<FILL_ME>`/`<YOUR_NAME>` markers, `TODO:` and `TBD`.
 Default QC ignores actual backtick/tilde fenced examples; strict mode scans
 their contents. Closing fences must match their opening type and width.
+Inline backtick spans and indented code do not open fences. Fence info strings
+are checked for placeholders even when literal code bodies are excluded.
 `APR_QC_SCAN_FENCES=1` enables that scan independently. Explicitly set
 `APR_QC_SHELL_PLACEHOLDERS=0` for literal shell-variable discussions, or
 `APR_QC_IGNORE_QUOTES=1` to skip blockquote examples. For isolated literal

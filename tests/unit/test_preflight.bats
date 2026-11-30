@@ -1414,6 +1414,63 @@ assert_recorded_document() {
     [[ "$CAPTURED_STATUS" -eq 1 && "$(awk '/^  multiline:/ {n++} END {print n}' <<< "$PROMPT_QC_DETAILS")" -eq 8 ]]
 }
 
+@test "prompt QC: inline backticks cannot open a fence and conceal later placeholders" {
+    local prompt
+    for prompt in $'```inline```\n{{README}}' $'   ````inline`text\n$README' $'```inline``` {{SPEC}}'; do
+        capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 1 ]]
+        jq -e 'length>0' <<< "$PROMPT_QC_HITS"
+    done
+    capture_streams prompt_quality_check $'```inline```\n{{README}}' '' template
+    jq -e '.[0].line==2 and .[0].text=="{{README}}"' <<< "$PROMPT_QC_HITS"
+}
+
+@test "prompt QC: indented code and blockquote fences cannot hide unquoted instructions" {
+    local prefix prompt
+    for prefix in '    ' $'\t' $'   \t' '> ' '   > '; do
+        prompt="${prefix}"$'```text\n{{README}}'
+        capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 1 ]]
+        jq -e 'length==1 and .[0].line==2 and .[0].text=="{{README}}"' <<< "$PROMPT_QC_HITS"
+        APR_QC_IGNORE_QUOTES=1 capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 1 ]]
+    done
+    prompt=$'```text\n    ```\n{{LITERAL}}\n\t```\n$LITERAL\n   ```\n{{README}}'
+    capture_streams prompt_quality_check "$prompt" '' template
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e 'length==1 and .[0].line==7 and .[0].text=="{{README}}"' <<< "$PROMPT_QC_HITS"
+}
+
+@test "prompt QC: opening info and strict delimiter-looking content remain checked" {
+    local prompt
+    for prompt in $'```{{README}}\nplain text\n```' $'~~~$README\nplain text\n~~~'; do
+        capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 1 ]]
+        jq -e '.[0].line==1' <<< "$PROMPT_QC_HITS"
+    done
+    for prompt in $'~~~text\n```{{README}}\n~~~' $'~~~text\n~~~ {{README}}\n~~~' $'````text\n```{{README}}\n````'; do
+        capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 0 ]]
+        APR_QC_SCAN_FENCES=1 capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 1 ]]
+        jq -e '.[0].line==2' <<< "$PROMPT_QC_HITS"
+        APR_FAIL_ON_WARN=1 capture_streams prompt_quality_check "$prompt" '' template
+        [[ "$CAPTURED_STATUS" -eq 1 ]]
+    done
+}
+
+@test "prompt QC: valid fences preserve literal examples and end at matching closers" {
+    local prompt=$'   ~~~info with `backticks`\n{{README}}\n```\n$SPEC\n   ~~~~\nReview the attached files.'
+    capture_streams prompt_quality_check "$prompt" '' template
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams prompt_quality_check "$prompt"$'\n{{IMPL}}' '' template
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e 'length==1 and .[0].line==7 and .[0].text=="{{IMPL}}"' <<< "$PROMPT_QC_HITS"
+    APR_FAIL_ON_WARN=1 capture_streams prompt_quality_check "$prompt" '' template
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e 'length==2 and .[0].line==2 and .[1].line==4' <<< "$PROMPT_QC_HITS"
+}
+
 @test "prompt binding: robot validate propagates builder failure instead of empty green success" {
     create_prompt_binding_fixture
     build_revision_prompt() { printf '%s\n' 'fixture: assembly failed' >&2; return 4; }

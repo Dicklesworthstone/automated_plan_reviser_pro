@@ -176,6 +176,39 @@ EOF
     [[ ! -e "$APR_TEMPLATE_CAPTURE/invocations" ]]
 }
 
+@test "templates: inline backticks cannot conceal placeholders from human or robot runs" {
+    template_workflow false <<'EOF'
+```inline example```
+{{README}}
+EOF
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.valid==false and any(.errors[].details.hits[]?; .line==2 and .text=="{{README}}")' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDERR" == *APR_ERROR_CODE=validation_failed* ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="validation_failed"' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_TEMPLATE_CAPTURE/invocations" && ! -e "$APR_TEMPLATE_CAPTURE/network" ]]
+}
+
+@test "templates: strict expanded fence checks reject placeholder-bearing delimiter lines before Oracle" {
+    template_workflow <<'EOF'
+Review these literal examples:
+[[APR:FILE "docs/design notes.md"]]
+EOF
+    printf '~~~text\n~~~ {{README}}\n~~~\n' > 'docs/design notes.md'
+    capture_streams bash "$APR_SCRIPT" robot render 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and (.data.prompt | contains("~~~ {{README}}"))' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --fail-on-warn --no-retry
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDERR" == *APR_ERROR_CODE=validation_failed* ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --fail-on-warn --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="validation_failed"' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_TEMPLATE_CAPTURE/invocations" && ! -e "$APR_TEMPLATE_CAPTURE/network" ]]
+}
+
 @test "templates: a detached robot producer receives the previewed expansion" {
     template_workflow <<'EOF'
 Review this precise context:

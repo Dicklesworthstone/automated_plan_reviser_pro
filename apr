@@ -1259,13 +1259,24 @@ prompt_quality_check() {
                 if(hits<8) {print NR "\t" substr($0,1,160);hits++}
                 next
             }
+            was_fenced=(fence!="")
             if(match(mark,/^```+|^~~~+/)) {
                 delimiter=substr(mark,1,RLENGTH);tail=substr(mark,RLENGTH+1)
-                if(fence=="") {fence=substr(delimiter,1,1);width=length(delimiter)}
-                else if(substr(delimiter,1,1)==fence && length(delimiter)>=width && tail~/^[[:space:]]*$/) {fence="";width=0}
-                next
+                # A backtick fence cannot have backticks in its info string.
+                # Otherwise inline code such as ```example``` would hide all
+                # subsequent instructions from QC. Tilde info strings may
+                # contain backticks; matching closers permit only whitespace.
+                if(fence=="") {
+                    if(substr(delimiter,1,1)!="`" || !index(tail,"`")) {
+                        fence=substr(delimiter,1,1);width=length(delimiter)
+                    }
+                } else if(substr(delimiter,1,1)==fence && length(delimiter)>=width && tail~/^[[:space:]]*$/) {
+                    fence="";width=0;next
+                }
             }
-            if(fence!="" && fences!=1)next
+            # Opening-line info is not literal code. In strict mode also scan
+            # delimiter-looking code lines that are not valid closing fences.
+            if(was_fenced && fences!=1)next
             if(quotes==1 && line~/^[[:space:]]*>/)next
             for(i=1;i<=n;i++) if(allowed[i]!="") {
                 remaining=line;prefix=""
