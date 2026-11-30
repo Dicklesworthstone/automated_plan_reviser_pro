@@ -149,6 +149,10 @@ APR_HOME="${APR_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/apr}"
 APR_CACHE="${APR_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/apr}"
 CONFIG_DIR=".apr"
 
+# Only retained-input capture enables this private provenance sink. Offline
+# validation/render must not inherit a caller-provided path and write to it.
+APR_TEMPLATE_TRACE_FILE=""
+
 # Oracle command (determined at runtime)
 ORACLE_CMD=()
 
@@ -1249,6 +1253,12 @@ prompt_quality_check() {
         BEGIN {n=split(allow,allowed,"\n");fence="";width=0;hits=0}
         {
             line=$0;mark=line;sub(/^ ? ? ?/,"",mark)
+            # APR directives must never reach the provider unexpanded, even
+            # inside examples or when ordinary placeholder checks are relaxed.
+            if(index(line,"[[APR:")) {
+                if(hits<8) {print NR "\t" substr($0,1,160);hits++}
+                next
+            }
             if(match(mark,/^```+|^~~~+/)) {
                 delimiter=substr(mark,1,RLENGTH);tail=substr(mark,RLENGTH+1)
                 if(fence=="") {fence=substr(delimiter,1,1);width=length(delimiter)}
@@ -1275,7 +1285,9 @@ prompt_quality_check() {
     ' <<< "$prompt") || return 1
     if [[ -n "$hits" ]]; then
         PROMPT_QC_REASON="Prompt contains unexpanded placeholders ('{{' / '}}'). APR does not substitute these."
-        if [[ "$prompt" != *'{{'* && "$prompt" != *'}}'* ]]; then
+        if [[ "$prompt" == *'[[APR:'* ]]; then
+            PROMPT_QC_REASON="Prompt contains unexpanded APR directives; enable template_directives: true and use supported directives."
+        elif [[ "$prompt" != *'{{'* && "$prompt" != *'}}'* ]]; then
             PROMPT_QC_REASON="Prompt contains unfilled markers; replace them with concrete instructions or allow exact literal tokens."
         fi
         PROMPT_QC_HITS=$(printf '%s\n' "$hits" | jq -Rsc 'split("\n")|map(select(length>0)|split("\t")|{line:(.[0]|tonumber),text:(.[1:]|join("\t"))})') || return 1
@@ -2324,6 +2336,243 @@ get_yaml_block() {
     ' "$config_file"
 }
 
+# Reserved directives are parsed as data, never as shell words or commands.
+# Keep source locations in errors even when a custom template is selected.
+template_directive_error() {
+    local config="$1" label="$2" line="$3" message="$4" hint="$5" header=''
+    if [[ -n "$config" && -r "$config" ]]; then
+        header=$(awk -v key="$label" "$WORKFLOW_MAPPING_SCOPE_AWK"'
+            $0 ~ "^[[:space:]]*" key ":[[:space:]]*[|>]" {print NR; exit}
+        ' "$config") || header=''
+    fi
+    if [[ "$header" =~ ^[0-9]+$ ]]; then
+        print_error "$config:$((header + line)) ($label:$line): $message"
+    else
+        print_error "${config:-workflow} ($label:$line): $message"
+    fi
+    print_info "$hint"
+    return "$EXIT_CONFIG_ERROR"
+}
+
+# Resolve a literal relative path beneath the physical project directory.
+# Parent-directory symlinks and the final symlink chain must stay inside it.
+template_directive_path() {
+    local path="$1" config="$2" label="$3" line="$4" project candidate parent target hops=0
+    if [[ -z "$path" || "$path" == /* || "/$path/" == */../* || "$path" == *[[:cntrl:]]* ]]; then
+        template_directive_error "$config" "$label" "$line" "Unsafe directive path" \
+            "Use a project-relative file path without '..' segments or control characters"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    if ! document_manifest_path_valid "$path"; then
+        template_directive_error "$config" "$label" "$line" "Invalid UTF-8 directive path" \
+            "Use a project file whose name is valid UTF-8"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    project=$(pwd -P && printf '.') || return "$EXIT_CONFIG_ERROR"
+    project=${project%.}
+    project=${project%$'\n'}
+    candidate="$project/$path"
+    while :; do
+        if ! parent=$(cd -P -- "${candidate%/*}" 2>/dev/null && pwd -P && printf '.'); then
+            template_directive_error "$config" "$label" "$line" "Cannot resolve directive file: $path" \
+                "Check the file path and parent-directory permissions"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        parent=${parent%.}
+        parent=${parent%$'\n'}
+        if [[ "$project" != / && "$parent" != "$project" && "$parent" != "$project/"* ]]; then
+            template_directive_error "$config" "$label" "$line" "Directive path escapes the project: $path" \
+                "Reference a file inside the project; external symlink targets are not allowed"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        candidate="${parent%/}/${candidate##*/}"
+        [[ -L "$candidate" ]] || break
+        hops=$((hops + 1))
+        if ((hops > 40)) || ! target=$(readlink "$candidate" && printf '.'); then
+            template_directive_error "$config" "$label" "$line" "Cannot resolve directive symlink: $path" \
+                "Replace the cyclic or unreadable link with a project file"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        # Strip only readlink's own newline, retaining a target's trailing
+        # control characters so the rejection below cannot silently rename it.
+        target=${target%.}
+        target=${target%$'\n'}
+        if [[ -z "$target" || "$target" == *[[:cntrl:]]* ]]; then
+            template_directive_error "$config" "$label" "$line" "Invalid directive symlink target: $path" \
+                "Use a readable project file with a plain relative path"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        if [[ "$target" == /* ]]; then candidate="$target"; else candidate="$parent/$target"; fi
+    done
+    if [[ ! -f "$candidate" || ! -r "$candidate" ]]; then
+        template_directive_error "$config" "$label" "$line" "Directive file is missing, unreadable or not regular: $path" \
+            "Create a readable text file at the configured project-relative path"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    printf '%s' "$candidate"
+}
+
+# Read once as bytes, validate text before it enters a Bash string, and derive
+# both the expansion and provenance from that same observation. The caller's
+# local APR_TEMPLATE_* variables receive the result through Bash dynamic scope.
+template_directive_read() {
+    local directive="$1" path="$2" limit="$3" config="$4" label="$5" line="$6"
+    local resolved encoded text emitted LC_ALL=C
+    resolved=$(template_directive_path "$path" "$config" "$label" "$line") || return $?
+    if ! encoded=$(base64 < "$resolved" | tr -d '\r\n'); then
+        template_directive_error "$config" "$label" "$line" "Cannot read directive file: $path" \
+            "Check the file and storage before retrying"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    # The sentinel preserves all trailing newlines in command substitution.
+    # Round-tripping through jq rejects replacement of invalid UTF-8; the
+    # control range rejects binary/NUL data but allows text tabs, CR and LF.
+    if ! text=$(printf '%s' "$encoded" | jq -jRse '
+        @base64d as $text |
+        if (($text | @base64) == .) and
+           ($text | test("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]") | not)
+        then $text + "." else error("directive source must be UTF-8 text") end
+    ' 2>/dev/null); then
+        template_directive_error "$config" "$label" "$line" "Directive file is not valid UTF-8 text: $path" \
+            "Use text without NUL or binary control bytes; document attachments remain separate"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    text=${text%.}
+    APR_TEMPLATE_SOURCE_BYTES=${#text}
+    APR_TEMPLATE_SOURCE_SHA=$(printf '%s' "$text" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    case "$directive" in
+        FILE) emitted="$text" ;;
+        SHA) emitted="$APR_TEMPLATE_SOURCE_SHA" ;;
+        SIZE) emitted="$APR_TEMPLATE_SOURCE_BYTES" ;;
+        EXCERPT)
+            emitted=${text:0:limit}
+            encoded=$(printf '%s' "$emitted" | base64 | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
+            if ! printf '%s' "$encoded" | jq -eRs '. == (@base64d | @base64)' >/dev/null; then
+                template_directive_error "$config" "$label" "$line" "EXCERPT byte limit cuts a UTF-8 character: $path" \
+                    "Choose a byte limit at a complete character boundary"
+                return "$EXIT_CONFIG_ERROR"
+            fi ;;
+    esac
+    if [[ "$emitted" == *'[[APR:'* ]]; then
+        template_directive_error "$config" "$label" "$line" "Directive output contains an unexpanded APR directive: $path" \
+            "Nested directives are not expanded; remove or break the reserved marker in source text"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    APR_TEMPLATE_VALUE="$emitted"
+    APR_TEMPLATE_EMITTED_BYTES=${#emitted}
+}
+
+# Expand only explicitly enabled, allowlisted directives. Quoted paths are
+# literal (no escapes, interpolation or shell execution); directives cannot
+# span lines. Emit no partial prompt or trace when any directive is invalid.
+# Usage: expand_prompt_template <raw_template> <config_path> [template_label]
+expand_prompt_template() {
+    local remaining="$1" config="$2" label="${3:-template}" enabled='' result='' trace=''
+    local prefix body directive arguments path suffix quote limit='' line=1 newlines record
+    local APR_TEMPLATE_VALUE='' APR_TEMPLATE_SOURCE_BYTES=0 APR_TEMPLATE_SOURCE_SHA='' APR_TEMPLATE_EMITTED_BYTES=0
+    if [[ -n "$config" ]]; then
+        enabled=$(get_config_value template_directives "$config") || return "$EXIT_CONFIG_ERROR"
+        enabled=$(yaml_unquote "$enabled") || return "$EXIT_CONFIG_ERROR"
+    fi
+    case "$enabled" in
+        ''|false|true) ;;
+        *) template_directive_error "$config" "$label" 1 "Invalid template_directives setting" \
+               "Set template_directives to true or false"; return "$EXIT_CONFIG_ERROR" ;;
+    esac
+    while [[ "$remaining" == *'[[APR:'* ]]; do
+        prefix=${remaining%%'[[APR:'*}
+        newlines=${prefix//[^$'\n']/}
+        line=$((line + ${#newlines}))
+        if [[ "$enabled" != true ]]; then
+            template_directive_error "$config" "$label" "$line" "APR template directives are disabled" \
+                "Set template_directives: true in the workflow, or remove the reserved [[APR: marker"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        remaining=${remaining#*'[[APR:'}
+        if [[ "$remaining" != *']]'* ]]; then
+            template_directive_error "$config" "$label" "$line" "Unterminated APR directive" \
+                "Close the directive with ]] on the same template line"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        body=${remaining%%']]'*}
+        remaining=${remaining#*']]'}
+        if [[ "$body" == *$'\n'* || "$body" == *$'\r'* ]]; then
+            template_directive_error "$config" "$label" "$line" "APR directives must fit on one line" \
+                "Use [[APR:FILE path]], [[APR:SHA path]], [[APR:SIZE path]] or [[APR:EXCERPT path N]]"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        directive=${body%%[[:blank:]]*}
+        arguments=${body#"$directive"}
+        arguments=${arguments#"${arguments%%[![:blank:]]*}"}
+        case "$directive" in
+            FILE|SHA|SIZE|EXCERPT) ;;
+            *) template_directive_error "$config" "$label" "$line" "Unknown APR directive '$directive'" \
+                   "Allowed directives are FILE, SHA, SIZE and EXCERPT"; return "$EXIT_CONFIG_ERROR" ;;
+        esac
+        quote=${arguments:0:1}
+        if [[ "$quote" == '"' || "$quote" == "'" ]]; then
+            arguments=${arguments:1}
+            if [[ "$arguments" != *"$quote"* ]]; then
+                template_directive_error "$config" "$label" "$line" "Unterminated quoted directive path" \
+                    "Close the path quote; quoted paths are literal and do not use shell escapes"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            path=${arguments%%"$quote"*}
+            suffix=${arguments#*"$quote"}
+            if [[ -n "$suffix" && "$suffix" != [[:blank:]]* ]]; then
+                template_directive_error "$config" "$label" "$line" "Unexpected text after quoted directive path" \
+                    "Quote the entire path and separate an EXCERPT byte limit with whitespace"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+        else
+            path=${arguments%%[[:blank:]]*}
+            suffix=${arguments#"$path"}
+            if [[ "$path" == *\"* || "$path" == *\'* ]]; then
+                template_directive_error "$config" "$label" "$line" "Malformed quoted directive path" \
+                    "Enclose the entire path in one pair of single or double quotes"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+        fi
+        suffix=${suffix#"${suffix%%[![:blank:]]*}"}
+        suffix=${suffix%"${suffix##*[![:blank:]]}"}
+        limit=''
+        if [[ "$directive" == EXCERPT ]]; then
+            limit="$suffix"
+            limit=${limit#"${limit%%[!0]*}"}
+            limit=${limit:-0}
+            if [[ ! "$limit" =~ ^[0-9]+$ || "${#limit}" -gt 9 || "$limit" == 0 ]]; then
+                template_directive_error "$config" "$label" "$line" "EXCERPT requires a positive byte limit of at most nine digits" \
+                    "Use [[APR:EXCERPT path N]]; N counts bytes, not characters"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+        elif [[ -n "$suffix" ]]; then
+            template_directive_error "$config" "$label" "$line" "$directive accepts exactly one file path" \
+                "Quote a path containing spaces and remove extra arguments"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        template_directive_read "$directive" "$path" "$limit" "$config" "$label" "$line" || return $?
+        result+="$prefix$APR_TEMPLATE_VALUE"
+        if [[ -n "${APR_TEMPLATE_TRACE_FILE:-}" ]]; then
+            record=$(jq -nc --arg directive "$directive" --arg path "$path" --argjson line "$line" \
+                --argjson bytes "$APR_TEMPLATE_SOURCE_BYTES" --arg sha "$APR_TEMPLATE_SOURCE_SHA" \
+                --argjson emitted "$APR_TEMPLATE_EMITTED_BYTES" \
+                '{directive:$directive,path:$path,line:$line,source_bytes:$bytes,source_sha256:$sha,emitted_bytes:$emitted}') || return "$EXIT_CONFIG_ERROR"
+            trace+="$record"$'\n'
+        fi
+    done
+    result+="$remaining"
+    if [[ "$result" == *'[[APR:'* ]]; then
+        template_directive_error "$config" "$label" "$line" "Expanded prompt contains an APR directive marker" \
+            "Remove or break the reserved marker; directives are expanded once only"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    if [[ -n "${APR_TEMPLATE_TRACE_FILE:-}" && -n "$trace" ]]; then
+        [[ -f "$APR_TEMPLATE_TRACE_FILE" && ! -L "$APR_TEMPLATE_TRACE_FILE" ]] || return "$EXIT_CONFIG_ERROR"
+        printf '%s' "$trace" >> "$APR_TEMPLATE_TRACE_FILE" || return "$EXIT_CONFIG_ERROR"
+    fi
+    printf '%s' "$result"
+}
+
 load_prompt_template() {
     local include_impl="$1"
     local config_file="$2"
@@ -2377,6 +2626,7 @@ workflow_output_dir() {
 # an unfilled template placeholder; prompt QC stays strict.
 APR_PROMPT_QUOTED_JQ='def quoted: @json | gsub("\\{"; "\\u007b") | gsub("\\}"; "\\u007d") |
     gsub("\\$";"\\u0024") | gsub("<";"\\u003c") | gsub(">";"\\u003e") |
+    gsub("\\[\\[APR:";"\\u005b\\u005bAPR:") |
     gsub("TODO:";"\\u0054ODO:") | gsub("TBD";"\\u0054BD");'
 
 # Print the quoted basename of an included document role, or nothing.
@@ -2402,7 +2652,9 @@ build_revision_template() {
 
     template=$(load_prompt_template "$include_impl" "$config_file") || return "$EXIT_CONFIG_ERROR"
     if [[ -n "$template" ]]; then
-        printf '%s\n' "$template"
+        local source
+        source=$(load_prompt_template "$include_impl" "$config_file" source) || return "$EXIT_CONFIG_ERROR"
+        expand_prompt_template "$template" "$config_file" "$source" || return "$EXIT_CONFIG_ERROR"
         return 0
     fi
 
@@ -2451,7 +2703,7 @@ For each proposed change, give me your detailed analysis and
 rationale/justification for why it would make the project better along
 with the git-diff style change versus $spec_ref."
 
-    printf '%s\n' "$prompt"
+    printf '%s' "$prompt"
 }
 
 # Assemble from the manifest already observed for this run's resolved paths.
@@ -2461,7 +2713,10 @@ with the git-diff style change versus $spec_ref."
 build_revision_prompt() {
     local include_impl="$1" config_file="$2" manifest="$3"
     local template metadata
-    template=$(build_revision_template "$include_impl" "$config_file" "$manifest") || return "$EXIT_CONFIG_ERROR"
+    # Command substitution normally discards trailing newlines, including
+    # bytes inserted by a FILE directive at the end of a custom template.
+    template=$(build_revision_template "$include_impl" "$config_file" "$manifest" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    template="${template%.}"
     if [[ -z "$template" ]]; then
         print_error "Prompt template is empty"
         return "$EXIT_CONFIG_ERROR"
@@ -2486,7 +2741,7 @@ build_revision_prompt() {
         jq -r '.files[] | select(.included) | "- \(.role) sha256=\(.sha256) bytes=\(.bytes)"' <<< "$manifest" || return "$EXIT_CONFIG_ERROR"
         printf 'END_ACK\n'
     fi
-    printf '\n---\n\n%s\n' "$template"
+    printf '\n---\n\n%s' "$template"
 }
 
 # Role identifiers stay unambiguous even when several inputs have the same
@@ -2543,7 +2798,7 @@ validate_workflow_keys() {
     local config="$1" findings kind key line expected
     findings=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK"'
         BEGIN {
-            split("name description documents oracle rounds lint template template_with_impl", root)
+            split("name description documents oracle rounds lint template template_with_impl template_directives", root)
             for (i in root) group[root[i]] = "root"
             group["readme"] = group["spec"] = group["implementation"] = "documents"
             group["model"] = group["thinking_time"] = "oracle"
@@ -2619,6 +2874,13 @@ validate_workflow_local() {
             validation_add_finding error config_error "Workflow '$workflow' not found or not readable" "Create or repair the workflow configuration" "$config" config
         else
             validate_workflow_keys "$config" || return $?
+            local directives
+            directives=$(get_config_value template_directives "$config") || return "$EXIT_CONFIG_ERROR"
+            directives=$(yaml_unquote "$directives") || return "$EXIT_CONFIG_ERROR"
+            case "$directives" in
+                ''|true|false) ;;
+                *) validation_add_finding error config_error "template_directives must be true or false" "Set template_directives: true to enable safe file directives, or false to disable them" "$config" template_directives ;;
+            esac
             local fields=(readme spec implementation model thinking_time output_dir impl_every_n)
             local values=() field value read_failed=false
             for field in "${fields[@]}"; do
@@ -2661,12 +2923,15 @@ validate_workflow_local() {
                         validation_add_finding error config_error "Implementation cadence must be a non-negative integer of at most nine digits" "Set rounds.impl_every_n to a valid integer" "$config" impl_every_n
                     fi
                 fi
-                local variant template previous_template=''
+                local variant template template_result previous_template=''
                 for variant in false true; do
                     local label=template
                     [[ "$variant" != true ]] || label=template_with_impl
-                    if ! template=$(build_revision_template "$variant" "$config") || [[ -z "$template" ]]; then
-                        validation_add_finding error validation_failed "Cannot build $label" "Provide a nonempty workflow template" "$config" "$label"
+                    template_result=0
+                    template=$(build_revision_template "$variant" "$config" 2>&1 && printf '.') || template_result=$?
+                    [[ "$template_result" -ne 0 ]] || template="${template%.}"
+                    if [[ "$template_result" -ne 0 || -z "$template" ]]; then
+                        validation_add_finding error validation_failed "Cannot build $label${template:+: $template}" "Repair the template directive or provide a nonempty workflow template" "$config" "$label"
                     elif ! prompt_quality_check "$template" "$config" "$label"; then
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON ($label)" "Replace unfilled markers; fence literal code examples or allow exact tokens" "$config" "$label" "$(jq -nc --argjson hits "$PROMPT_QC_HITS" '{hits:$hits}')"
                     elif [[ "$template" == *"<contents of "*" will be included by oracle>"* && "$template" != "$previous_template" ]]; then
@@ -2722,7 +2987,10 @@ validate_workflow_local() {
                             validation_add_finding error validation_failed "$role document is below its strict threshold (${bytes} bytes): $path" "Provide complete content or intentionally adjust ${role}_strict_bytes" "$path" "$role" "$(jq -nc --arg role "$role" --argjson bytes "$bytes" --argjson threshold "$strict_threshold" '{role:$role,bytes:$bytes,threshold:$threshold}')"
                         fi
                     done < <(jq -c '.files[]' <<< "$manifest")
-                    if ! prompt=$(build_revision_prompt "$effective" "$config" "$manifest") || [[ -z "$prompt" ]]; then
+                    template_result=0
+                    prompt=$(build_revision_prompt "$effective" "$config" "$manifest" && printf '.') || template_result=$?
+                    [[ "$template_result" -ne 0 ]] || prompt="${prompt%.}"
+                    if [[ "$template_result" -ne 0 || -z "$prompt" ]]; then
                         validation_add_finding error validation_failed "Cannot assemble selected prompt" "Check document metadata and workflow template" "$config" prompt
                     elif ! prompt_quality_check "$prompt" "$config" "assembled prompt"; then
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON (assembled prompt)" "Remove unexpanded placeholders" "$config" prompt
@@ -2735,10 +3003,10 @@ validate_workflow_local() {
                 [[ -z "$output" ]] || output_path=$(round_output_path "$output" "$round")
                 resolved=$(jq -nc --arg workflow "$workflow" --argjson round "$round" --arg config "$config" \
                     --arg readme "$readme" --arg spec "$spec" --arg impl "$impl" --arg model "$model" --arg thinking "$thinking" --arg output "$output" \
-                    --arg template "$template_source" --arg slug "$slug" --arg output_path "$output_path" \
+                    --arg template "$template_source" --arg slug "$slug" --arg output_path "$output_path" --arg directives "$directives" \
                     --argjson requested "$requested" --argjson effective "$effective" --arg reason "$reason" --argjson manifest "$manifest" --arg hash "$prompt_hash" --arg cadence "$raw_cadence" \
                     '{workflow:$workflow,round:$round,config_path:$config,readme_path:$readme,spec_path:$spec,implementation_path:$impl,model:$model,thinking_time:$thinking,
-                      engine:"browser",template_source:$template,slug:$slug,output_path:$output_path,
+                      engine:"browser",template_source:$template,template_directives:($directives=="true"),slug:$slug,output_path:$output_path,
                       output_dir:$output,impl_every_n:$cadence,include_impl_requested:$requested,include_impl_effective:$effective,impl_reason:$reason,manifest:$manifest,
                       prompt_hash:(if $hash=="" then null else $hash end)}') || return "$EXIT_CONFIG_ERROR"
                 if ((10#$round > 1)) && [[ -n "$output" ]]; then
@@ -3399,6 +3667,16 @@ ledger_validate() {
             (if .included then (.bytes | natural) and (.sha256 | digest) and .skip_reason==null
              else .bytes==null and .sha256==null and (.skip_reason | IN("not_requested","not_configured","missing_optional")) end))) and
         (.inputs.prompt_hash | .==null or digest) and
+        (if .inputs.template_expansion != null then
+            (.inputs.template_expansion | type=="object" and
+                (.enabled|type=="boolean") and (.count|natural) and
+                (.directives|type=="array") and .count==(.directives|length) and
+                (.enabled or .count==0) and
+                all(.directives[];
+                    (.directive|IN("FILE","SHA","SIZE","EXCERPT")) and
+                    (.path|type=="string" and length>0) and (.line|natural and .>0) and
+                    (.source_bytes|natural) and (.source_sha256|digest) and (.emitted_bytes|natural)))
+         else true end) and
         (if .inputs.status=="complete" then
             (.inputs.prompt_hash | digest) and (.config.sha256 | digest) and
             (.inputs.files | length)==3 and
@@ -3619,7 +3897,7 @@ apr_capture_config() {
     APR_REPLAY_SOURCE_CONFIG_HASH=$(jq -r .sha256 <<< "$observation")
     raw=$(jq -r .base64 <<< "$observation" | base64 --decode) || return "$EXIT_CONFIG_ERROR"
     {
-        for field in readme spec implementation model thinking_time output_dir impl_every_n; do
+        for field in readme spec implementation model thinking_time output_dir impl_every_n template_directives; do
             value=$(get_config_value "$field" - <<< "$raw") || return "$EXIT_CONFIG_ERROR"
             value=$(yaml_unquote "$value") || return "$EXIT_CONFIG_ERROR"
             printf '%s: %s\n' "$field" "$(yaml_quote "$value")" || return "$EXIT_CONFIG_ERROR"
@@ -3682,28 +3960,35 @@ apr_capture_replay_bundle() {
         APR_REPLAY_FILE_ARGS+=(--file "$target")
         chmod 400 "$target" || return "$EXIT_CONFIG_ERROR"
     done
-    local effective captured_prompt
+    local effective captured_prompt expansion enabled
+    local APR_TEMPLATE_TRACE_FILE="$root/template-expansion.jsonl"
+    : > "$APR_TEMPLATE_TRACE_FILE" || return "$EXIT_CONFIG_ERROR"
     effective=$(jq -r '.files[]|select(.role=="implementation")|.included' <<< "$manifest")
-    captured_prompt=$(build_revision_prompt "$effective" "$captured" "$manifest") || return "$EXIT_CONFIG_ERROR"
+    captured_prompt=$(build_revision_prompt "$effective" "$captured" "$manifest" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    captured_prompt="${captured_prompt%.}"
     if [[ "$captured_prompt" != "$prompt" ]]; then
         print_error "Selected template changed before capture; refusing a different prompt"
         return "$EXIT_CONFIG_ERROR"
     fi
     [[ "${APR_NO_LINT:-0}" == 1 ]] || prompt_quality_check "$captured_prompt" "$captured" prompt || return "$EXIT_CONFIG_ERROR"
+    enabled=$(yaml_unquote "$(get_config_value template_directives "$captured")") || return "$EXIT_CONFIG_ERROR"
+    expansion=$(jq -sc --arg enabled "$enabled" \
+        '{enabled:($enabled=="true"),count:length,directives:.}' "$APR_TEMPLATE_TRACE_FILE") || return "$EXIT_CONFIG_ERROR"
     printf '%s' "$prompt" > "$root/prompt.txt" || return "$EXIT_CONFIG_ERROR"
     prompt_metadata=$(document_file_metadata "$root/prompt.txt" readme required) || return $?
     config_metadata=$(document_file_metadata "$captured" readme required) || return $?
     bundle=$(jq -nc --arg id "$APR_LEDGER_RUN_ID" --arg workflow "$APR_RUN_WORKFLOW" --arg round "$APR_RUN_ROUND" \
         --argjson manifest "$manifest" --argjson documents "$documents" --argjson config "$config_metadata" \
-        --argjson resolved "$resolved" --argjson prompt "$prompt_metadata" --arg source_hash "$APR_REPLAY_SOURCE_CONFIG_HASH" \
+        --argjson resolved "$resolved" --argjson prompt "$prompt_metadata" --arg source_hash "$APR_REPLAY_SOURCE_CONFIG_HASH" --argjson expansion "$expansion" \
         '{schema_version:"1.0.0",run_id:$id,workflow:$workflow,round:($round|tonumber),manifest:$manifest,files:$documents,
+          template_expansion:$expansion,
           config:{snapshot_path:"inputs/config.yaml",bytes:$config.bytes,sha256:$config.sha256,source_sha256:$source_hash,resolved:$resolved},
           prompt:{snapshot_path:"inputs/prompt.txt",bytes:$prompt.bytes,sha256:$prompt.sha256}}') || return "$EXIT_CONFIG_ERROR"
     printf '%s\n' "$bundle" > "$root/bundle.json" || return "$EXIT_CONFIG_ERROR"
     metadata=$(document_file_metadata "$root/bundle.json" readme required) || return $?
     APR_REPLAY_BUNDLE=$(jq -nc --arg hash "$(jq -r .sha256 <<< "$metadata")" \
         '{schema_version:"1.0.0",snapshot_path:"inputs/bundle.json",sha256:$hash}') || return "$EXIT_CONFIG_ERROR"
-    chmod 400 "$captured" "$root/prompt.txt" "$root/bundle.json" || return "$EXIT_CONFIG_ERROR"
+    chmod 400 "$captured" "$root/prompt.txt" "$root/bundle.json" "$APR_TEMPLATE_TRACE_FILE" || return "$EXIT_CONFIG_ERROR"
     APR_REPLAY_CONFIG_FILE="$captured"
     # Keep the replay descriptor in the started ledger before a producer can
     # launch. ledger_bind_inputs will bind the same saved prompt/config bytes.
@@ -3741,6 +4026,7 @@ apr_replay_data() {
     jq -e --arg wf "$workflow" --arg id "$id" --argjson round "$(jq .round <<< "$record")" --argjson record "$record" '
         .schema_version=="1.0.0" and .workflow==$wf and .run_id==$id and .round==$round and
         .manifest==$record.inputs.manifest and .prompt.snapshot_path=="inputs/prompt.txt" and
+        .template_expansion==$record.inputs.template_expansion and
         .prompt.sha256==$record.inputs.prompt_hash and .config.snapshot_path=="inputs/config.yaml" and
         .config.source_sha256==$record.config.sha256 and (.files|type=="array") and
         ([.files[].role]|unique|length)==(.files|length) and
@@ -3765,8 +4051,10 @@ apr_replay_data() {
     done
     config=$(jq -c '.config.resolved|{readme,spec,implementation,model,thinking_time,output_dir,impl_every_n}' <<< "$bundle")
     printf '%s\n%s\n' "$files" "$prompt" | jq -sc --arg wf "$workflow" --arg id "$id" --argjson round "$(jq .round <<< "$record")" \
+        --argjson expansion "$(jq -c '.template_expansion // null' <<< "$bundle")" \
         --argjson config "$config" --argjson manifest "$(jq -c .manifest <<< "$bundle")" \
-        '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0]}'
+        '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0]}+
+          (if $expansion==null then {} else {template_expansion:$expansion} end)'
 }
 
 cmd_replay() {
@@ -3792,7 +4080,7 @@ cmd_replay() {
 ledger_bind_inputs() {
     local manifest="$1" prompt="$2" readme="$3" spec="$4" implementation="$5" model="$6" thinking="$7"
     shift 7
-    local config_path config_hash prompt_hash invocation candidate result=0 authority
+    local config_path config_hash prompt_hash invocation candidate result=0 authority expansion=null
     [[ -n "$APR_LEDGER_RECORD" ]] || return "$EXIT_CONFIG_ERROR"
     config_path=$(jq -r '.config.path // empty' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
     [[ -z "$APR_REPLAY_CONFIG_FILE" ]] || config_path="$APR_REPLAY_CONFIG_FILE"
@@ -3802,14 +4090,18 @@ ledger_bind_inputs() {
     prompt_hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
     invocation=$(ledger_redact_args "$@") || return "$EXIT_CONFIG_ERROR"
     authority=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
+    if [[ "$APR_REPLAY_BUNDLE" != null ]]; then
+        expansion=$(jq -ce '.template_expansion' "$APR_LEDGER_DIR/inputs/bundle.json") || return "$EXIT_CONFIG_ERROR"
+    fi
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-update.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -c --arg config_hash "$config_hash" --arg prompt_hash "$prompt_hash" --argjson manifest "$manifest" \
         --arg ack "${APR_REQUIRE_ACK:-0}" \
         --arg readme "$readme" --arg spec "$spec" --arg impl "$implementation" --arg model "$model" \
-        --arg thinking "$thinking" --arg authority "$authority" --argjson invocation "$invocation" \
+        --arg thinking "$thinking" --arg authority "$authority" --argjson invocation "$invocation" --argjson expansion "$expansion" \
         '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,ack_requested:($ack=="1"),
           files:($manifest.files | map(.display_path=.path | .path=(if .role=="readme" then $readme elif .role=="spec" then $spec else $impl end) |
             .inclusion_reason=.reason | del(.reason)))} |
+         (if $expansion==null then . else .inputs.template_expansion=$expansion end) |
          .invocation=($invocation+{engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
             remote_host:(if $authority=="" then null else $authority end)})' "$APR_LEDGER_RECORD" \
         > "$candidate" || return "$EXIT_CONFIG_ERROR"
@@ -5884,7 +6176,8 @@ run_round() (
 
     # Build prompt using shared function
     local prompt
-    prompt=$(build_revision_prompt "$include_impl" "$config_path" "$manifest") || return "$EXIT_CONFIG_ERROR"
+    prompt=$(build_revision_prompt "$include_impl" "$config_path" "$manifest" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    prompt="${prompt%.}"
     if [[ "${APR_NO_LINT:-0}" != 1 && "$show_manifest" != true ]] &&
         [[ $(printf '%s' "$prompt" | document_sha256_stdin) != "$(jq -r .resolved.prompt_hash <<< "$APR_RUN_VALIDATION")" ]];then
         APR_RUN_ERROR_CODE=attachment_mismatch;apr_emit_error_code_tag attachment_mismatch
@@ -8415,16 +8708,17 @@ robot_render() {
     fi
     manifest=$(jq -c .resolved.manifest <<< "$validation") || return "$EXIT_CONFIG_ERROR"
     include=$(jq -r .resolved.include_impl_effective <<< "$validation") || return "$EXIT_CONFIG_ERROR"
-    prompt=$(build_revision_prompt "$include" "$CONFIG_DIR/workflows/$workflow.yaml" "$manifest") || {
+    prompt=$(build_revision_prompt "$include" "$CONFIG_DIR/workflows/$workflow.yaml" "$manifest" && printf '.') || {
         robot_fail config_error '{}' "Cannot assemble the selected workflow prompt"; return $?
     }
+    prompt="${prompt%.}"
     digest=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
     if [[ "$digest" != "$(jq -r .resolved.prompt_hash <<< "$validation")" ]]; then
         robot_fail attachment_mismatch '{"kind":"template_drift"}' "Workflow changed during preview; render again"; return $?
     fi
     data=$(jq -c --rawfile prompt <(printf '%s' "$prompt") '
         . as $validation | .resolved |
-        {workflow,round,include_impl_requested,include_impl_effective,manifest,
+        {workflow,round,include_impl_requested,include_impl_effective,template_directives,manifest,
          manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,warnings:$validation.warnings}
     ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
     robot_json true ok "$data"
@@ -8636,8 +8930,10 @@ robot_run() (
     output_file="$APR_RUN_OUTPUT_PATH"
 
     # Build prompt using shared function
-    local prompt
-    if ! prompt=$(build_revision_prompt "$include_impl" "$config_path" "$manifest") || [[ -z "$prompt" ]]; then
+    local prompt prompt_result=0
+    prompt=$(build_revision_prompt "$include_impl" "$config_path" "$manifest" && printf '.') || prompt_result=$?
+    [[ "$prompt_result" -ne 0 ]] || prompt="${prompt%.}"
+    if [[ "$prompt_result" -ne 0 || -z "$prompt" ]]; then
         release_lock 2>/dev/null || true
         robot_fail "config_error" '{"errors":["Cannot assemble selected prompt"]}' \
             "Check document metadata and workflow template"

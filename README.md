@@ -1046,6 +1046,88 @@ CSV and Markdown exports also include the acknowledgement result. Detached
 runs write analytics when they finish. Backfill restores trust fields when a
 finished ledger matches the historical output file and its digest.
 
+### Safe Template Directives
+
+Workflows can include additional project context directly in their instructions.
+Enable directives explicitly with the top-level `template_directives: true`
+setting. They are disabled by default. The same setting applies to `template`
+and `template_with_impl`.
+
+```yaml
+documents:
+  readme: README.md
+  spec: SPECIFICATION.md
+oracle:
+  model: "5.2 Thinking"
+  thinking_time: heavy
+template_directives: true
+template: |
+  Review the attached README and specification against these design decisions:
+  [[APR:FILE "docs/design decisions.md"]]
+
+  Source digest: [[APR:SHA "docs/design decisions.md"]]
+  Source size in bytes: [[APR:SIZE "docs/design decisions.md"]]
+  Relevant implementation excerpt:
+  [[APR:EXCERPT src/main.rs 2000]]
+```
+
+| Directive | Expansion |
+|---|---|
+| `[[APR:FILE path]]` | The file's text, without added Markdown fences or headings |
+| `[[APR:SHA path]]` | Lowercase SHA-256 of the complete file's bytes |
+| `[[APR:SIZE path]]` | Decimal byte size of the complete file |
+| `[[APR:EXCERPT path N]]` | The first `N` bytes, or the complete file when shorter; no truncation marker |
+
+Directive names are uppercase. Each directive must open and close on one
+template line; its expansion can span several lines. Use a simple single- or
+double-quoted path for spaces. Quotes only delimit a path: APR does not expand
+shell variables, wildcards, commands, or escape sequences. For an excerpt, `N`
+must be a positive decimal integer of at most nine digits. An excerpt that cuts
+through a UTF-8 character fails validation; choose a complete character boundary.
+
+Paths resolve from the project root. Absolute paths, `..` path segments and
+symlink escapes are refused; symlinks that resolve inside the project are allowed.
+Every directive requires a readable regular text file. Missing, unreadable,
+binary or invalid UTF-8 inputs fail before Oracle starts. `EXCERPT` bounds the
+amount of context included; APR does not silently trim an oversized inclusion.
+
+Expansion is a single pass over authored template text. Included contents are
+never interpreted as more directives. An unknown or malformed directive, a
+reserved `[[APR:` token left in the final prompt, or a directive used while the
+setting is disabled is a fatal error. Reserved directive tokens are checked
+inside code fences too; there is no literal-escape form. To discuss the syntax
+in a prompt, spell out the delimiter in words instead of including that token.
+Other placeholder checks run on the expanded prompt with the existing QC
+settings, so an included file cannot silently introduce an unfilled placeholder.
+Errors identify the template and directive line where possible.
+
+Preview the expanded instructions before sending the review:
+
+```bash
+apr lint 1 --json
+apr robot render 1 --compact
+apr run 1 --dry-run
+```
+
+Lint and robot render stay offline without probing Oracle. Human dry-run may
+query the installed Oracle's supported flags to display its command, without
+starting a review.
+
+Lint and robot render report whether directives are enabled. Robot render's
+`data.prompt` contains the complete expanded instructions and `data.prompt_hash`
+binds those bytes. Human, robot and queue execution use the same expansion and
+final quality checks. Real runs record `inputs.template_expansion` in the ledger:
+the enabled flag, directive count, and each directive's type, path, template line,
+source byte count, source SHA-256 and emitted byte count. These records describe
+the context used to build the retained prompt; they contain no file bodies.
+
+Exact replay preserves the already-expanded prompt. It does not reread the
+current supporting files or expand directives again, so changing or removing
+the original context after a run cannot change its saved prompt. Replay also
+reports `template_expansion`. Supporting context included through directives is
+part of the prompt, while the document manifest and optional acknowledgement
+continue to describe the selected `documents.*` attachments.
+
 ### Run Ledger Contract
 
 The ledger contract is version `1.0.0`. Its canonical path is
