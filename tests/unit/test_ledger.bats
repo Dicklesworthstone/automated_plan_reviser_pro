@@ -416,6 +416,18 @@ fi
 case "$APR_CLI_MODE" in
     busy) printf 'ERROR: busy: another review is active\n' >&2; exit 7 ;;
     missing) exit 0 ;;
+    retry_missing|retry_success|retry_partial)
+        if [[ "$count" -eq 1 ]]; then
+            for ((i=0;i<100;i++)); do printf 'A useful answer from the FAILED producer attempt.\n'; done > "$output"
+            printf 'Transport failed after writing this attempt answer.\n' >&2
+            exit 19
+        fi
+        [[ "$APR_CLI_MODE" != retry_missing ]] || exit 0
+        if [[ "$APR_CLI_MODE" == retry_partial ]]; then
+            printf 'The final attempt is incomplete.\n' > "$output"
+            exit 0
+        fi
+        ;;
     truncated|harvest_partial|harvest_success) printf 'Incomplete response.\n' > "$output"; exit 0 ;;
     slow)
         if [[ -n "${APR_CLI_RELEASE_FILE:-}" ]]; then
@@ -441,6 +453,70 @@ EOF
     export PATH="$TEST_DIR/oracle-bin:$PATH"
     export APR_CLI_COUNT="$TEST_DIR/cli-count" APR_CLI_MODE="${1:-success}"
     export APR_NO_NPX=1 APR_MAX_RETRIES=1 APR_INITIAL_BACKOFF=0 APR_RECOVERY_WAIT_SECS=0
+}
+
+@test "ledger integration: a successful retry without output cannot certify a failed attempt answer" {
+    runtime_cli_fixture retry_missing
+    export APR_MAX_RETRIES=2
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight
+    printf 'Exit %s\n%s\n' "$CAPTURED_STATUS" "$CAPTURED_STDERR"
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
+    [[ ! -e .apr/rounds/default/round_1.md ]]
+    jq -e '.state=="failed" and .outcome.ok==false and .outcome.oracle_exit_code==0 and .execution.attempts_count==2 and .execution.retries_count==1' .apr/rounds/default/round_1.meta.json
+    local retained
+    retained=(.apr/runs/default/round_1.*/attempt_1.*/output.md)
+    [[ ${#retained[@]} -eq 1 && -f "${retained[0]}" ]]
+    [[ $(wc -l < "${retained[0]}") -eq 100 ]]
+    grep -q 'FAILED producer attempt' "${retained[0]}"
+}
+
+@test "ledger integration: a complete retry publishes only its own answer and retains the failed attempt" {
+    runtime_cli_fixture retry_success
+    export APR_MAX_RETRIES=2
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight
+    printf 'Exit %s\n%s\n' "$CAPTURED_STATUS" "$CAPTURED_STDERR"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
+    jq -e '.state=="finished" and .execution.attempts_count==2 and .execution.retries_count==1' .apr/rounds/default/round_1.meta.json
+    grep -q 'complete deterministic useful review' .apr/rounds/default/round_1.md
+    ! grep -q 'FAILED producer attempt' .apr/rounds/default/round_1.md
+    local retained
+    retained=(.apr/runs/default/round_1.*/attempt_1.*/output.md)
+    [[ ${#retained[@]} -eq 1 && -f "${retained[0]}" ]]
+    [[ $(wc -l < "${retained[0]}") -eq 100 ]]
+    grep -q 'FAILED producer attempt' "${retained[0]}"
+}
+
+@test "ledger integration: a partial retry cannot replace the retained failed attempt evidence" {
+    runtime_cli_fixture retry_partial
+    export APR_MAX_RETRIES=2
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
+    [[ $(cat .apr/rounds/default/round_1.md) == 'The final attempt is incomplete.' ]]
+    jq -e '.state=="failed" and .outcome.ok==false and .execution.attempts_count==2' .apr/rounds/default/round_1.meta.json
+    local retained
+    retained=(.apr/runs/default/round_1.*/attempt_1.*/output.md)
+    [[ ${#retained[@]} -eq 1 && -f "${retained[0]}" ]]
+    [[ $(wc -l < "${retained[0]}") -eq 100 ]]
+    grep -q 'FAILED producer attempt' "${retained[0]}"
+}
+
+@test "ledger integration: failed attempt preservation stops before another producer starts" {
+    runtime_cli_fixture retry_success
+    export APR_MAX_RETRIES=2
+    cat > "$TEST_DIR/deny-output-retention.bash" <<'EOF'
+mv() {
+    if [[ "${1:-}" == */output.md ]]; then return 73; fi
+    command mv "$@"
+}
+EOF
+    capture_streams env BASH_ENV="$TEST_DIR/deny-output-retention.bash" bash "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    jq -e '.state=="failed" and .outcome.ok==false and .execution.attempts_count==1 and .execution.retries_count==0 and .oracle_failure_kind=="capture_error"' .apr/rounds/default/round_1.meta.json
+    grep -q 'FAILED producer attempt' .apr/runs/default/round_1.*/output.md
 }
 
 @test "ledger integration: foreground observes started inputs before one real producer and records success" {

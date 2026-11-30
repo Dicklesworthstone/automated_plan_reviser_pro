@@ -1410,6 +1410,28 @@ ORACLE_FAILURE_KIND="ok"
 ORACLE_EXIT_CODE=0
 
 # Preserve both live streams and the actual Oracle exit, independently of tee.
+# A producer retry must start with an absent answer sink. Otherwise an exit-0
+# retry that writes nothing can certify bytes left by a failed earlier attempt.
+# Move the earlier inode into a private directory so its bytes remain available
+# for diagnosis and an open writer cannot modify the next attempt's answer.
+apr_preserve_retry_output() {
+    local retained
+    [[ "${APR_RUN_ACTIVE:-false}" == true && -n "${APR_RUN_OUTPUT:-}" ]] || return 0
+    [[ -e "$APR_RUN_OUTPUT" || -L "$APR_RUN_OUTPUT" ]] || return 0
+    if [[ "$APR_ATTEMPTS_COUNT" -eq 0 || ! -f "$APR_RUN_OUTPUT" || -L "$APR_RUN_OUTPUT" ]]; then
+        print_error "Oracle answer sink is unexpectedly occupied; refusing another producer"
+        return 1
+    fi
+    retained=$(umask 077; mktemp -d "$APR_LEDGER_DIR/attempt_${APR_ATTEMPTS_COUNT}.XXXXXX") || {
+        print_error "Cannot retain the previous Oracle attempt; refusing another producer"
+        return 1
+    }
+    if ! mv "$APR_RUN_OUTPUT" "$retained/output.md"; then
+        print_error "Cannot retain the previous Oracle answer; refusing another producer"
+        return 1
+    fi
+}
+
 run_oracle_once() {
     local stderr_file capture_template="${TMPDIR:-/tmp}/apr-oracle-stderr.XXXXXX"
     if [[ "${APR_RUN_ACTIVE:-false}" == true && -n "${APR_LEDGER_DIR:-}" ]]; then
@@ -1421,6 +1443,7 @@ run_oracle_once() {
         print_error "Cannot capture Oracle diagnostics; Oracle was not started"
         return 1
     fi
+    apr_preserve_retry_output || return 1
 
     local pipeline_status=()
     # A fresh snapshot for EVERY producer attempt excludes earlier retries,
