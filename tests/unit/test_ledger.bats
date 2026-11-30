@@ -297,20 +297,31 @@ count=0
 [[ ! -f "$APR_TEST_COUNT" ]] || count=$(cat "$APR_TEST_COUNT")
 count=$((count+1)); printf '%s\n' "$count" > "$APR_TEST_COUNT"
 [[ "$count" -ne 1 ]] || { printf 'ERROR: busy: another review is active\n' >&2; exit 7; }
+cp .apr/rounds/default/round_1.meta.json "$APR_TEST_LAUNCH_RECORD" || exit 1
 sleep 2
 for ((i=0; i<100; i++)); do printf 'A complete useful local review response.\n'; done > "$1"
 EOF
     chmod +x "$TEST_DIR/busy-producer"
     export APR_TEST_COUNT="$TEST_DIR/busy-count"
+    export APR_TEST_LAUNCH_RECORD="$TEST_DIR/busy-second-launch.json"
     ORACLE_CMD=("$TEST_DIR/busy-producer")
     MAX_RETRY_ATTEMPTS=1; INITIAL_BACKOFF=0; ORACLE_BUSY_WAIT_SECONDS=6
     ORACLE_BUSY_MIN_SLEEP=1; ORACLE_BUSY_MAX_SLEEP=1
     [[ "${ORACLE_CMD[0]}" == "$TEST_DIR/busy-producer" && "$MAX_RETRY_ATTEMPTS" -eq 1 && "$INITIAL_BACKOFF" -eq 0 && "$ORACLE_BUSY_WAIT_SECONDS" -eq 6 && "$ORACLE_BUSY_MIN_SLEEP" -eq 1 && "$ORACLE_BUSY_MAX_SLEEP" -eq 1 ]]
+    APR_RUN_ACTIVE=true
     run_oracle_with_retry .apr/rounds/default/round_1.md
     ledger_write_finish_success .apr/rounds/default/round_1.md
     ledger_validate < "$APR_LEDGER_FILE"
     [[ $(cat "$APR_TEST_COUNT") -eq 2 ]]
-    jq -e '.execution.attempts_count==2 and .execution.retries_count==0 and .execution.busy_wait_count==1 and .execution.busy_wait_total_ms>=1000 and .execution.busy_wait_total_ms<2000 and .execution.retry_reasons==[]' "$APR_LEDGER_FILE"
+    # Scheduler/probe overhead can make the real one-second wait longer. The
+    # launch checkpoint must retain that wait, while the producer's two seconds
+    # of useful work must not increase any final waiting or retry counters.
+    jq -e --slurpfile launch "$APR_TEST_LAUNCH_RECORD" '
+        $launch[0].state=="started" and $launch[0].execution_checkpoint.phase=="before_producer" and
+        .execution==$launch[0].execution and .execution.attempts_count==2 and
+        .execution.retries_count==0 and .execution.busy_wait_count==1 and
+        .execution.busy_wait_total_ms>=1000 and .execution.retry_reasons==[]
+    ' "$APR_LEDGER_FILE"
 }
 
 @test "ledger writer: incomplete output cannot publish successful terminal state" {

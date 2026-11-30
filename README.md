@@ -1434,6 +1434,43 @@ named answer. It does not bypass active run ownership or local validation.
 `--resume` and `--force` are mutually exclusive. Queue reuse follows the same
 completed-result verification as direct resume.
 
+#### Recovering an orphaned review
+
+If the local APR worker stopped after submitting a review, use its retained run
+reference to recover the original completed Oracle session:
+
+```bash
+apr recover run:default:round_5.ABC123
+apr recover run:default:round_5.ABC123 --json
+apr robot recover run:default:round_5.ABC123 --compact
+apr queue run --once                    # Reconcile a queue entry held by that run
+```
+
+Use the actual reference from the run/resume response. Recovery requires the
+round lock, a dead recorded worker, the current matching run ledger, intact saved
+inputs, and one verified Oracle session bound to that run's private output.
+Restore the original `ORACLE_REMOTE_HOST` for a remote review (the recorded
+selected host if the review used a pool). Recovery does not select another pool
+host. Oracle harvest uses the session's saved browser connection and conversation;
+that connection must be reachable from the recovering machine. APR harvests that
+session without submitting another review or rebuilding inputs from today's files.
+Live ownership, uncertain session identity, changed evidence, conflicting output,
+and incomplete harvests leave the run unresolved with its existing files retained.
+
+A successful recovery publishes the answer and terminal ledger for the same run
+ID, allowing resume and queue restart to reuse it normally. Forced reruns retain
+the prior public answer and publish their distinct result. Verified capture
+evidence is retained before publication, so an interrupted recovery can finish
+offline; repeating a completed recovery also verifies and returns the retained
+result without contacting Oracle.
+
+Execution counters come from the last durable launch checkpoint. Older runs
+without those checkpoints are explicitly marked `legacy_record`, so their counts
+may be incomplete. Recovery preserves an observed native producer exit, such as a
+client-disconnect failure; an unobserved exit remains `null`. The harvest's
+successful exit is recorded separately under `recovery`.
+These checks establish local input/session/output identity, not review quality.
+
 ### Persistent Queue and Local Lint
 
 ```bash

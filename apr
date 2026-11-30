@@ -1611,6 +1611,14 @@ run_oracle_once() {
         oracle_session_snapshot "$APR_LEDGER_DIR/oracle-session-start" || return 1
     fi
     APR_ATTEMPTS_COUNT=$((${APR_ATTEMPTS_COUNT:-0} + 1))
+    # Persist launch intent before the provider can outlive this worker. The
+    # checkpoint is not proof that Oracle accepted a review; orphan recovery
+    # still requires the exact session and a confirmed completed harvest.
+    if ! ledger_checkpoint_execution; then
+        APR_ATTEMPTS_COUNT=$((APR_ATTEMPTS_COUNT - 1))
+        print_error "Cannot retain producer launch counters; Oracle was not started"
+        return 1
+    fi
     if [[ -n "${APR_LAUNCH_READY_FILE:-}" ]]; then
         printf '%s\n' "$APR_ATTEMPTS_COUNT" > "$APR_LAUNCH_READY_FILE" 2>/dev/null || true
     fi
@@ -1647,7 +1655,7 @@ run_oracle_with_retry() {
     local exit_code=0
     local busy_started=-1 busy_elapsed=0 busy_count=0
     local busy_delay="$ORACLE_BUSY_MIN_SLEEP" remaining=0 probe_seconds=0 wait_segment=0 ordinary_retry=false
-    local attempts_before=0 retry_reason=""
+    local attempts_before=0 retry_reason="" retries_before=0 reasons_before='[]'
 
     ledger_reset_execution
 
@@ -1667,11 +1675,17 @@ run_oracle_with_retry() {
         # Classification belongs to this attempt, never to an accumulated log.
         attempts_before=$APR_ATTEMPTS_COUNT
         retry_reason=$ORACLE_FAILURE_KIND
-        exit_code=0
-        run_oracle_once "$@" || exit_code=$?
-        if [[ "$ordinary_retry" == true ]] && ((APR_ATTEMPTS_COUNT > attempts_before)); then
+        retries_before=$APR_RETRIES_COUNT
+        reasons_before=$APR_RETRY_REASONS
+        if [[ "$ordinary_retry" == true ]]; then
             APR_RETRIES_COUNT=$((APR_RETRIES_COUNT + 1))
             APR_RETRY_REASONS=$(jq -nc --argjson reasons "$APR_RETRY_REASONS" --arg reason "$retry_reason" '$reasons+[$reason]') || return "$EXIT_CONFIG_ERROR"
+        fi
+        exit_code=0
+        run_oracle_once "$@" || exit_code=$?
+        if ((APR_ATTEMPTS_COUNT == attempts_before)); then
+            APR_RETRIES_COUNT=$retries_before
+            APR_RETRY_REASONS=$reasons_before
         fi
         ordinary_retry=false
 
@@ -4416,6 +4430,24 @@ ledger_reset_execution() {
     ORACLE_EXIT_CODE=0
     ORACLE_FAILURE_KIND=ok
     ORACLE_RETRY_SESSION=''
+}
+
+# A crash after submission must not erase already-observed launch/retry/wait
+# counters. These are the counters at the last launch boundary, not a claim
+# about an unobserved native producer exit or later wait time.
+ledger_checkpoint_execution() {
+    [[ "${APR_RUN_ACTIVE:-false}" == true && -n "${APR_LEDGER_RECORD:-}" ]] || return 0
+    local candidate
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-execution.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson attempts "$APR_ATTEMPTS_COUNT" --argjson retries "$APR_RETRIES_COUNT" \
+        --argjson busy "$APR_BUSY_WAIT_COUNT" --argjson busy_ms "$APR_BUSY_WAIT_TOTAL_MS" \
+        --argjson reasons "$APR_RETRY_REASONS" --arg stamp "$(iso_timestamp)" '
+        .execution={attempts_count:$attempts,retries_count:$retries,busy_wait_count:$busy,
+            busy_wait_total_ms:$busy_ms,retry_reasons:$reasons} |
+        .execution_checkpoint={schema_version:"1.0.0",phase:"before_producer",at:$stamp}
+    ' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
 }
 
 # The candidate remains immutable after publication. A hard-link alias is
@@ -7186,6 +7218,313 @@ show_status() {
     print_info "Showing sessions from last ${STATUS_HOURS}h"
     echo "" >&2
     "${ORACLE_CMD[@]}" status --hours "$STATUS_HOURS"
+}
+
+# Verify the retained capture without consulting Oracle. This also makes a
+# crash during recovery publication restartable without another harvest.
+apr_orphan_recovery_evidence() {
+    local record="$1" directory="$2" attempt session file expected metadata
+    attempt=$(jq -er '.recovery.attempt_path | select(type=="string")' "$record") || return "$EXIT_CONFIG_ERROR"
+    [[ "$attempt" == "$directory"/orphan-recovery.* && "${attempt#"$directory"/}" != */* &&
+        -d "$attempt" && ! -L "$attempt" ]] || return "$EXIT_CONFIG_ERROR"
+    jq -e --arg attempt "$attempt" '
+        .recovery.mode=="orphan" and .recovery.status=="recovered" and
+        .recovery.output_path==($attempt+"/output.md") and .recovery.oracle_exit_code==0 and
+        (.recovery.producer_exit_unobserved|type=="boolean") and
+        (.recovery.session_id|type=="string" and test("^[a-zA-Z0-9][a-zA-Z0-9_-]*$"))
+    ' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    for file in source.meta.json session.before.json oracle.stdout.log output.md; do
+        [[ -f "$attempt/$file" && -r "$attempt/$file" && ! -L "$attempt/$file" ]] || return "$EXIT_CONFIG_ERROR"
+    done
+    [[ -f "$directory/oracle-session-start" && ! -L "$directory/oracle-session-start" ]] || return "$EXIT_CONFIG_ERROR"
+    expected=$(jq -er .recovery.source_record_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+    [[ $(document_sha256_stdin < "$attempt/source.meta.json") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    expected=$(jq -er .recovery.creation_evidence_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+    [[ $(document_sha256_stdin < "$directory/oracle-session-start") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    expected=$(jq -er .recovery.session_evidence_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+    [[ $(document_sha256_stdin < "$attempt/session.before.json") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    expected=$(jq -er .recovery.harvest_transcript_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+    [[ $(document_sha256_stdin < "$attempt/oracle.stdout.log") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    ledger_validate < "$attempt/source.meta.json" || return "$EXIT_CONFIG_ERROR"
+    jq -se --slurpfile current "$record" '
+        length==1 and (.[0] | .state=="started" and .run_id==$current[0].run_id and
+            .workflow==$current[0].workflow and .round==$current[0].round and
+            .inputs==$current[0].inputs and .config==$current[0].config and
+            .invocation==$current[0].invocation and .replay==$current[0].replay and
+            .execution==$current[0].execution and
+            .outcome.oracle_exit_code==$current[0].outcome.oracle_exit_code and
+            $current[0].recovery.producer_exit_unobserved==(.outcome.oracle_exit_code==null))
+    ' "$attempt/source.meta.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    session=$(jq -r .recovery.session_id "$record") || return "$EXIT_CONFIG_ERROR"
+    jq -se --arg session "$session" --arg output "$directory/output.md" '
+        length==1 and (.[0] | .id==$session and .writeOutputPath==$output and
+            (.conversation_id|type=="string" and length>0))
+    ' "$attempt/session.before.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    recovery_harvest_confirmed "$attempt/oracle.stdout.log" "$session" || return "$EXIT_CONFIG_ERROR"
+    validate_output_file "$attempt/output.md" || return "$EXIT_CONFIG_ERROR"
+    metadata=$(document_file_metadata "$attempt/output.md" readme required) || return "$EXIT_CONFIG_ERROR"
+    jq -e --argjson metadata "$metadata" '
+        .recovery.output_sha256==$metadata.sha256 and .recovery.output_bytes==$metadata.bytes
+    ' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+}
+
+apr_recovered_run_data() {
+    local record="$1" canonical="$2" private="$3" reused="$4"
+    jq -c --arg canonical "$canonical" --arg private "$private" --argjson reused "$reused" '
+        {workflow,round,run_id,status:"completed",recovered:(.recovery.mode=="orphan"),reused:$reused,
+         output_file:.outcome.output_path,ledger_path:$canonical,run_record_path:$private,
+         attach_target:("run:"+.workflow+":"+.run_id),session_id:(.recovery.session_id // null),
+         new_producer_attempts:0,execution,recovery:(.recovery // null)}
+    ' "$record"
+}
+
+# Successful publication and analytics are separate writes. Repeated recovery
+# can repair a missing index after a crash, using only the verified snapshots.
+# A forced rerun must never replace the canonical round's convergence entry.
+apr_recovery_restore_metrics() {
+    local APR_LEDGER_RECORD="$1" replay="$2" base_output="$3"
+    local APR_RUN_WORKFLOW APR_RUN_ROUND APR_RUN_OUTPUT_PATH metrics run_id component
+    local -a APR_REPLAY_FILE_ARGS=()
+    APR_RUN_OUTPUT_PATH=$(jq -r .outcome.output_path "$APR_LEDGER_RECORD") || return 1
+    [[ "$APR_RUN_OUTPUT_PATH" == "$base_output" ]] || return 0
+    APR_RUN_WORKFLOW=$(jq -r .workflow "$APR_LEDGER_RECORD") || return 1
+    APR_RUN_ROUND=$(jq -r .round "$APR_LEDGER_RECORD") || return 1
+    run_id=$(jq -r .run_id "$APR_LEDGER_RECORD") || return 1
+    metrics=$(metrics_file_path "$APR_RUN_WORKFLOW") || return 1
+    if [[ -f "$metrics" && ! -L "$metrics" ]] && jq -e --arg id "$run_id" --argjson round "$APR_RUN_ROUND" \
+        'any(.rounds[]?; .round==$round and .run_id==$id)' "$metrics" >/dev/null; then
+        return 0
+    fi
+    while IFS= read -r component; do
+        APR_REPLAY_FILE_ARGS+=(--file "$component")
+    done < <(jq -r '.files[].snapshot_path' <<< "$replay")
+    record_completed_round_metrics
+}
+
+# Recover only the current orphaned run. The round lock and byte-for-byte CAS
+# keep live peers authoritative; saved inputs and the bound conversation keep
+# this operation independent of today's documents, templates and model choices.
+apr_recover_orphan() (
+    trap - EXIT INT TERM
+    local reference="$1" workflow run_id round directory component canonical private snapshot record replay
+    local owner state output base_output source marker marker_hash session metadata evidence after attempt candidate
+    local result=0 capture output_metadata source_hash transcript_hash evidence_hash remote counters_source
+    [[ "$reference" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_USAGE_ERROR"
+    reference="${reference#run:}"; workflow="${reference%%:*}"; run_id="${reference#*:}"
+    round="${run_id#round_}"; round="${round%%.*}"
+    umask 077
+    directory="$CONFIG_DIR/runs/$workflow/$run_id"
+    for component in "$CONFIG_DIR" "$CONFIG_DIR/runs" "$CONFIG_DIR/runs/$workflow" "$directory" \
+        "$CONFIG_DIR/rounds" "$CONFIG_DIR/rounds/$workflow"; do
+        [[ -d "$component" && ! -L "$component" ]] || return "$EXIT_CONFIG_ERROR"
+    done
+    component="$CONFIG_DIR/.locks/${workflow}_round_${round}.lock"
+    [[ ! -L "$CONFIG_DIR/.locks" && ! -L "$component" && ( ! -e "$component" || -f "$component" ) ]] || return "$EXIT_CONFIG_ERROR"
+    acquire_lock "$workflow" "$round" || return $?
+    directory=$(cd "$directory" && pwd -P) || return "$EXIT_CONFIG_ERROR"
+    canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    private="$directory/terminal.meta.json"
+    [[ -f "$canonical" && -r "$canonical" && ! -L "$canonical" && ! -L "${canonical}.lock" &&
+        ( ! -e "${canonical}.lock" || -f "${canonical}.lock" ) ]] || return "$EXIT_CONFIG_ERROR"
+    snapshot=$(mktemp "$directory/orphan-source.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    cat "$canonical" > "$snapshot" && chmod 400 "$snapshot" || return "$EXIT_CONFIG_ERROR"
+    ledger_validate < "$snapshot" || return "$EXIT_CONFIG_ERROR"
+    jq -e --arg workflow "$workflow" --arg id "$run_id" --argjson round "$round" '
+        .workflow==$workflow and .run_id==$id and .round==$round and .inputs.status=="complete" and
+        (.state|IN("started","finished"))
+    ' "$snapshot" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    cmp -s "$canonical" "$snapshot" || return "$EXIT_BUSY_ERROR"
+    replay=$(apr_replay_data "$snapshot") || return "$EXIT_CONFIG_ERROR"
+    record=$(cat "$snapshot") || return "$EXIT_CONFIG_ERROR"
+    state=$(jq -r .state <<< "$record")
+    base_output=$(jq -er --arg round "$round" '
+        .resolved_config.output_dir | select(type=="string" and length>0) | .+"/round_"+$round+".md"
+    ' <<< "$replay") || return "$EXIT_CONFIG_ERROR"
+    output="$base_output"
+    if [[ -e "$directory/prior.output.md" || -L "$directory/prior.output.md" ]]; then
+        [[ -f "$directory/prior.output.md" && ! -L "$directory/prior.output.md" ]] || return "$EXIT_CONFIG_ERROR"
+        output="${base_output%.md}.${run_id}.md"
+    fi
+    jq -e --arg output "$output" --arg base "$base_output" --argjson replay "$replay" '
+        (.outcome.output_path==$output or (.state=="started" and .outcome.output_path==$base)) and
+        .invocation.model==$replay.resolved_config.model and
+        (.invocation.thinking_time // "")==$replay.resolved_config.thinking_time
+    ' <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+
+    if [[ "$state" == finished ]]; then
+        if [[ ! -e "$private" && ! -L "$private" ]]; then
+            apr_reconcile_terminal_record "$workflow" "$round" "$run_id" || return "$EXIT_CONFIG_ERROR"
+        fi
+        [[ -f "$private" && ! -L "$private" && -f "$output" && ! -L "$output" ]] || return "$EXIT_CONFIG_ERROR"
+        cmp -s "$canonical" "$snapshot" && cmp -s "$private" "$snapshot" || return "$EXIT_CONFIG_ERROR"
+        validate_output_file "$output" || return "$EXIT_CONFIG_ERROR"
+        output_metadata=$(document_file_metadata "$output" readme required) || return "$EXIT_CONFIG_ERROR"
+        jq -e --argjson observed "$output_metadata" '
+            .output_observation.sha256==$observed.sha256 and .output_observation.bytes==$observed.bytes
+        ' "$snapshot" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        if jq -e '.recovery.mode=="orphan"' "$snapshot" >/dev/null; then
+            apr_orphan_recovery_evidence "$snapshot" "$directory" || return $?
+        fi
+        apr_recovery_restore_metrics "$snapshot" "$replay" "$base_output" ||
+            print_warning "Recovered review is complete; analytics could not be restored from its ledger"
+        apr_recovered_run_data "$snapshot" "$canonical" "$private" true
+        return 0
+    fi
+
+    # A PID is only negative evidence. Require both a dead recorded owner and
+    # the actual kernel lock; an inherited descriptor keeps a useful child safe.
+    owner=$(jq -r '.owner_pid // empty' <<< "$record")
+    [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)) || return "$EXIT_CONFIG_ERROR"
+    if kill -0 "$owner" 2>/dev/null; then
+        print_error "The recorded worker is still alive; wait for it before recovering this run"
+        return "$EXIT_BUSY_ERROR"
+    fi
+    [[ ! -e "$private" && ! -L "$private" ]] || return "$EXIT_CONFIG_ERROR"
+    [[ ! -L "$output" && ( ! -e "$output" || -f "$output" ) ]] || return "$EXIT_BUSY_ERROR"
+    # Initialize the normal writer with this exact retained generation. No
+    # execution cleanup trap may turn an unsuccessful inspection into failure.
+    APR_LEDGER_FILE="$canonical"; APR_LEDGER_RECORD="$snapshot"
+    APR_LEDGER_DIR="$directory"; APR_LEDGER_RUN_ID="$run_id"
+    APR_RUN_WORKFLOW="$workflow"; APR_RUN_ROUND="$round"
+    APR_RUN_OUTPUT="$directory/output.md"; APR_RUN_OUTPUT_PATH="$output"; APR_RUN_PRIOR_OUTPUT=''
+    APR_RUN_ACTIVE=false
+
+    if jq -e '.recovery.mode=="orphan"' "$snapshot" >/dev/null; then
+        # A prior recovery may have died after retaining a verified capture.
+        # Validate its receipt and continue offline instead of asking again.
+        apr_orphan_recovery_evidence "$snapshot" "$directory" || return $?
+        source=$(jq -r .recovery.output_path "$snapshot")
+    else
+        if [[ -e "$output" ]] && { [[ ! -f "$APR_RUN_OUTPUT" || -L "$APR_RUN_OUTPUT" ]] || ! cmp -s "$output" "$APR_RUN_OUTPUT"; }; then
+            print_error "The round output conflicts with this producer; retained it without harvesting"
+            return "$EXIT_BUSY_ERROR"
+        fi
+        marker="$directory/oracle-session-start"
+        [[ -f "$marker" && -r "$marker" && ! -L "$marker" ]] || return "$EXIT_CONFIG_ERROR"
+        marker_hash=$(document_sha256_stdin < "$marker") || return "$EXIT_CONFIG_ERROR"
+        session=$(resolve_oracle_session_id "$APR_RUN_OUTPUT" "$marker") || return "$EXIT_CONFIG_ERROR"
+        [[ "$session" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || {
+            print_error "No unique Oracle session is bound to this orphaned run"
+            return "$EXIT_CONFIG_ERROR"
+        }
+        metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$session/meta.json"
+        evidence=$(recovery_session_evidence "$metadata" "$session" "$APR_RUN_OUTPUT") || return "$EXIT_CONFIG_ERROR"
+        remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
+        [[ "$remote" == "$(jq -r '.invocation.remote_host // ""' "$snapshot")" ]] || {
+            print_error "Restore this run's original ORACLE_REMOTE_HOST before harvesting its session"
+            return "$EXIT_CONFIG_ERROR"
+        }
+        check_oracle || return "$EXIT_DEPENDENCY_ERROR"
+        attempt=$(mktemp -d "$directory/orphan-recovery.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+        cp "$snapshot" "$attempt/source.meta.json" || return "$EXIT_CONFIG_ERROR"
+        printf '%s\n' "$evidence" > "$attempt/session.before.json" || return "$EXIT_CONFIG_ERROR"
+        print_info "Harvesting verified session $session for $workflow round $round; no new review is launched"
+        "${ORACLE_CMD[@]}" session "$session" --harvest --write-output "$attempt/harvest.md" \
+            > "$attempt/oracle.stdout.log" 2> "$attempt/oracle.stderr.log" || result=$?
+        if [[ "$result" -ne 0 ]]; then
+            print_error "Oracle harvest failed (exit $result); diagnostics retained in $attempt"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        recovery_harvest_confirmed "$attempt/oracle.stdout.log" "$session" || {
+            print_error "Oracle did not confirm a completed, identity-matched harvest; the run remains unresolved"
+            return "$EXIT_CONFIG_ERROR"
+        }
+        [[ -f "$attempt/harvest.md" && ! -L "$attempt/harvest.md" && ! -L "$marker" &&
+            $(document_sha256_stdin < "$marker") == "$marker_hash" ]] || return "$EXIT_CONFIG_ERROR"
+        cmp -s "$canonical" "$snapshot" || return "$EXIT_BUSY_ERROR"
+        [[ $(resolve_oracle_session_id "$APR_RUN_OUTPUT" "$marker") == "$session" ]] || return "$EXIT_CONFIG_ERROR"
+        after=$(recovery_session_evidence "$metadata" "$session" "$APR_RUN_OUTPUT") || return "$EXIT_CONFIG_ERROR"
+        [[ "$after" == "$evidence" ]] || return "$EXIT_CONFIG_ERROR"
+        apr_replay_data "$snapshot" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        cp "$attempt/harvest.md" "$attempt/output.md" || return "$EXIT_CONFIG_ERROR"
+        source="$attempt/output.md"
+        validate_output_file "$source" || return "$EXIT_CONFIG_ERROR"
+        output_metadata=$(document_file_metadata "$source" readme required) || return "$EXIT_CONFIG_ERROR"
+        if [[ -e "$output" ]] && ! cmp -s "$source" "$output"; then
+            print_error "Recovered bytes conflict with the existing round output; both are retained"
+            return "$EXIT_BUSY_ERROR"
+        fi
+        source_hash=$(document_sha256_stdin < "$snapshot") || return "$EXIT_CONFIG_ERROR"
+        transcript_hash=$(document_sha256_stdin < "$attempt/oracle.stdout.log") || return "$EXIT_CONFIG_ERROR"
+        evidence_hash=$(document_sha256_stdin < "$attempt/session.before.json") || return "$EXIT_CONFIG_ERROR"
+        counters_source=legacy_record
+        if jq -e '.execution_checkpoint.schema_version=="1.0.0" and .execution_checkpoint.phase=="before_producer"' "$snapshot" >/dev/null; then
+            counters_source=launch_checkpoint
+        fi
+        capture=$(jq -nc --arg session "$session" --arg attempt "$attempt" --arg source "$source_hash" \
+            --arg marker "$marker_hash" --arg transcript "$transcript_hash" --arg evidence "$evidence_hash" \
+            --arg counters "$counters_source" --argjson output "$output_metadata" \
+            --argjson native "$(jq -c .outcome.oracle_exit_code "$snapshot")" '
+            {status:"recovered",mode:"orphan",session_id:$session,attempt_path:$attempt,
+             output_path:($attempt+"/output.md"),output_sha256:$output.sha256,output_bytes:$output.bytes,
+             oracle_exit_code:0,producer_exit_unobserved:($native==null),execution_counters_source:$counters,
+             source_record_sha256:$source,creation_evidence_sha256:$marker,
+             session_evidence_sha256:$evidence,harvest_transcript_sha256:$transcript}') || return "$EXIT_CONFIG_ERROR"
+        chmod 400 "$source" "$attempt/source.meta.json" "$attempt/session.before.json" "$attempt/oracle.stdout.log" || return "$EXIT_CONFIG_ERROR"
+        candidate=$(mktemp "$directory/orphan-prepared.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+        jq -c --argjson capture "$capture" '.recovery=$capture' "$snapshot" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+        # Publish the verified capture before its public answer. If interrupted
+        # after either publication, the same operation can finish offline.
+        ledger_publish "$candidate" || return $?
+        APR_LEDGER_RECORD="$candidate"
+    fi
+
+    apr_orphan_recovery_evidence "$APR_LEDGER_RECORD" "$directory" || return $?
+    cmp -s "$canonical" "$APR_LEDGER_RECORD" || return "$EXIT_BUSY_ERROR"
+    [[ ! -L "$output" && ! -L "${output%/*}" ]] || return "$EXIT_BUSY_ERROR"
+    APR_RUN_SELECTED_OUTPUT="$source"
+    if [[ -e "$output" ]]; then
+        [[ -f "$output" ]] && cmp -s "$source" "$output" || return "$EXIT_BUSY_ERROR"
+    else
+        mkdir -p "${output%/*}" || return "$EXIT_CONFIG_ERROR"
+        apr_run_publish_output 0 || return $?
+    fi
+    # Retain observed counters and any known native client exit. An interrupted
+    # worker may never have observed one; harvest zero belongs only to recovery.
+    APR_ATTEMPTS_COUNT=$(jq -r .execution.attempts_count "$APR_LEDGER_RECORD")
+    APR_RETRIES_COUNT=$(jq -r .execution.retries_count "$APR_LEDGER_RECORD")
+    APR_BUSY_WAIT_COUNT=$(jq -r .execution.busy_wait_count "$APR_LEDGER_RECORD")
+    APR_BUSY_WAIT_TOTAL_MS=$(jq -r .execution.busy_wait_total_ms "$APR_LEDGER_RECORD")
+    APR_RETRY_REASONS=$(jq -c .execution.retry_reasons "$APR_LEDGER_RECORD")
+    ORACLE_EXIT_CODE=$(jq -c .outcome.oracle_exit_code "$APR_LEDGER_RECORD")
+    ORACLE_FAILURE_KIND=''
+    ledger_write_finish_success "$output" || return $?
+    ln -n "$APR_LEDGER_RECORD" "$private" || return "$EXIT_CONFIG_ERROR"
+    [[ -f "$private" && ! -L "$private" && "$private" -ef "$APR_LEDGER_RECORD" ]] || return "$EXIT_CONFIG_ERROR"
+    apr_recovery_restore_metrics "$private" "$replay" "$base_output" ||
+        print_warning "Recovered review is complete; analytics can be backfilled from its ledger"
+    apr_recovered_run_data "$private" "$canonical" "$private" false
+)
+
+cmd_recover() {
+    local reference="${1:-}" result=0 data='{}' code=ok
+    if ! command -v jq >/dev/null 2>&1; then
+        print_error "Recovery requires jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    if [[ "$#" -ne 1 || "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true ||
+        "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
+        result=$EXIT_USAGE_ERROR
+    else
+        data=$(apr_recover_orphan "$reference") || result=$?
+    fi
+    if [[ "$result" -ne 0 ]]; then
+        case "$result" in
+            2) code=usage_error ;; 3) code=dependency_missing ;; 12) code=busy ;; *) code=validation_failed; result=$EXIT_CONFIG_ERROR ;;
+        esac
+        data=$(jq -nc --arg reference "$reference" '{kind:"recovery_unavailable",reference:$reference}')
+        if [[ "$ROBOT_MODE" == true ]]; then
+            robot_json false "$code" "$data" "Use recover run:<workflow>:<run_id> for an orphaned run with intact inputs and a verified completed session"
+        fi
+        print_error "Recovery refused; the existing run and outputs are retained"
+        apr_emit_error_code_tag "$code"
+        return "$result"
+    fi
+    if [[ "$ROBOT_MODE" == true ]]; then robot_json true ok "$data" "The retained run is complete; a held queue can now reconcile it"
+    elif [[ "${STATS_JSON:-false}" == true ]]; then printf '%s\n' "$data"
+    else
+        print_success "Recovered $reference without a new review"
+        print_info "Output: $(jq -r .output_file <<< "$data")"
+    fi
 }
 
 attach_session() {
@@ -10104,6 +10443,7 @@ robot_help() {
             render: "Preview exact Oracle prompt bytes, SHA-256 and selected document manifest offline (apr robot render <round>)",
             workflow: "Offline workflow explain, or migrate [-w NAME|--all] [--yes] for validated legacy-template migration",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
+            recover: "Recover an orphaned run from its verified completed session without a new review (recover run:<workflow>:<run_id>)",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
             queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
@@ -10293,6 +10633,9 @@ cmd_robot() {
         replay)
             cmd_replay "${robot_args[@]}"
             ;;
+        recover)
+            cmd_recover "${robot_args[@]}"
+            ;;
         queue)
             cmd_queue "${robot_args[@]}"
             ;;
@@ -10347,6 +10690,7 @@ show_help() {
         gum style --foreground 39 "  Core Workflow" >&2
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
+        echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
@@ -10470,6 +10814,7 @@ show_help() {
         echo -e "  ${CYAN}Core Workflow${NC}" >&2
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
+        echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
@@ -10598,7 +10943,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|robot|workflow) ;;
+            doctor|lint|queue|replay|recover|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -10903,6 +11248,9 @@ main() {
             ;;
         replay)
             cmd_replay "${positional_args[@]}"
+            ;;
+        recover)
+            cmd_recover "${positional_args[@]}"
             ;;
         queue)
             cmd_queue "${positional_args[@]}"
