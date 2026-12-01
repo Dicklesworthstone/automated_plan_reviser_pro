@@ -903,22 +903,24 @@ EOF
 }
 
 @test "ledger integration: real foreign file arriving during output copy is never overwritten" {
-    setup_test_workflow default
-    apr_run_begin default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
-    bind_runtime_ledger
-    for ((i=0;i<100;i++)); do printf 'A new complete useful answer.\n'; done > "$APR_RUN_OUTPUT"
-    export APR_FOREIGN_OUTPUT="$APR_RUN_OUTPUT_PATH"
-    cp() {
-        if [[ "$2" == */.apr-output.* ]]; then
-            bash -c 'printf "Useful peer bytes arriving after the initial path check.\n" > "$APR_FOREIGN_OUTPUT"'
-        fi
-        command cp "$@"
-    }
-    capture_streams apr_run_finish 0
-    [[ "$CAPTURED_STATUS" -eq 12 ]]
-    [[ $(cat "$APR_RUN_OUTPUT_PATH") == 'Useful peer bytes arriving after the initial path check.' ]]
-    validate_output_file "$APR_RUN_OUTPUT"
-    jq -e '.state=="failed" and .outcome.code=="busy" and .outcome.exit_code==12 and .outcome.oracle_exit_code==0' "$APR_LEDGER_FILE"
+    runtime_cli_fixture
+    export APR_FOREIGN_OUTPUT=.apr/rounds/default/round_1.md
+    cat > "$TEST_DIR/oracle-bin/cp" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${!#}" == */.apr-output.* ]]; then
+    printf 'Useful peer bytes arriving after the initial path check.\n' > "$APR_FOREIGN_OUTPUT"
+fi
+command -p cp "$@"
+EOF
+    chmod +x "$TEST_DIR/oracle-bin/cp"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_CLI_COUNT") == 1 ]]
+    [[ $(cat "$APR_FOREIGN_OUTPUT") == 'Useful peer bytes arriving after the initial path check.' ]]
+    local ledger=.apr/rounds/default/round_1.meta.json run_id
+    run_id=$(jq -er .run_id "$ledger")
+    validate_output_file ".apr/runs/default/$run_id/output.md"
+    jq -e '.state=="failed" and .outcome.code=="busy" and .outcome.exit_code==12 and
+        .outcome.oracle_exit_code==0 and .execution.attempts_count==1' "$ledger"
 }
 
 @test "ledger integration: missing Oracle records actual dependency failure in human and robot paths" {

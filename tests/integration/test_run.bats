@@ -93,14 +93,6 @@ setup_flaky_oracle() {
 
     cat > "$bin_dir/oracle" << 'EOF'
 #!/usr/bin/env bash
-count_file="${TEST_DIR:-/tmp}/oracle_call_count"
-count=0
-if [[ -f "$count_file" ]]; then
-    count=$(cat "$count_file" 2>/dev/null || echo "0")
-fi
-count=$((count + 1))
-echo "$count" > "$count_file"
-
 echo "Flaky Oracle args: $*" >&2
 
 if [[ "${1:-}" == "--version" ]]; then
@@ -112,11 +104,6 @@ if [[ "${1:-}" == "--help" ]]; then
     echo "Usage: oracle [options]"
     echo "  --notify"
     exit 0
-fi
-
-if [[ "${ORACLE_FAIL_UNTIL:-0}" -ge "$count" ]]; then
-    echo "Simulated failure $count" >&2
-    exit 1
 fi
 
 if [[ "$*" == *"--render"* ]]; then
@@ -147,6 +134,11 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 if [[ -n "$out" ]]; then
+    printf 'producer\n' >> "$TEST_DIR/flaky-producers"
+    if [[ $(wc -l < "$TEST_DIR/flaky-producers") -eq 1 ]]; then
+        echo "Transient connection reset" >&2
+        exit 1
+    fi
     for i in $(seq 1 80); do echo "Line $i of the complete review answer from the flaky mock Oracle."; done > "$out"
 fi
 exit 0
@@ -454,8 +446,12 @@ case "${1:-}" in
             slug="${SESSION_ORACLE_NORMALIZED_SLUG:-$slug}"
             id="$slug" n=2
             while ! mkdir "$sessions/$id" 2>/dev/null; do id="$slug-$n"; n=$((n + 1)); done
+            state="${SESSION_ORACLE_STATE:-completed}"
+            if [[ "$id" == "$slug" && -n "${SESSION_ORACLE_FIRST_STATE:-}" ]]; then
+                state="$SESSION_ORACLE_FIRST_STATE"
+            fi
             jq -nc --arg id "$id" --arg out "${SESSION_ORACLE_UNBOUND:-$out}" --arg created "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-                --arg status "${SESSION_ORACLE_STATE:-completed}" \
+                --arg status "$state" \
                 '{id:$id,createdAt:$created,status:$status,mode:"browser",options:{writeOutputPath:$out,slug:$id},
                   browser:{runtime:{conversationId:("conversation-"+$id)}}}' > "$sessions/$id/meta.json"
             echo "Reattach with: oracle session $id"
@@ -473,6 +469,13 @@ case "${1:-}" in
                 exit 7
             fi
             [[ -z "${SESSION_ORACLE_DELAY:-}" ]] || sleep "$SESSION_ORACLE_DELAY"
+            if [[ -n "${SESSION_ORACLE_RELEASE:-}" ]]; then
+                for i in {1..300}; do
+                    [[ -e "$SESSION_ORACLE_RELEASE" ]] && break
+                    sleep 0.1
+                done
+                [[ -e "$SESSION_ORACLE_RELEASE" ]] || exit 90
+            fi
         fi
         exit 0 ;;
 esac
@@ -644,12 +647,15 @@ EOF
 @test "run: retry recovery harvests the final actual session only (GH #9)" {
     setup_session_oracle
     export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
-    export SESSION_ORACLE_NORMALIZED_SLUG=apr-retry-round SESSION_ORACLE_RETRY=1
+    # A completed first session is held for recovery, even when the client
+    # exits nonzero. Exercise a retryable first failure and a completed retry.
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-retry-round SESSION_ORACLE_RETRY=1 SESSION_ORACLE_FIRST_STATE=error
     capture_streams "$APR_SCRIPT" run 1 --wait
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     grep -q 'session apr-retry-round-2 --harvest' "$TEST_DIR/session_oracle_calls"
-    ! grep -q 'session apr-retry-round --harvest' "$TEST_DIR/session_oracle_calls"
+    [[ $(grep -c '^Session Oracle args: session .* --harvest' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
     grep -q 'Harvested from session apr-retry-round-2' .apr/rounds/default/round_1.md
+    jq -e '.state=="finished" and .execution.attempts_count==2 and .execution.retries_count==1' .apr/rounds/default/round_1.meta.json
 }
 
 @test "retry: a disconnected running Oracle session blocks duplicate reviews and remains attachable" {
@@ -959,12 +965,7 @@ EOF
 @test "run: retries Oracle on transient failures (--wait)" {
     setup_flaky_oracle
 
-    # Export variables so they're available to the oracle subprocess
-    # Note: ORACLE_FAIL_UNTIL=3 because calls 1/2 are --version/--help during preflight.
-    export TEST_DIR APR_MAX_RETRIES=3 APR_INITIAL_BACKOFF=0 ORACLE_FAIL_UNTIL=3
-
-    # Clear any previous call count
-    rm -f "$TEST_DIR/oracle_call_count"
+    export TEST_DIR APR_MAX_RETRIES=3 APR_INITIAL_BACKOFF=0
 
     capture_streams "$APR_SCRIPT" run 1 --wait
 
@@ -974,6 +975,8 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     [[ "$CAPTURED_STDERR" == *"Attempt 1/3 failed"* ]]
     [[ "$CAPTURED_STDERR" == *"Retrying in 0s"* ]]
+    [[ $(wc -l < "$TEST_DIR/flaky-producers") -eq 2 ]]
+    jq -e '.state=="finished" and .outcome.ok and .execution.attempts_count==2 and .execution.retries_count==1' .apr/rounds/default/round_1.meta.json
 }
 
 @test "run: missing output and failed recovery exits 1 (fail-closed, feb69aa)" {
@@ -1125,18 +1128,23 @@ EOF
 }
 
 @test "run: rejects concurrent background run for same round" {
-    setup_mock_oracle
-    export MOCK_ORACLE_SLEEP=3
+    setup_session_oracle
+    export SESSION_ORACLE_RELEASE="$TEST_DIR/release-producer" SESSION_ORACLE_VALID_OUTPUT=1
 
     capture_streams "$APR_SCRIPT" run 1 -w default
     log_test_actual "first exit code" "$CAPTURED_STATUS"
     [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json run_id
+    run_id=$(jq -er .run_id "$ledger")
 
     capture_streams "$APR_SCRIPT" run 1 -w default
     log_test_actual "second exit code" "$CAPTURED_STATUS"
     log_test_actual "second stderr" "$CAPTURED_STDERR"
-    [[ "$CAPTURED_STATUS" -eq 4 ]]
-    [[ "$CAPTURED_STDERR" == *"already running"* ]]
+    : > "$SESSION_ORACLE_RELEASE"
+    [[ "$CAPTURED_STATUS" -eq 12 && "$CAPTURED_STDERR" == *"APR_ERROR_CODE=busy"* ]]
+    wait_for_recovery_terminal 1
+    jq -e --arg id "$run_id" '.run_id==$id and .state=="finished" and .execution.attempts_count==1' "$ledger"
+    [[ $(grep -c '^Session Oracle args: --engine' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
 }
 
 # =============================================================================
