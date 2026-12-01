@@ -127,6 +127,56 @@ EOF
     cmp "$TEST_DIR/stale-metrics.json" "$metrics_path"
 }
 
+@test "convergence: a failed requested acknowledgement breaks both sides of the comparison chain" {
+    setup_test_metrics default
+    local path=.apr/analytics/default/metrics.json
+    jq '.rounds=[range(1;4) | . as $n | {round:$n,output:{char_count:(1000/$n|floor)},
+        changes_from_previous:{diff_ratio:0,similarity_score:1,identical:true}}] |
+        .rounds[1].trust={ack_requested:true,ack:{ack_present:true,ack_complete:true,ack_matches_manifest:false}}' \
+        "$path" > "$TEST_DIR/observed.json"
+    cp "$TEST_DIR/observed.json" "$path"
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.convergence | .reason=="unverified_document_ack" and .unverified_round==2 and
+        .eligible_rounds==1 and .confidence==0 and (.detected|not) and .estimated_rounds_remaining==null' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --detailed
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"Convergence unavailable"* &&
+        "$CAPTURED_STDERR" != *"Consider stopping soon"* ]]
+    cmp "$path" "$TEST_DIR/observed.json"
+
+    # New eligible reviews can establish a fresh trend. The initial
+    # transition from the unverified predecessor must not enter its score.
+    jq '.rounds[2].changes_from_previous={diff_ratio:1,similarity_score:0} |
+        .rounds += [range(4;6)|. as $n|{round:$n,output:{char_count:(1000/$n|floor)},
+            changes_from_previous:{diff_ratio:0.05,similarity_score:0.95}}]' \
+        "$TEST_DIR/observed.json" > "$path"
+    capture_streams "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '(.rounds|length)==5 and .convergence.detected and .convergence.confidence==1' <<< "$CAPTURED_STDOUT"
+}
+
+@test "convergence: filtered exports derive confidence and changes from selected review evidence" {
+    setup_test_metrics default
+    local path=.apr/analytics/default/metrics.json
+    jq '.rounds=[range(1;6)|. as $n|{round:$n,timestamp:("2026-01-0"+($n|tostring)+"T00:00:00Z"),
+        output:{char_count:(1000/$n|floor)},changes_from_previous:{diff_ratio:0.05,similarity_score:0.95}}]' \
+        "$path" > "$TEST_DIR/full-metrics.json"
+    cp "$TEST_DIR/full-metrics.json" "$path"
+    capture_streams "$APR_SCRIPT" stats --export json --rounds 2-2
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '(.rounds|length)==1 and .rounds[0].changes_from_previous==null and
+        .convergence.reason=="insufficient_rounds" and .convergence.confidence==0' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --export json --rounds 1,3,5
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e 'all(.rounds[]; .changes_from_previous==null) and (.convergence.detected|not) and
+        .convergence.signals.similarity_trend==0 and .convergence.signals.change_velocity==0' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --export json --since 2026-01-03
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '[.rounds[].round]==[3,4,5] and .rounds[0].changes_from_previous==null and
+        .rounds[1].changes_from_previous.similarity_score==0.95 and .convergence.detected' <<< "$CAPTURED_STDOUT"
+    cmp "$path" "$TEST_DIR/full-metrics.json"
+}
+
 @test "apr stats: unreadable convergence observations cannot return empty successful JSON" {
     setup_test_metrics "default"
     local metrics_path="$TEST_PROJECT/.apr/analytics/default/metrics.json"

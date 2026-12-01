@@ -765,6 +765,13 @@ trusting an older cached conclusion. Reading human/robot statistics, dashboard
 data, or exports does not rewrite the metrics file. These measurements describe
 review text and remain a heuristic for deciding when another review is useful.
 
+If a review requests a document acknowledgement and the response omits it
+or reports different hashes, that round breaks the convergence trend. APR
+keeps the review in history and waits for three subsequent eligible reviews
+before estimating stability again. The JSON reason `unverified_document_ack`
+identifies the affected round and the number of eligible reviews since it.
+Workflows with acknowledgements disabled can use the ordinary text metrics.
+
 ### Backfill Historical Data
 
 If you've been running rounds before metrics collection was added, the `backfill` command generates metrics retroactively:
@@ -851,6 +858,11 @@ apr stats --export json --rounds 3-5
 # Export to file directly
 apr stats --export csv -o metrics.csv
 ```
+
+Round and date filters recalculate convergence on the selected reviews.
+An exported round has a change comparison only when its original predecessor
+also appears in the selection. A one-round export therefore cannot report
+convergence from later reviews.
 
 Example JSON export structure:
 

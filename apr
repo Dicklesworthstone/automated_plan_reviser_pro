@@ -7302,13 +7302,26 @@ calculate_convergence() {
 # without trusting an older cached score or reopening the metrics file.
 calculate_convergence_from_metrics() {
     local metrics_json="$1"
+    # A requested acknowledgement is a per-review trust check. A failed
+    # check breaks the chain: the next comparison still uses that review as
+    # its predecessor. Start a fresh series with the next confirmed answer.
+    # Five comparisons require at most six observations, including the base.
+    metrics_json=$(jq -c '
+        (.rounds | sort_by(.round) | .[-6:]) as $window |
+        ([range($window|length) | select($window[.] |
+            .trust.ack.ack_matches_manifest==false or
+            (.trust.ack_requested==true and .trust.ack.ack_matches_manifest!=true))]
+            | last // -1) as $broken |
+        {rounds:($window[$broken+1:] | map({output,changes_from_previous})),
+         unverified_round:(if $broken>=0 then $window[$broken].round else null end)}
+    ' <<< "$metrics_json") || return 1
     local round_count
     round_count=$(printf '%s' "$metrics_json" | jq -er '.rounds | length') || return 1
 
     if [[ "$round_count" -lt 3 ]]; then
         verbose "Insufficient rounds for convergence analysis (need >= 3)"
-        jq -nc '{
-            reason: "insufficient_rounds",
+        jq -c '{
+            reason: (if .unverified_round!=null then "unverified_document_ack" else "insufficient_rounds" end),
             detected: false,
             confidence: 0.0,
             estimated_rounds_remaining: null,
@@ -7317,7 +7330,7 @@ calculate_convergence_from_metrics() {
                 change_velocity: 0.0,
                 similarity_trend: 0.0
             }
-        }'
+        } + (if .unverified_round!=null then {unverified_round,eligible_rounds:(.rounds|length)} else {} end)' <<< "$metrics_json"
         return 0
     fi
 
@@ -9322,7 +9335,8 @@ format_changes() {
 
 show_ack_warnings() {
     local rounds
-    rounds=$(jq -r '[.rounds[] | select(.trust.ack.ack_matches_manifest == false) | (.round | tostring)] | join(", ")' <<< "$1") || return 1
+    rounds=$(jq -r '[.rounds[] | select(.trust.ack.ack_matches_manifest==false or
+        (.trust.ack_requested==true and .trust.ack.ack_matches_manifest!=true)) | (.round | tostring)] | join(", ")' <<< "$1") || return 1
     if [[ -n "$rounds" ]]; then
         print_warning "Missing or incorrect document acknowledgement in rounds: $rounds"
     fi
@@ -9534,6 +9548,10 @@ show_stats_full() {
         "○") confidence_msg="Approaching convergence. More rounds recommended." ;;
         *) confidence_msg="Significant changes still occurring." ;;
     esac
+    case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
+        unverified_document_ack) confidence_msg="Convergence unavailable. Check the document acknowledgement and collect three subsequent eligible reviews." ;;
+        insufficient_rounds) confidence_msg="Convergence unavailable until three review rounds have been recorded." ;;
+    esac
     print_info "$confidence_msg"
 }
 
@@ -9542,6 +9560,10 @@ metrics_filter_for_export() {
     local rounds_spec="${2:-}"
     local since="${3:-}"
     local filtered="$metrics"
+    if [[ -z "$rounds_spec" && -z "$since" ]]; then
+        printf '%s\n' "$metrics"
+        return 0
+    fi
 
     if [[ -n "$rounds_spec" ]]; then
         if [[ "$rounds_spec" =~ ^[0-9]+-[0-9]+$ ]]; then
@@ -9581,6 +9603,23 @@ metrics_filter_for_export() {
              else . end')
     fi
 
+    # changes_from_previous describes the actual predecessor, which might
+    # have been removed by either filter. Never attribute an excluded
+    # comparison to the preceding row in a non-contiguous selection.
+    filtered=$({
+        jq -c '[.rounds | sort_by(.round) | .[].round]' <<< "$metrics" || return 1
+        printf '%s\n' "$filtered"
+    } | jq -sc '
+        .[0] as $ids | .[1] |
+        (reduce range(1; $ids|length) as $i ({}; .[$ids[$i]|tostring]=$ids[$i-1])) as $previous |
+        (.rounds | INDEX(.round)) as $included |
+        .rounds |= map(if .changes_from_previous!=null and
+            ($included[$previous[.round|tostring]|tostring]==null)
+            then .changes_from_previous=null else . end)
+    ') || return 1
+    local convergence
+    convergence=$(calculate_convergence_from_metrics "$filtered") || return 1
+    filtered=$(jq -c --argjson convergence "$convergence" '.convergence=$convergence' <<< "$filtered") || return 1
     if jq -e '.execution!=null' <<< "$filtered" >/dev/null; then
         {
             printf '%s\n' "$filtered"
@@ -10070,6 +10109,10 @@ dashboard_render_convergence() {
     elif (( percent >= 50 )); then
         status="Approaching Convergence"
     fi
+    case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
+        unverified_document_ack) status="Insufficient reviews after an unverified document acknowledgement" ;;
+        insufficient_rounds) status="Insufficient review history" ;;
+    esac
 
     local remaining
     remaining=$(echo "$metrics" | jq -r '.convergence.estimated_rounds_remaining // ""' 2>/dev/null || echo "")
