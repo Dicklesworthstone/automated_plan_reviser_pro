@@ -5454,7 +5454,7 @@ APR_COMPOSER_REPORT=null
 
 apr_capture_replay_bundle() {
     local config="$1" manifest="$2" prompt="$3" expected="$4" root="$APR_LEDGER_DIR/inputs"
-    local captured field value resolved='{}' role source copy_source basename target row metadata documents='[]' prompt_metadata config_metadata bundle candidate
+    local captured field value resolved='{}' role source copy_source basename target row metadata documents='[]' prompt_metadata config_metadata bundle
     APR_REPLAY_BUNDLE='null'; APR_REPLAY_CONFIG_FILE=''; APR_REPLAY_SOURCE_CONFIG_HASH=''; APR_REPLAY_FILE_ARGS=()
     umask 077
     [[ ! -e "$root" && ! -L "$root" ]] || return "$EXIT_CONFIG_ERROR"
@@ -5543,12 +5543,9 @@ apr_capture_replay_bundle() {
         '{schema_version:"1.0.0",snapshot_path:"inputs/bundle.json",sha256:$hash}') || return "$EXIT_CONFIG_ERROR"
     chmod 400 "$captured" "$root/prompt.txt" "$root/bundle.json" "$APR_TEMPLATE_TRACE_FILE" || return "$EXIT_CONFIG_ERROR"
     APR_REPLAY_CONFIG_FILE="$captured"
-    # Keep the replay descriptor in the started ledger before a producer can
-    # launch. ledger_bind_inputs will bind the same saved prompt/config bytes.
-    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-bundle.XXXXXX") || return "$EXIT_CONFIG_ERROR"
-    jq -c --argjson bundle "$APR_REPLAY_BUNDLE" '.replay=$bundle' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
-    ledger_publish "$candidate" || return $?
-    APR_LEDGER_RECORD="$candidate"
+    # A rejected preview or unavailable remote still has a complete local
+    # snapshot. Bind it before either check, independently of producer intent.
+    ledger_bind_inputs "$manifest" "$prompt" "$resolved" || return $?
     if [[ "${APR_VERIFY_COMPOSER:-0}" == 1 ]]; then
         apr_verify_composer "$prompt" "$(jq -r .model <<< "$resolved")" || return $?
     fi
@@ -5967,9 +5964,8 @@ apr_prepare_remote_pool() {
 }
 
 ledger_bind_inputs() {
-    local manifest="$1" prompt="$2" readme="$3" spec="$4" implementation="$5" model="$6" thinking="$7"
-    shift 7
-    local config_path config_hash prompt_hash invocation candidate result=0 authority expansion=null size_policy=null
+    local manifest="$1" prompt="$2" resolved="$3"
+    local config_path config_hash prompt_hash candidate expansion=null size_policy=null
     [[ -n "$APR_LEDGER_RECORD" ]] || return "$EXIT_CONFIG_ERROR"
     config_path=$(jq -r '.config.path // empty' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
     [[ -z "$APR_REPLAY_CONFIG_FILE" ]] || config_path="$APR_REPLAY_CONFIG_FILE"
@@ -5977,8 +5973,6 @@ ledger_bind_inputs() {
     config_hash=$(document_sha256_stdin < "$config_path") || return "$EXIT_CONFIG_ERROR"
     [[ -z "$APR_REPLAY_SOURCE_CONFIG_HASH" ]] || config_hash="$APR_REPLAY_SOURCE_CONFIG_HASH"
     prompt_hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
-    invocation=$(ledger_redact_args "$@") || return "$EXIT_CONFIG_ERROR"
-    authority=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
     if [[ "$APR_REPLAY_BUNDLE" != null ]]; then
         expansion=$(jq -ce '.template_expansion' "$APR_LEDGER_DIR/inputs/bundle.json") || return "$EXIT_CONFIG_ERROR"
         size_policy=$(jq -c '.size_policy // null' "$APR_LEDGER_DIR/inputs/bundle.json") || return "$EXIT_CONFIG_ERROR"
@@ -5986,21 +5980,32 @@ ledger_bind_inputs() {
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-update.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -c --arg config_hash "$config_hash" --arg prompt_hash "$prompt_hash" --argjson manifest "$manifest" \
         --arg ack "${APR_REQUIRE_ACK:-0}" \
-        --arg readme "$readme" --arg spec "$spec" --arg impl "$implementation" --arg model "$model" \
-        --arg thinking "$thinking" --arg authority "$authority" --argjson invocation "$invocation" --argjson expansion "$expansion" \
-        --argjson routing "$APR_REMOTE_ROUTING" --argjson size_policy "$size_policy" \
+        --argjson paths "$resolved" --argjson expansion "$expansion" --argjson size_policy "$size_policy" --argjson replay "$APR_REPLAY_BUNDLE" \
         '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,ack_requested:($ack=="1"),size_policy:$size_policy,
-          files:($manifest.files | map(.display_path=.path | .path=(if .role=="readme" then $readme elif .role=="spec" then $spec else $impl end) |
+          files:($manifest.files | map(.display_path=.path | .path=$paths[.role] |
             .inclusion_reason=.reason | del(.reason)))} |
          (if $expansion==null then . else .inputs.template_expansion=$expansion end) |
-         .invocation=($invocation+{engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
-            remote_host:(if $authority=="" then null else $authority end)} +
-            (if $routing==null then {} else {remote_pool:$routing} end))' "$APR_LEDGER_RECORD" \
+         (if $replay==null then . else .replay=$replay end)' "$APR_LEDGER_RECORD" \
         > "$candidate" || return "$EXIT_CONFIG_ERROR"
-    ledger_publish "$candidate" || result=$?
-    [[ "$result" -eq 0 ]] || return "$result"
+    ledger_publish "$candidate" || return $?
     APR_LEDGER_RECORD="$candidate"
     apr_run_event inputs_bound "$candidate"
+}
+
+ledger_bind_invocation() {
+    local model="$1" thinking="$2" authority invocation candidate
+    shift 2
+    invocation=$(ledger_redact_args "$@") || return "$EXIT_CONFIG_ERROR"
+    authority=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-invocation.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -ce --arg model "$model" --arg thinking "$thinking" --arg authority "$authority" \
+        --argjson invocation "$invocation" --argjson routing "$APR_REMOTE_ROUTING" '
+        select(.inputs.status=="complete") |
+        .invocation=($invocation+{engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
+            remote_host:(if $authority=="" then null else $authority end)} +
+            (if $routing==null then {} else {remote_pool:$routing} end))' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
 }
 
 ledger_write_finish() {
@@ -8266,7 +8271,7 @@ run_round() (
     [[ -n "$thinking_time" ]] && oracle_args+=(--browser-thinking-time "$thinking_time")
     if [[ "${#APR_REMOTE_ARGS[@]}" -gt 0 ]]; then oracle_args+=("${APR_REMOTE_ARGS[@]}"); fi
     oracle_args+=(-p "$prompt")
-    ledger_bind_inputs "$manifest" "$prompt" "$readme_path" "$spec_path" "$impl_path" "$model" "$thinking_time" "${oracle_args[@]}" || return $?
+    ledger_bind_invocation "$model" "$thinking_time" "${oracle_args[@]}" || return $?
 
     verbose "Oracle invocation: $(ledger_redact_args "${oracle_args[@]}")"
     verbose "Output file: $output_file"
@@ -11499,7 +11504,7 @@ robot_run() (
     [[ "$ORACLE_SUPPORTS_FILES_REPORT" == "true" ]] && oracle_args+=(--files-report)
     [[ -z "$thinking_time" ]] || oracle_args+=(--browser-thinking-time "$thinking_time")
     if [[ "${#APR_REMOTE_ARGS[@]}" -gt 0 ]]; then oracle_args+=("${APR_REMOTE_ARGS[@]}"); fi
-    ledger_bind_inputs "$manifest" "$prompt" "$readme_path" "$spec_path" "$impl_path" "$model" "$thinking_time" "${oracle_args[@]}" || return $?
+    ledger_bind_invocation "$model" "$thinking_time" "${oracle_args[@]}" || return $?
 
     verbose "robot_run Oracle invocation: $(ledger_redact_args "${oracle_args[@]}")"
     verbose "robot_run output_file: $output_file"

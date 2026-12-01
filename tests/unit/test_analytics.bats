@@ -870,7 +870,8 @@ analytics_terminal_fixture() {
     ledger_write_start default "$round" "apr-default-round-$round" "$CONFIG_DIR/workflows/default.yaml"
     if [[ "$code" == ok ]]; then
         manifest=$(build_document_manifest README.md SPECIFICATION.md IMPLEMENTATION.md false)
-        ledger_bind_inputs "$manifest" 'Review the attached documents.' README.md SPECIFICATION.md IMPLEMENTATION.md '5.2 Thinking' heavy --engine browser
+        ledger_bind_inputs "$manifest" 'Review the attached documents.' '{"readme":"README.md","spec":"SPECIFICATION.md","implementation":"IMPLEMENTATION.md"}'
+        ledger_bind_invocation '5.2 Thinking' heavy --engine browser
     fi
     APR_ATTEMPTS_COUNT="$attempts"; APR_RETRIES_COUNT="$retries"
     APR_BUSY_WAIT_COUNT="$busy"; APR_BUSY_WAIT_TOTAL_MS="$wait_ms"

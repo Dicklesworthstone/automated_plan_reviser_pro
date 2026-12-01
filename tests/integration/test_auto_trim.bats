@@ -197,6 +197,40 @@ teardown() { teardown_test_environment; }
     jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
 }
 
+@test "composer evidence: a refused preview preserves exact replay and diagnostic inputs before any producer" {
+    export APR_VERIFY_COMPOSER=1 APR_TEST_PREVIEW=changed
+    trim_template <<< 'Review the attached sources.'
+    printf 'Résumé of the bound payload.\n' > README.md
+    printf 'Original specification bytes.\n' > SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" == 4 && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+    local reference directory retained
+    reference="run:default:$(jq -r .run_id .apr/rounds/default/round_1.meta.json)"
+    local record=.apr/rounds/default/round_1.meta.json
+    jq -e '.state=="failed" and .inputs.status=="complete" and .inputs.prompt_hash!=null and
+           .execution.attempts_count==0 and .invocation.oracle_args==[] and .trust.composer_preview.role=="readme"' "$record"
+
+    printf 'Current specification has moved on.\n' > SPECIFICATION.md
+    unset APR_TEST_PREVIEW
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+    record=".apr/runs/default/${reference##*:}/terminal.meta.json"
+    export APR_TRIM_BLOCK=1
+    bash "$APR_SCRIPT" robot replay "$record" --compact > "$TEST_DIR/replay"
+    jq -e '.ok and (.data.files|length)==2' "$TEST_DIR/replay"
+    bash "$APR_SCRIPT" robot bundle "$reference" --compact > "$TEST_DIR/bundle"
+    jq -e '.ok and .data.input_snapshot=="complete"' "$TEST_DIR/bundle"
+    directory=$(jq -r .data.path "$TEST_DIR/bundle")
+    printf 'Original specification bytes.\n' | cmp - "$directory/documents/spec"
+    jq -e '.composer_preview.reason=="file_section" and .execution.attempts_count==0' "$directory/result.meta.json"
+
+    retained=$(jq -r '.data.files[]|select(.role=="spec")|.snapshot_path' "$TEST_DIR/replay")
+    chmod u+w "$retained"
+    printf 'Altered retained specification.\n' > "$retained"
+    capture_streams bash "$APR_SCRIPT" robot replay "$record" --compact
+    [[ "$CAPTURED_STATUS" != 0 && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+}
+
 trim_document() {
     head -c "$2" /dev/zero | LC_ALL=C tr '\000' "$3" > "$1"
 }

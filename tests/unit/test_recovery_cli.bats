@@ -81,8 +81,7 @@ orphan_fixture() {
     oracle_arguments=(--engine browser -m '5.2 Thinking' --write-output "$APR_RUN_OUTPUT")
     if [[ "${#APR_REMOTE_ARGS[@]}" -gt 0 ]]; then oracle_arguments+=("${APR_REMOTE_ARGS[@]}"); fi
     oracle_arguments+=(-p "$prompt")
-    ledger_bind_inputs "$manifest" "$prompt" README.md SPECIFICATION.md IMPLEMENTATION.md '5.2 Thinking' heavy \
-        "${oracle_arguments[@]}"
+    ledger_bind_invocation '5.2 Thinking' heavy "${oracle_arguments[@]}"
     APR_RUN_ACTIVE=true
     APR_ATTEMPTS_COUNT=2; APR_RETRIES_COUNT=1; APR_RETRY_REASONS='["oracle_error"]'
     APR_BUSY_WAIT_COUNT=1; APR_BUSY_WAIT_TOTAL_MS=1000

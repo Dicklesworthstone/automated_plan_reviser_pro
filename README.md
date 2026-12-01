@@ -1859,7 +1859,10 @@ overhead of many short lines before submitting a review. Verification requires
 UTF-8 documents and an Oracle version that emits the browser preview JSON.
 Unrecognized formats and mismatches stop the run. A verified run can be reused
 offline with `--resume`. The ledger and `robot run-status` retain the local
-preview outcome. Browser delivery remains a separate step.
+preview outcome. A preview rejection retains the locally accepted input hashes
+and files. Use `apr replay` to inspect those inputs or `apr bundle` to collect
+them with the failure details, even after editing the working documents. Its
+execution counter stays at zero until a producer actually starts.
 
 Lint scans the assembled prompt and selected outgoing documents for common
 credential formats, including private-key headers, AWS access key IDs, API and

@@ -131,7 +131,8 @@ bind_runtime_ledger() {
     local manifest prompt
     manifest=$(build_document_manifest README.md SPECIFICATION.md IMPLEMENTATION.md false optional)
     prompt=$(build_revision_prompt false .apr/workflows/default.yaml "$manifest")
-    ledger_bind_inputs "$manifest" "$prompt" README.md SPECIFICATION.md IMPLEMENTATION.md "5.2 Thinking" heavy \
+    ledger_bind_inputs "$manifest" "$prompt" '{"readme":"README.md","spec":"SPECIFICATION.md","implementation":"IMPLEMENTATION.md"}'
+    ledger_bind_invocation "5.2 Thinking" heavy \
         --engine browser -m "5.2 Thinking" --file README.md --file SPECIFICATION.md \
         --slug apr-default-round-1 --write-output .apr/rounds/default/round_1.md -p "$prompt"
 }
@@ -156,7 +157,8 @@ bind_runtime_ledger() {
     prompt=$'Useful review prompt.\nNo added final newline.'
     hash=$(printf '%s' "$prompt" | document_sha256_stdin)
     ORACLE_REMOTE_HOST='https://user:PRIVATE_TOKEN@host.example:444/path?token=PRIVATE_TOKEN'
-    ledger_bind_inputs "$manifest" "$prompt" README.md SPECIFICATION.md IMPLEMENTATION.md "5.2 Thinking" heavy \
+    ledger_bind_inputs "$manifest" "$prompt" '{"readme":"README.md","spec":"SPECIFICATION.md","implementation":"IMPLEMENTATION.md"}'
+    ledger_bind_invocation "5.2 Thinking" heavy \
         --engine browser -p "$prompt" --remote-token PRIVATE_TOKEN --remote-host "$ORACLE_REMOTE_HOST" \
         '--secret=PRIVATE_TOKEN' PRIVATE_TOKEN --notify
     ledger_validate < "$APR_LEDGER_FILE"
