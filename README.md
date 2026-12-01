@@ -1903,6 +1903,11 @@ monotonic sequence, event ID, workflow and entry ID on every whole-line event.
 `enqueue` records round and implementation selection; `start` records controller
 identity/time; `bind` pins run identity and private terminal record; `finish`
 and `fail` retain observed outcome, execution counters and diagnostic digest.
+`bind_before_submit` on a start means the controller must persist its run ID
+before submitting to Oracle. If that controller stops before allocating a run,
+the next runner checks for a ledger or binding and records `release` when both
+are absent. The original request keeps its FIFO position and a canceled request
+stays canceled. Earlier claims with an uncertain launch remain held.
 `cancel` preserves scheduling precedence; a started worker may finish and its
 useful result is still audited with `execution_status`. Canceling queued work
 prevents execution. Canceling started work never kills or replays it.

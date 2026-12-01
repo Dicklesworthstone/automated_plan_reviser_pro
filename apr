@@ -4207,7 +4207,9 @@ queue_validate_events() {
                     (.mode|IN("strict","warn-only","auto-trim")) and
                     (.max_prompt_bytes|natural and .>0 and .<1000000000) and
                     (.max_bundle_bytes|natural and .>0 and .<1000000000)))
-             elif .event=="start" then (.runner_id|type=="string" and length>0) and (.started_at|stamp)
+             elif .event=="start" then (.runner_id|type=="string" and length>0) and (.started_at|stamp) and
+                ((has("bind_before_submit")|not) or .bind_before_submit==true)
+             elif .event=="release" then (.runner_id|type=="string" and length>0)
              elif .event=="bind" then (.run_id|type=="string" and length>0) and
                 (.ledger_path|type=="string" and length>0) and (.run_record_path|type=="string" and length>0)
              elif .event=="wait" then .waiting_code=="busy" and (.waiting_since|stamp) and (.execution|type=="object")
@@ -4270,6 +4272,12 @@ queue_fold() {
             elif .[$index].status=="done" or .[$index].status=="failed" or .[$index].execution_status!=null then error("event after terminal outcome")
             elif $event.event=="start" then
                 if .[$index].status!="queued" then error("duplicate start") else .[$index]+=$event|.[$index].status="running" end
+            elif $event.event=="release" then
+                if (.[$index] | .bind_before_submit==true and .run_id==null and .waiting_code==null and
+                    .runner_id==$event.runner_id and (.status|IN("running","canceled"))) then
+                    .[$index] |= (. + $event | if .status=="running" then .status="queued" else . end |
+                        del(.started_at,.runner_pid,.runner_id,.bind_before_submit))
+                else error("cannot release a dispatched or unverified queue claim") end
             elif $event.event=="reuse" then
                 if .[$index].status!="queued" then error("reuse requires queued entry")
                 else .[$index]+=$event+{status:"done",execution_status:"done",reused:true} end
@@ -4328,7 +4336,7 @@ queue_append_event() (
     case "$event" in
         enqueue) [[ -z "$current" ]] || return "$EXIT_BUSY_ERROR" ;;
         start|reuse) [[ "$current" == queued ]] || return "$EXIT_BUSY_ERROR" ;;
-        bind|finish|fail|wait)
+        bind|finish|fail|wait|release)
             [[ "$current" == running ]] || jq -e --arg id "$entry_id" 'any(.[];.entry_id==$id and .status=="canceled" and .started_at!=null and .execution_status==null)' <<< "$state" >/dev/null || return "$EXIT_BUSY_ERROR" ;;
         cancel) [[ "$current" == queued || "$current" == running ]] || return "$EXIT_BUSY_ERROR" ;;
         *) return "$EXIT_USAGE_ERROR" ;;
@@ -4337,7 +4345,8 @@ queue_append_event() (
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
         if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy}
-        elif $event=="start" then {runner_id,started_at,runner_pid}
+        elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
+        elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
         elif $event=="wait" then {waiting_code,waiting_since,execution}
         elif $event=="finish" or $event=="reuse" then {ok,code,exit_code,output_path,slug,finished_at,run_id,run_record_path,ledger_path,execution,stderr_sha256}
@@ -4759,6 +4768,7 @@ queue_with_request_policy() (
 queue_run_data() (
     local workflow="$1" maximum="$2" status entry id round include runner result=0 processed=0 failures=0 code=ok
     local allow_harvest="${3:-false}" observe_result
+    local claimed_record
     local launch launch_exit stderr_file observed recovery
     local wait_seconds=infinite waiting_entry='' wait_started=0 wait_delay=0 remaining
     # Use the same validated decimal budget for local admission and Oracle.
@@ -4783,6 +4793,16 @@ queue_run_data() (
         [[ -n "$entry" ]] || break
         id=$(jq -r .entry_id <<< "$entry"); round=$(jq -r .round <<< "$entry"); include=$(jq -r .include_impl <<< "$entry")
         stderr_file="$runner/$id.stderr"
+        if [[ "$recovery" == true ]] && jq -e '.bind_before_submit==true and .run_id==null' <<< "$entry" >/dev/null; then
+            # We own the workflow runner lock, including all inherited worker
+            # descriptors. This protocol binds before *any* producer. Preserve
+            # a ledger published just before binding, including early failures.
+            claimed_record=$(queue_find_run "$workflow" "$id" "$round") || return $?
+            if [[ -z "$claimed_record" ]]; then
+                queue_mutate "$workflow" release "$id" "$(jq -c '{runner_id}' <<< "$entry")" >/dev/null || return $?
+                continue
+            fi
+        fi
         if [[ "$recovery" == false ]]; then
             if [[ "$waiting_entry" == "$id" && "$wait_seconds" != infinite ]] && ((SECONDS - wait_started >= wait_seconds)); then
                 jq -c --arg id "$id" --argjson round "$round" --argjson processed "$processed" --argjson failures "$failures" \
@@ -4814,7 +4834,7 @@ queue_run_data() (
                 [[ "$reuse_status" -eq 1 ]] || return "$reuse_status"
             fi
             queue_mutate "$workflow" start "$id" "$(jq -nc --arg runner "${runner##*/}" --arg stamp "$(iso_timestamp)" --argjson pid "${BASHPID:-$$}" \
-                '{runner_id:$runner,started_at:$stamp,runner_pid:$pid}')" >/dev/null || return $?
+                '{runner_id:$runner,started_at:$stamp,runner_pid:$pid,bind_before_submit:true}')" >/dev/null || return $?
             # The shared robot run gates local validation before Oracle and
             # preserves the same prompt, busy policy, writer and output logic.
             launch_exit=0
@@ -4825,6 +4845,7 @@ queue_run_data() (
                 export APR_NO_LINT=0
                 RUN_ENQUEUE_IF_BUSY=false
                 export APR_QUEUE_ENTRY_ID="$id"
+                APR_QUEUE_BIND_BEFORE_SUBMIT=true
                 export APR_BUSY_WAIT_SECONDS="$wait_seconds"
                 ORACLE_BUSY_WAIT_SECONDS="$wait_seconds"
                 queue_with_request_policy "$entry" robot_run "$round"
@@ -4833,7 +4854,6 @@ queue_run_data() (
             # Launch acknowledgement is not completion. Failed pre-launch
             # attempts also own a queue-bound private terminal record.
             if [[ "$launch_exit" -eq 0 ]] && jq -e '.ok and .data.run_id!=null' <<< "$launch" >/dev/null; then
-                queue_mutate "$workflow" bind "$id" "$(jq -c '.data|{run_id,ledger_path,run_record_path}' <<< "$launch")" >/dev/null || return $?
                 entry=$(jq -c --argjson binding "$(jq -c '.data|{run_id,ledger_path,run_record_path}' <<< "$launch")" '.+$binding' <<< "$entry")
             fi
         fi
@@ -6084,6 +6104,7 @@ ledger_hold_submitted_session() {
 
 APR_LAUNCH_DECISION=null
 APR_DEFERRED_QUEUE_ENTRY=''
+APR_QUEUE_BIND_BEFORE_SUBMIT=false
 RUN_ENQUEUE_IF_BUSY=false
 APR_RUN_ACTIVE=false
 APR_RUN_ROUND=""
@@ -6132,6 +6153,12 @@ apr_bind_validation() {
 apr_run_begin() {
     local workflow="$1" round="$2" slug="$3" config="$4" output="$5"
     ledger_write_start "$workflow" "$round" "$slug" "$config" "$output" || return $?
+    if [[ "$APR_QUEUE_BIND_BEFORE_SUBMIT" == true ]]; then
+        local binding
+        binding=$(jq -nc --arg id "$APR_LEDGER_RUN_ID" --arg path "$APR_LEDGER_FILE" --arg private "$APR_LEDGER_DIR/terminal.meta.json" \
+            '{run_id:$id,ledger_path:$path,run_record_path:$private}') || return "$EXIT_CONFIG_ERROR"
+        queue_mutate "$workflow" bind "$APR_QUEUE_ENTRY_ID" "$binding" >/dev/null || return $?
+    fi
     apr_bind_validation || return $?
     # Oracle resolves --write-output before recording options.writeOutputPath.
     # Pass an absolute path so metadata matching is independent of cwd/spelling.

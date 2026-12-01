@@ -391,6 +391,12 @@ if [[ "$APR_QUEUE_MODE" == late_busy ]]; then
     for ((i=0; i<300; i++)); do [[ ! -f "$APR_QUEUE_RELEASE_FILE" ]] || break; sleep 0.1; done
     printf 'ERROR: queue_full\n' >&2; exit 7
 fi
+if [[ "$APR_QUEUE_MODE" == require_binding ]]; then
+    directory=${output%/*}
+    jq -se --arg entry "$APR_QUEUE_ENTRY_ID" --arg run "${directory##*/}" '
+        any(.[];.event=="bind" and .entry_id==$entry and .run_id==$run)
+    ' .apr/queue/default.events.jsonl >/dev/null || exit 90
+fi
 if [[ "$APR_QUEUE_MODE" == prior_failure_busy ]]; then
     if [[ "$count" == 1 ]]; then printf 'Transient error\n' >&2; exit 19; fi
     printf 'ERROR: busy\n' >&2; exit 7
@@ -589,6 +595,60 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") -eq 1 ]]
     jq -e '.data.counts.done==1 and .data.entries[0].run_id!=null' <<< "$CAPTURED_STDOUT"
     [[ $(jq -r .data.entries[0].run_id <<< "$CAPTURED_STDOUT") == "$(jq -r .run_id "$record")" ]]
+}
+
+# Stop the real drain just after it appends start, before it can invoke robot_run.
+interrupt_queue_after_claim() {
+    capture_streams bash -c '
+        source "$1"
+        eval "$(declare -f queue_mutate | sed "1s/queue_mutate/saved_queue_mutate/")"
+        queue_mutate() {
+            saved_queue_mutate "$@" || return $?
+            [[ "$2" != start ]] || exit 77
+        }
+        queue_run_data default 1
+    ' _ "$TEST_DIR/apr_functions.bash"
+    [[ "$CAPTURED_STATUS" -eq 77 && ! -f "$APR_QUEUE_COUNT" ]]
+    queue_status_data default | jq -e '.counts.running==1 and .entries[0].run_id==null'
+}
+
+@test "queue claim recovery: restart returns an undispatched head to FIFO and submits each round once" {
+    queue_test_producer require_binding
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/head"
+    bash "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/next"
+    interrupt_queue_after_claim
+    capture_streams bash "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e '.data.counts.done==2 and [.data.entries[].round]==[1,2]' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$APR_QUEUE_STARTS") == $'apr-default-round-1\napr-default-round-2' ]]
+    jq -se --arg id "$(jq -r .entry_id "$TEST_DIR/head")" '
+        [.[]|select(.entry_id==$id)|.event][:4]==["enqueue","start","release","start"]
+    ' .apr/queue/default.events.jsonl
+}
+
+@test "queue claim recovery: a canceled undispatched claim releases later work without launching the canceled review" {
+    queue_test_producer
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/head"
+    bash "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/next"
+    interrupt_queue_after_claim
+    bash "$APR_SCRIPT" queue cancel "$(jq -r .entry_id "$TEST_DIR/head")"
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.canceled==1 and .data.counts.done==1 and .data.entries[0].run_id==null' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$APR_QUEUE_STARTS") == apr-default-round-2 ]]
+}
+
+@test "queue claim recovery: a durable run binding holds a missing ledger without duplicating work" {
+    queue_test_producer
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/head"
+    interrupt_queue_after_claim
+    local entry
+    entry=$(jq -r .entry_id "$TEST_DIR/head")
+    queue_append_event default bind "$entry" '{"run_id":"round_1.Fixture","ledger_path":".apr/rounds/default/round_1.meta.json","run_record_path":".apr/runs/default/round_1.Fixture/terminal.meta.json"}' >/dev/null
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/uncertain-before"
+    capture_streams bash "$APR_SCRIPT" robot queue run --recover --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && ! -f "$APR_QUEUE_COUNT" ]]
+    cmp "$TEST_DIR/uncertain-before" .apr/queue/default.events.jsonl
 }
 
 @test "queue runner: unresolved started execution holds later work and never relaunches" {
