@@ -10674,7 +10674,7 @@ backfill_output_provenance() {
     printf '{}\n'
 }
 
-backfill_workflow() {
+backfill_workflow() (
     local workflow="$1"
     local force="$2"
     local dry_run="$3"
@@ -10683,7 +10683,7 @@ backfill_workflow() {
     rounds_dir=$(workflow_output_dir "$workflow") || return $?
     local workflow_file="$CONFIG_DIR/workflows/${workflow}.yaml"
 
-    if [[ ! -d "$rounds_dir" ]]; then
+    if [[ ! -d "$rounds_dir" && ! -d "$CONFIG_DIR/rounds/$workflow" ]]; then
         if metrics_report_available "$workflow"; then
             print_info "No published review rounds to backfill; retained execution history is available in 'apr stats'"
             return 0
@@ -10697,58 +10697,40 @@ backfill_workflow() {
         return 1
     fi
 
+    if [[ "$dry_run" != true ]]; then
+        metrics_lock "$workflow" || return 1
+        trap 'metrics_unlock "$workflow"' EXIT
+    fi
     if metrics_exists "$workflow" && [[ "$force" != "true" ]]; then
         print_warning "Metrics already exist for '$workflow'"
         print_info "Use --force to overwrite"
         return 1
     fi
 
-    local round_entries=()
-    local round_file round_num
-    while IFS= read -r round_num; do
-        round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true) || return $?
-        [[ -f "$round_file" ]] || continue
-        round_entries+=("${round_num}|${round_file}")
-    done < <(workflow_review_rounds "$workflow" "$rounds_dir")
-
-    if [[ ${#round_entries[@]} -eq 0 ]]; then
-        print_warning "No round files found for workflow '$workflow'"
-        return 0
-    fi
-
-    # Verify every selected review before replacing any existing analytics.
-    if [[ "$dry_run" == "true" ]]; then
-        print_info "[DRY RUN] Would backfill workflow '$workflow'"
-    elif metrics_exists "$workflow" && [[ "$force" == "true" ]]; then
-        metrics_write_file "$workflow" "$(metrics_default_json "$workflow")" || return 1
-    else
-        metrics_init "$workflow" || return 1
-    fi
     print_info "Backfilling metrics for workflow '$workflow'..."
 
-    local sorted_entries=()
-    mapfile -t sorted_entries < <(printf '%s\n' "${round_entries[@]}" | sort -n -t '|' -k1,1)
-
-    local count=0
-    local prev_output=""
-
-    for entry in "${sorted_entries[@]}"; do
-        local round_num round_file
-        round_num=${entry%%|*}
-        round_file=${entry#*|}
+    # Stage each row in memory. No reader sees any part of this rebuild
+    # until its source observations and convergence have all been verified.
+    local roster round_num round_file count=0 prev_output=""
+    local -a records=()
+    local -A selected=() hashes=()
+    roster=$(workflow_review_rounds "$workflow" "$rounds_dir") || return 1
+    while IFS= read -r round_num; do
+        [[ -n "$round_num" ]] || continue
+        round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true) || return $?
+        selected[$round_num]="$round_file"
+        [[ -f "$round_file" ]] || continue
 
         print_dim "  Analyzing round $round_num..."
-
-        if [[ "$dry_run" == "true" ]]; then
-            ((count++)) || true
-            prev_output="$round_file"
-            continue
-        fi
+        count=$((count+1))
+        [[ "$dry_run" != true ]] || continue
 
         local output_metrics
-        output_metrics=$(collect_document_metrics "$round_file" "output")
-        if [[ -z "$output_metrics" ]]; then
-            output_metrics="null"
+        hashes[$round_num]=$(document_sha256_stdin < "$round_file") || return 1
+        if ! output_metrics=$(collect_document_metrics "$round_file" output) ||
+            ! jq -e 'type=="object"' <<< "$output_metrics" >/dev/null; then
+            print_error "Could not collect metrics for round $round_num from $round_file"
+            return 1
         fi
 
         local file_ts timestamp
@@ -10777,27 +10759,46 @@ backfill_workflow() {
                 output: $output,
                 changes_from_previous: $changes,
                 backfilled: true
-            }')
-
-        if ! metrics_write_round "$workflow" "$round_num" "$round_record"; then
-            print_warning "Failed to write metrics for round $round_num"
-        fi
-
+            }') || return 1
+        records+=("$round_record")
         prev_output="$round_file"
-        ((count++)) || true
-    done
+    done <<< "$roster"
 
+    if [[ "$count" -eq 0 ]]; then
+        print_warning "No round files found for workflow '$workflow'"
+        return 0
+    fi
     if [[ "$dry_run" == "true" ]]; then
         print_info "[DRY RUN] Would backfill $count rounds"
         return 0
     fi
 
-    verbose "Calculating convergence metrics..."
-    update_convergence_metrics "$workflow"
+    local base candidate convergence current_roster digest
+    base=$(metrics_default_json "$workflow") || return 1
+    candidate=$(printf '%s\n' "${records[@]}" | jq -sc --argjson base "$base" '$base + {rounds:.}') || return 1
+    convergence=$(calculate_convergence_from_metrics "$candidate") || return 1
+    candidate=$(jq -c --argjson convergence "$convergence" '.convergence=$convergence' <<< "$candidate") || return 1
 
+    # Review publication precedes its analytics lock. Recheck generations
+    # and bytes, including legacy answers edited while collecting metrics.
+    current_roster=$(workflow_review_rounds "$workflow" "$rounds_dir") || return 1
+    if [[ "$current_roster" != "$roster" ]]; then
+        print_error "Review history changed during the backfill; retry the rebuild"
+        return 1
+    fi
+    while IFS= read -r round_num; do
+        round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true) || return $?
+        digest=''
+        if [[ -n "$round_file" ]]; then digest=$(document_sha256_stdin < "$round_file") || return 1; fi
+        if [[ "$round_file" != "${selected[$round_num]}" || "$digest" != "${hashes[$round_num]:-}" ]]; then
+            print_error "Round $round_num changed during the backfill; retry the rebuild"
+            return 1
+        fi
+    done <<< "$roster"
+    metrics_write_file "$workflow" "$candidate" || return 1
     print_success "Backfilled $count rounds"
     print_success "Calculated convergence metrics"
-}
+)
 
 backfill_all_workflows() {
     local force="$1"
@@ -10809,16 +10810,27 @@ backfill_all_workflows() {
         return 1
     fi
 
-    local count=0
+    local count=0 failures=0
     local config
     for config in "$workflow_dir"/*.yaml; do
         [[ -f "$config" ]] || continue
         local name
         name=$(basename "$config" .yaml)
-        backfill_workflow "$name" "$force" "$dry_run" || true
-        ((count++)) || true
+        if [[ "$force" != true ]] && metrics_exists "$name"; then
+            print_info "Skipping existing metrics for '$name'"
+            continue
+        fi
+        if backfill_workflow "$name" "$force" "$dry_run"; then
+            count=$((count+1))
+        else
+            failures=$((failures+1))
+        fi
     done
 
+    if [[ "$failures" -gt 0 ]]; then
+        print_error "Backfilled $count workflow(s); $failures failed"
+        return 1
+    fi
     print_success "Processed $count workflow(s)"
 }
 

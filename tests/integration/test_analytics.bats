@@ -47,6 +47,75 @@ skip_if_no_jq() {
     [[ "$backfilled" == "true" ]]
 }
 
+@test "atomic backfill: a late collector failure keeps the previous complete report readable" {
+    capture_streams "$APR_SCRIPT" backfill
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    local metrics=.apr/analytics/default/metrics.json worker i result=0
+    cp "$metrics" "$TEST_DIR/prior.json"
+    create_mock_round 3 default 'A later review'
+    mkdir -p "$TEST_DIR/bin"
+    export BACKFILL_JQ
+    BACKFILL_JQ=$(command -v jq)
+    cat > "$TEST_DIR/bin/jq" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" --arg path .apr/rounds/default/round_2.md --argjson char_count "* ]]; then
+    if [[ "${BACKFILL_FAULT:-fail}" == edit ]]; then
+        printf 'Edited during the rebuild.\n' >> .apr/rounds/default/round_1.md
+        exec "$BACKFILL_JQ" "$@"
+    fi
+    : > "$TEST_DIR/collecting"
+    for ((i=0;i<200;i++)); do [[ ! -e "$TEST_DIR/release" ]] || break; sleep 0.05; done
+    exit 47
+fi
+exec "$BACKFILL_JQ" "$@"
+EOF
+    chmod +x "$TEST_DIR/bin/jq"
+    PATH="$TEST_DIR/bin:$PATH" "$APR_SCRIPT" backfill --force > "$TEST_DIR/log" 2>&1 &
+    worker=$!
+    for ((i=0;i<200;i++)); do [[ ! -e "$TEST_DIR/collecting" ]] || break; sleep 0.05; done
+    capture_streams "$APR_SCRIPT" stats --export json
+    : > "$TEST_DIR/release"
+    wait "$worker" || result=$?
+    [[ -f "$TEST_DIR/collecting" && "$CAPTURED_STATUS" == 0 ]]
+    jq -e '[.rounds[].round]==[1,2]' <<< "$CAPTURED_STDOUT"
+    [[ "$result" -ne 0 ]]
+    cmp "$metrics" "$TEST_DIR/prior.json"
+
+    # A collector can succeed while a previously scanned review changes.
+    PATH="$TEST_DIR/bin:$PATH" BACKFILL_FAULT=edit capture_streams "$APR_SCRIPT" backfill --all --force
+    [[ "$CAPTURED_STATUS" -ne 0 && "$CAPTURED_STDERR" == *"Round 1 changed"* ]]
+    cmp "$metrics" "$TEST_DIR/prior.json"
+}
+
+@test "atomic backfill: a rebuild waiting for analytics ownership includes the newly published round" {
+    command -v flock >/dev/null || skip "descriptor lock required"
+    capture_streams "$APR_SCRIPT" backfill
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    local metrics=.apr/analytics/default/metrics.json held worker i
+    exec {held}<>".apr/analytics/default/.metrics.lock"
+    flock -x "$held"
+    export BACKFILL_FLOCK
+    BACKFILL_FLOCK=$(command -v flock)
+    mkdir -p "$TEST_DIR/bin"
+    cat > "$TEST_DIR/bin/flock" <<'EOF'
+#!/usr/bin/env bash
+: > "$TEST_DIR/waiting"
+exec "$BACKFILL_FLOCK" "$@"
+EOF
+    chmod +x "$TEST_DIR/bin/flock"
+    (
+        exec {held}>&-
+        PATH="$TEST_DIR/bin:$PATH" "$APR_SCRIPT" backfill --force
+    ) > "$TEST_DIR/log" 2>&1 &
+    worker=$!
+    for ((i=0;i<200;i++)); do [[ ! -e "$TEST_DIR/waiting" ]] || break; sleep 0.05; done
+    create_mock_round 3 default 'New review published while the rebuild was waiting'
+    exec {held}>&-
+    wait "$worker"
+    [[ -f "$TEST_DIR/waiting" ]]
+    jq -e '[.rounds[].round]==[1,2,3] and (.rounds[2].changes_from_previous|type)=="object"' "$metrics"
+}
+
 @test "backfill: repeated boilerplate cannot disguise different recommendations as convergence" {
     local round
     for round in {1..6}; do

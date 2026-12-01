@@ -819,6 +819,11 @@ Use `apr backfill --force` to regenerate existing historical change metrics
 with the corrected distinct-line calculation. Reports discount invalid legacy
 similarity values until their underlying comparisons are regenerated.
 
+Backfill publishes the complete round history and its convergence score
+together. Stats readers can continue using the previous report during a
+rebuild. If collection fails or a selected answer changes during the scan,
+APR retains the previous report and returns an error.
+
 ### Execution History
 
 `apr stats`, `apr robot stats`, the dashboard, and JSON/CSV/Markdown exports
