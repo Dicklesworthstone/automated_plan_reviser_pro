@@ -224,6 +224,35 @@ pool_run() {
     [[ $(wc -l < "$APR_POOL_REVIEWS") -eq 2 ]]
 }
 
+@test "remote pool: enqueue reserves a FIFO place without launching on a fully occupied pool" {
+    printf '%s\n' '{"first.test:9333":"busy","second.test:9333":"busy"}' > "$APR_POOL_STATE"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="queued" and .data.reason=="remote_pool_busy" and .data.oracle_exit==null' <<< "$CAPTURED_STDOUT"
+    local id run_id
+    id=$(jq -r .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    run_id=$(jq -r .data.run_id <<< "$CAPTURED_STDOUT")
+    [[ ! -e "$APR_POOL_REVIEWS" ]]
+    jq -e --arg id "$id" '.inputs.status=="complete" and .outcome.code=="busy" and .outcome.oracle_exit_code==null and
+        .oracle_failure_kind=="remote_pool_busy" and .execution.attempts_count==0 and .deferred_queue_entry_id==$id and
+        (.invocation.remote_pool.observations|length)==2' ".apr/runs/default/$run_id/terminal.meta.json"
+    capture_streams bash "$APR_SCRIPT" robot queue status --compact
+    jq -e --arg id "$id" '.data.entries|length==1 and .[0].entry_id==$id and .[0].status=="queued"' <<< "$CAPTURED_STDOUT"
+    printf '%s\n' '{"first.test:9333":"busy","second.test:9333":"available"}' > "$APR_POOL_STATE"
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.counts.done==1' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$APR_POOL_REVIEWS") == second.test:9333 ]]
+}
+
+@test "remote pool: unknown capacity still tries the eligible host before deferring" {
+    printf '%s\n' '{"first.test:9333":"busy","second.test:9333":"unknown"}' > "$APR_POOL_STATE"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and (.data.status=="running" or .data.status=="completed")' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$APR_POOL_REVIEWS") == second.test:9333 ]]
+}
+
 @test "remote pool: all busy hosts preserve existing queue busy behavior" {
     printf '%s\n' '{"first.test:9333":"busy","second.test:9333":"busy"}' > "$APR_POOL_STATE"
     export APR_POOL_BUSY=1

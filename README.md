@@ -2912,6 +2912,10 @@ Setting both `ORACLE_REMOTE_POOL` and `ORACLE_REMOTE_HOST` is an error.
 
 Before starting a new review, APR checks authenticated `/health` endpoints in
 the configured order. It chooses the first host reporting available capacity.
+With `apr robot run N --enqueue-if-busy`, if every configured host explicitly
+reports that it is busy, APR queues the request immediately. The receipt has
+`reason: "remote_pool_busy"` and `oracle_exit: null`. The ledger records zero
+submission attempts. When the queue drains, APR checks capacity again.
 If none reports availability, it chooses the first authenticated host whose
 capacity is unknown, then the first authenticated busy host. Busy selections
 use the existing retry/wait policy; health is an observation, not a reservation.

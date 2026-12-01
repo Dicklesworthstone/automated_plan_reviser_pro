@@ -4391,7 +4391,7 @@ queue_mutate() {
 # unidentifiable new Oracle session makes submission uncertain. Old sessions
 # are excluded by the inventory recorded before this producer started.
 queue_defer_refused_run() {
-    local inventory dir id metadata payload
+    local inventory dir id metadata
     [[ "$ORACLE_FAILURE_KIND" == busy && "$APR_ATTEMPTS_COUNT" == 1 && -z "${APR_QUEUE_ENTRY_ID:-}" && -n "$APR_RUN_OUTPUT" &&
         ! -e "$APR_RUN_OUTPUT" && ! -L "$APR_RUN_OUTPUT" ]] || return 1
     inventory=$(cat "$APR_LEDGER_DIR/oracle-session-start") || return 1
@@ -4406,7 +4406,11 @@ queue_defer_refused_run() {
                 length==1 and (.[0]|.id==$id and (.options.writeOutputPath|type=="string" and length>0 and .!=$path))
             ' "$metadata" >/dev/null 2>&1 || return 1
     done
-    id="entry-$APR_LEDGER_RUN_ID"
+    queue_enqueue_accepted_run
+}
+
+queue_enqueue_accepted_run() {
+    local id="entry-$APR_LEDGER_RUN_ID" payload
     payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
         --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" '
         select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),
@@ -4414,6 +4418,17 @@ queue_defer_refused_run() {
     ' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
     queue_mutate "$APR_RUN_WORKFLOW" enqueue "$id" "$payload" >/dev/null || return $?
     APR_DEFERRED_QUEUE_ENTRY="$id"
+}
+
+robot_queue_receipt() {
+    local queued
+    queued=$(jq -ce --arg id "$APR_LEDGER_RUN_ID" --argjson include "${INCLUDE_IMPL:-false}" '
+        select(.run_id==$id and .outcome.code=="busy" and .deferred_queue_entry_id==("entry-"+$id)) |
+        {workflow,round,run_id,include_impl:$include,status:"queued",busy:true,policy:"enqueue",
+         reason:.oracle_failure_kind,queue_entry_id:.deferred_queue_entry_id,remote_host:.invocation.remote_host,
+         retry_after_ms:null,oracle_exit:.outcome.oracle_exit_code,attach_target:("run:"+.workflow+":"+.run_id)}
+    ' "$APR_LEDGER_DIR/terminal.meta.json") || return "$EXIT_CONFIG_ERROR"
+    robot_json true ok "$queued" "Use apr robot queue status to inspect the deferred request"
 }
 
 # Follow only the published round lineage. Private predecessor records name the
@@ -5041,8 +5056,12 @@ ledger_validate() {
         (.state | IN("started","finished","failed","canceled")) and
         ((has("deferred_queue_entry_id")|not) or
             (.deferred_queue_entry_id==("entry-"+.run_id) and .queue_entry_id==null and
-             .state=="failed" and .oracle_failure_kind=="busy" and .outcome.code=="busy" and
-             .execution.attempts_count==1)) and
+             .state=="failed" and .outcome.code=="busy" and
+             ((.oracle_failure_kind=="busy" and .execution.attempts_count==1) or
+              (.oracle_failure_kind=="remote_pool_busy" and .execution.attempts_count==0 and
+               .outcome.oracle_exit_code==null and .inputs.status=="complete" and
+               (.invocation.remote_pool | .selection_reason=="busy" and .hosts==[.observations[].host] and
+                all(.observations[]; .code=="ok" and .capacity=="busy")))))) and
         (.config | type=="object" and has("path") and has("sha256")) and
         (.config.path | .==null or type=="string") and
         (.config.sha256 | .==null or digest) and
@@ -6566,7 +6585,7 @@ metrics_execution_records() {
              started_at,finished_at,duration_ms,
              execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
              outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),
-             oracle_failure_kind:(if (.oracle_failure_kind|IN("ok","busy","oracle_error","capture_error"))
+             oracle_failure_kind:(if (.oracle_failure_kind|IN("ok","busy","remote_pool_busy","oracle_error","capture_error"))
                 then .oracle_failure_kind else null end),
              queue_entry_id:(.queue_entry_id // null),remote_pool:(.invocation.remote_pool // null),
              composer_preview:(.trust.composer_preview | if .==null then null else
@@ -11566,6 +11585,24 @@ robot_run() (
             "Run apr doctor to inspect remote pool configuration and host health"
         return $?
     fi
+    # With explicit deferral, unanimous authenticated capacity observations
+    # are sufficient to queue before submitting. Unknown or failed probes
+    # do not establish this condition; retain normal host selection for them.
+    if [[ "$busy_policy" == enqueue && "$APR_REMOTE_ROUTING" != null ]] &&
+        jq -e '.selection_reason=="busy" and .hosts==[.observations[].host] and
+            all(.observations[];.code=="ok" and .capacity=="busy")' <<< "$APR_REMOTE_ROUTING" >/dev/null; then
+        if ! queue_enqueue_accepted_run; then
+            APR_RUN_ERROR_CODE=config_error
+            robot_fail config_error '{"kind":"queue_handoff"}' "Could not persist this request; inspect the workflow queue"
+            return $?
+        fi
+        ORACLE_FAILURE_KIND=remote_pool_busy
+        ledger_write_finish_error busy "$EXIT_BUSY_ERROR" "" null || return $?
+        ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || return "$EXIT_CONFIG_ERROR"
+        APR_RUN_ACTIVE=false
+        robot_queue_receipt
+        return $?
+    fi
     local oracle_args=(--engine browser -m "$model" "${APR_REPLAY_FILE_ARGS[@]}" --browser-attachments never --slug "$slug" \
         --write-output "$APR_RUN_OUTPUT" --heartbeat 30 -p "$prompt")
 
@@ -11644,17 +11681,7 @@ robot_run() (
             return $?
         elif [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
             if [[ "$busy_policy" == enqueue && -f "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
-                local queued
-                if queued=$(jq -ce --arg id "$APR_LEDGER_RUN_ID" --argjson include "${INCLUDE_IMPL:-false}" '
-                    select(.run_id==$id and .oracle_failure_kind=="busy" and .outcome.code=="busy" and
-                        .deferred_queue_entry_id==("entry-"+$id)) |
-                    {workflow,round,run_id,include_impl:$include,status:"queued",busy:true,policy:"enqueue",
-                     queue_entry_id:.deferred_queue_entry_id,remote_host:.invocation.remote_host,retry_after_ms:null,
-                     oracle_exit:.outcome.oracle_exit_code,attach_target:("run:"+.workflow+":"+.run_id)}
-                ' "$APR_LEDGER_DIR/terminal.meta.json"); then
-                    robot_json true ok "$queued" "Use apr robot queue status to inspect the deferred request"
-                    return 0
-                fi
+                if robot_queue_receipt; then return 0; fi
             fi
             robot_fail "busy" "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
                 --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
