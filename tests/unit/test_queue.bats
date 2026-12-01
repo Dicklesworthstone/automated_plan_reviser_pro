@@ -358,7 +358,21 @@ queue_test_producer() {
 set -euo pipefail
 case "${1:-}" in
     --version) printf 'oracle 1.0.0\n'; exit 0 ;;
-    --help) printf '%s\n' '--notify --browser-attachments --write-output'; exit 0 ;;
+    --help) printf '%s\n' '--dry-run --notify --browser-attachments --write-output'; exit 0 ;;
+    --dry-run)
+        files=(); prompt=''
+        while [[ $# -gt 0 ]]; do
+            case "$1" in --file) files+=("$2"); shift ;; -p) prompt="$2"; shift ;; esac
+            shift
+        done
+        printf 'Preview JSON\n'
+        {
+            printf '%s\n' "$(printf '%s' "$prompt" | jq -Rsj 'sub("\\s+\\z";"")')"
+            for path in "${files[@]}"; do
+                printf '\n### File: %s\n````md\n%s\n````\n' "$path" "$(cat "$path")"
+            done
+        } | jq -Rs --argjson n "${#files[@]}" '{engine:"browser",attachments:[],inlineFileCount:$n,composerText:rtrimstr("\n")}'
+        exit 0 ;;
     status) printf 'No active sessions\n'; exit 0 ;;
     session) exit 19 ;;
 esac
@@ -372,6 +386,7 @@ count=0
 [[ ! -f "$APR_QUEUE_COUNT" ]] || count=$(cat "$APR_QUEUE_COUNT")
 count=$((count+1)); printf '%s\n' "$count" > "$APR_QUEUE_COUNT"
 printf '%s\n' "$slug" >> "$APR_QUEUE_STARTS"
+if [[ -n "${APR_QUEUE_VERIFY_LOG:-}" ]]; then printf '%s\n' "${APR_VERIFY_COMPOSER:-0}" >> "$APR_QUEUE_VERIFY_LOG"; fi
 if [[ "$APR_QUEUE_MODE" == late_busy ]]; then
     for ((i=0; i<300; i++)); do [[ ! -f "$APR_QUEUE_RELEASE_FILE" ]] || break; sleep 0.1; done
     printf 'ERROR: queue_full\n' >&2; exit 7
@@ -645,6 +660,28 @@ EOF
     capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
     jq -e --arg id "$id" '.data.counts.done==1 and (.data.entries|length)==1 and .data.entries[0].entry_id==$id and .data.entries[0].include_impl' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: the drain preserves verification ACK and size policies across different process environments" {
+    queue_test_producer always_busy
+    export APR_QUEUE_VERIFY_LOG="$TEST_DIR/composer-flags"
+    export APR_VERIFY_COMPOSER=1 APR_REQUIRE_ACK=1 APR_SIZE_POLICY=warn-only APR_MAX_PROMPT_BYTES=7000 APR_MAX_BUNDLE_BYTES=30000
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.status=="queued"' <<< "$CAPTURED_STDOUT"
+    jq -e '.deferred_policy=={verify_composer:true, require_ack:true, mode:"warn-only", max_prompt_bytes:7000, max_bundle_bytes:30000}' .apr/queue/default.events.jsonl
+
+    export APR_QUEUE_MODE=success APR_VERIFY_COMPOSER=0 APR_REQUIRE_ACK=0 APR_SIZE_POLICY=strict APR_MAX_PROMPT_BYTES=8000 APR_MAX_BUNDLE_BYTES=40000
+    capture_streams bash "$APR_SCRIPT" robot queue add 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue run --until-empty --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.counts.done==2 and (.data.entries[1]|has("deferred_policy")|not)' <<< "$CAPTURED_STDOUT"
+    jq -e '.inputs.ack_requested and (.inputs.size_policy | .mode=="warn-only" and .max_prompt_bytes==7000 and .max_bundle_bytes==30000)' .apr/rounds/default/round_1.meta.json
+    jq -e '(.inputs.ack_requested|not) and (.inputs.size_policy | .mode=="strict" and .max_prompt_bytes==8000 and .max_bundle_bytes==40000)' .apr/rounds/default/round_2.meta.json
+    jq -e '.trust.composer_preview.status=="matched"' .apr/rounds/default/round_1.meta.json
+    jq -e '.trust.composer_preview==null' .apr/rounds/default/round_2.meta.json
+    [[ $(cat "$APR_QUEUE_VERIFY_LOG") == $'1\n1\n0' ]]
 }
 
 @test "busy handoff: a detached refusal preserves strict lint when another process drains the queue" {

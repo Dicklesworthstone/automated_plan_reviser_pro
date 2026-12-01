@@ -1059,9 +1059,12 @@ The original attempt retains its busy outcome and `deferred_queue_entry_id`
 identifies its queued successor. Use `apr robot queue status` to inspect it
 and `apr robot queue run` to drain it.
 
-Deferred entries retain the workflow, round, requested implementation flag
-and strict-lint requirement. The runner validates current project documents
-and uses the runner's environment, as with `queue add`. An occupied local
+Deferred entries retain the workflow, round, requested implementation flag,
+ACK setting, size policy and both byte limits. An enabled strict lint or
+composer verification check stays enabled on drain. The runner validates
+the current project documents and supplies the remote host or pool and its
+credentials. Configure that route on the runner when the destination matters.
+Ordinary `queue add` entries use the runner's policies. An occupied local
 round, a partial answer, a possibly related new Oracle session or an earlier
 producer attempt prevents automatic handoff. Queue workers apply their own
 busy policy. `--force` and `--no-lint` are incompatible with this option.

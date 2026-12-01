@@ -4183,7 +4183,12 @@ queue_validate_events() {
             (.entry_id|type=="string" and test("^[A-Za-z0-9_.-]+$")) and
             (.event_id|type=="string" and length>0) and
             (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
-                ((has("strict_lint")|not) or (.strict_lint|type=="boolean"))
+                ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
+                ((has("deferred_policy")|not) or (.deferred_policy |
+                    (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
+                    (.mode|IN("strict","warn-only","auto-trim")) and
+                    (.max_prompt_bytes|natural and .>0 and .<1000000000) and
+                    (.max_bundle_bytes|natural and .>0 and .<1000000000)))
              elif .event=="start" then (.runner_id|type=="string" and length>0) and (.started_at|stamp)
              elif .event=="bind" then (.run_id|type=="string" and length>0) and
                 (.ledger_path|type=="string" and length>0) and (.run_record_path|type=="string" and length>0)
@@ -4313,7 +4318,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl,strict_lint}
+        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy}
         elif $event=="start" then {runner_id,started_at,runner_pid}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
         elif $event=="wait" then {waiting_code,waiting_since,execution}
@@ -4375,8 +4380,11 @@ queue_defer_refused_run() {
             ' "$metadata" >/dev/null 2>&1 || return 1
     done
     id="entry-$APR_LEDGER_RUN_ID"
-    payload=$(jq -nc --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
-        --arg strict "${APR_FAIL_ON_WARN:-0}" '{round:$round,include_impl:$include,strict_lint:($strict=="1")}') || return "$EXIT_CONFIG_ERROR"
+    payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
+        --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" '
+        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),
+            deferred_policy:{verify_composer:($verify=="1"),require_ack:($ack=="1"),mode,max_prompt_bytes,max_bundle_bytes}}
+    ' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
     queue_mutate "$APR_RUN_WORKFLOW" enqueue "$id" "$payload" >/dev/null || return $?
     APR_DEFERRED_QUEUE_ENTRY="$id"
 }
@@ -4706,6 +4714,22 @@ queue_try_reuse() (
     queue_mutate "$workflow" reuse "$id" "$payload" >/dev/null
 )
 
+# Apply one request's accepted policy to both resume proof and new execution.
+# A subshell isolates the following FIFO entry from these scoped overrides.
+queue_with_request_policy() (
+    local entry="$1" policy verify
+    shift
+    if jq -e '.strict_lint==true' <<< "$entry" >/dev/null; then export APR_FAIL_ON_WARN=1; fi
+    if jq -e 'has("deferred_policy")' <<< "$entry" >/dev/null; then
+        policy=$(jq -er '.deferred_policy | [.mode,.max_prompt_bytes,.max_bundle_bytes,
+            (if .require_ack then 1 else 0 end),(if .verify_composer then 1 else 0 end)] | @tsv' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+        IFS=$'\t' read -r APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK verify <<< "$policy"
+        export APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK
+        if [[ "$verify" == 1 ]]; then export APR_VERIFY_COMPOSER=1; fi
+    fi
+    "$@"
+)
+
 queue_run_data() (
     local workflow="$1" maximum="$2" status entry id round include runner result=0 processed=0 failures=0 code=ok
     local launch launch_exit stderr_file observed recovery
@@ -4738,9 +4762,7 @@ queue_run_data() (
                     '.+{processed:$processed,failures:$failures,code:"busy",blocked:{kind:"queue_admission",entry_id:$id,round:$round}}' <<< "$status"
                 return "$EXIT_BUSY_ERROR"
             fi
-            local strict_lint="${APR_FAIL_ON_WARN:-0}"
-            if [[ $(jq -r '.strict_lint // false' <<< "$entry") == true ]]; then strict_lint=1; fi
-            if APR_FAIL_ON_WARN="$strict_lint" queue_try_reuse "$workflow" "$id" "$round" "$include"; then
+            if queue_with_request_policy "$entry" queue_try_reuse "$workflow" "$id" "$round" "$include"; then
                 processed=$((processed+1))
                 continue
             else
@@ -4774,12 +4796,11 @@ queue_run_data() (
                 WORKFLOW="$workflow"; INCLUDE_IMPL="$include"
                 # A direct-run escape hatch never waives FIFO entry validity.
                 export APR_NO_LINT=0
-                export APR_FAIL_ON_WARN="$strict_lint"
                 RUN_ENQUEUE_IF_BUSY=false
                 export APR_QUEUE_ENTRY_ID="$id"
                 export APR_BUSY_WAIT_SECONDS="$wait_seconds"
                 ORACLE_BUSY_WAIT_SECONDS="$wait_seconds"
-                robot_run "$round"
+                queue_with_request_policy "$entry" robot_run "$round"
             ) 2> "$stderr_file" || launch_exit=$?
             printf '%s\n' "$launch" > "$runner/$id.launch.json" || return "$EXIT_CONFIG_ERROR"
             # Launch acknowledgement is not completion. Failed pre-launch
