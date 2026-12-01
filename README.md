@@ -1777,7 +1777,13 @@ new attempts. An occupied output without matching evidence keeps the existing
 validation failure and preserves the answer.
 
 Queue busy waits default to `infinite`; ordinary human/robot defaults remain
-unchanged. An explicit finite `APR_BUSY_WAIT_SECONDS` exhaustion records a
+unchanged. If a direct run holds the head request's round lock, the runner
+leaves that request queued and waits. It rechecks cancellation and FIFO order
+between attempts, then checks for a reusable answer once the lock clears.
+An admission timeout returns exit 12 with `data.blocked.kind: "queue_admission"`
+in robot output. The request stays queued so the next runner can try again.
+Admission and Oracle each use the configured wait budget. If an Oracle
+attempt exhausts an explicit finite `APR_BUSY_WAIT_SECONDS`, APR records a
 `wait` event and keeps the request pending (`running`, `waiting_code: "busy"`),
 stopping later jobs with exit 12. It never silently replays that attempt. Inspect
 its ledger and cancel the held entry before intentionally adding another

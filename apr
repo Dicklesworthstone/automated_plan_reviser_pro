@@ -4568,6 +4568,9 @@ queue_try_reuse() (
 queue_run_data() (
     local workflow="$1" maximum="$2" status entry id round include runner result=0 processed=0 failures=0 code=ok
     local launch launch_exit stderr_file observed recovery
+    local wait_seconds=infinite waiting_entry='' wait_started=0 wait_delay=0 remaining
+    # Use the same validated decimal budget for local admission and Oracle.
+    [[ -z "${APR_BUSY_WAIT_SECONDS:-}" ]] || wait_seconds="$ORACLE_BUSY_WAIT_SECONDS"
     umask 077
     mkdir -p "$CONFIG_DIR/.locks" "$CONFIG_DIR/queue/.runners/$workflow" || return "$EXIT_CONFIG_ERROR"
     # FD9 lives through the worker handoff. A crashed controller cannot permit
@@ -4589,11 +4592,33 @@ queue_run_data() (
         id=$(jq -r .entry_id <<< "$entry"); round=$(jq -r .round <<< "$entry"); include=$(jq -r .include_impl <<< "$entry")
         stderr_file="$runner/$id.stderr"
         if [[ "$recovery" == false ]]; then
+            if [[ "$waiting_entry" == "$id" && "$wait_seconds" != infinite ]] && ((SECONDS - wait_started >= wait_seconds)); then
+                jq -c --arg id "$id" --argjson round "$round" --argjson processed "$processed" --argjson failures "$failures" \
+                    '.+{processed:$processed,failures:$failures,code:"busy",blocked:{kind:"queue_admission",entry_id:$id,round:$round}}' <<< "$status"
+                return "$EXIT_BUSY_ERROR"
+            fi
             if queue_try_reuse "$workflow" "$id" "$round" "$include"; then
                 processed=$((processed+1))
                 continue
             else
                 local reuse_status=$?
+                if [[ "$reuse_status" -eq "$EXIT_BUSY_ERROR" ]]; then
+                    if [[ "$waiting_entry" != "$id" ]]; then
+                        waiting_entry="$id"; wait_started=$SECONDS; wait_delay=$ORACLE_BUSY_MIN_SLEEP
+                        print_info "Queue entry $id is waiting for round $round in workflow $workflow (budget: $wait_seconds)"
+                    fi
+                    if [[ "$wait_seconds" != infinite ]]; then
+                        remaining=$((wait_seconds - (SECONDS - wait_started)))
+                        ((remaining > 0)) || continue
+                        ((wait_delay <= remaining)) || wait_delay=$remaining
+                    fi
+                    sleep "$wait_delay"
+                    wait_delay=$((wait_delay * 2))
+                    ((wait_delay <= ORACLE_BUSY_MAX_SLEEP)) || wait_delay=$ORACLE_BUSY_MAX_SLEEP
+                    # Reselect from history so canceling a waiting request
+                    # unblocks the next one without starting the canceled round.
+                    continue
+                fi
                 [[ "$reuse_status" -eq 1 ]] || return "$reuse_status"
             fi
             queue_mutate "$workflow" start "$id" "$(jq -nc --arg runner "${runner##*/}" --arg stamp "$(iso_timestamp)" --argjson pid "${BASHPID:-$$}" \
@@ -4607,8 +4632,8 @@ queue_run_data() (
                 # A direct-run escape hatch never waives FIFO entry validity.
                 export APR_NO_LINT=0
                 export APR_QUEUE_ENTRY_ID="$id"
-                export APR_BUSY_WAIT_SECONDS="${APR_BUSY_WAIT_SECONDS:-infinite}"
-                ORACLE_BUSY_WAIT_SECONDS="$APR_BUSY_WAIT_SECONDS"
+                export APR_BUSY_WAIT_SECONDS="$wait_seconds"
+                ORACLE_BUSY_WAIT_SECONDS="$wait_seconds"
                 robot_run "$round"
             ) 2> "$stderr_file" || launch_exit=$?
             printf '%s\n' "$launch" > "$runner/$id.launch.json" || return "$EXIT_CONFIG_ERROR"

@@ -489,11 +489,60 @@ EOF
 
 @test "queue runner: actual busy producer waits then succeeds with matching wait counters" {
     queue_test_producer busy
+    export APR_BUSY_WAIT_SECONDS=08
     bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/enqueue.json"
     capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") -eq 2 ]]
     jq -e '.ok and .data.entries[0].execution.attempts_count==2 and .data.entries[0].execution.busy_wait_count>0' <<< "$CAPTURED_STDOUT"
     [[ $(jq -c .execution .apr/rounds/default/round_1.meta.json) == "$(jq -c .data.entries[0].execution <<< "$CAPTURED_STDOUT")" ]]
+}
+
+@test "queue admission: await a direct worker and reuse its completed review without a second launch" {
+    queue_test_producer slow
+    export APR_QUEUE_RELEASE_FILE="$TEST_DIR/release-direct"
+    unset APR_BUSY_WAIT_SECONDS
+    bash "$APR_SCRIPT" robot run 1 --compact > "$TEST_DIR/direct.json"
+    local run_id; run_id=$(jq -er .data.run_id "$TEST_DIR/direct.json")
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/add.json"
+    bash "$APR_SCRIPT" robot queue run --once --compact > "$TEST_DIR/run.json" 2> "$TEST_DIR/wait.stderr" &
+    local runner=$!
+    for ((i=0;i<300;i++)); do
+        if grep -q 'waiting for round 1' "$TEST_DIR/wait.stderr"; then break; fi
+        kill -0 "$runner" 2>/dev/null || break
+        sleep 0.05
+    done
+    grep -q 'waiting for round 1' "$TEST_DIR/wait.stderr"
+    touch "$APR_QUEUE_RELEASE_FILE"
+    wait "$runner"
+    jq -e --arg id "$run_id" '.ok and .data.processed==1 and
+        (.data.entries[0]|.run_id==$id and .status=="done" and .reused and .execution.attempts_count==0)' "$TEST_DIR/run.json"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+}
+
+@test "queue admission: busy timeout preserves untouched FIFO entries and canceled waits unblock later work" {
+    queue_test_producer
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/add.json"
+    local id; id=$(jq -er .entry_id "$TEST_DIR/add.json")
+    bash "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/later.json"
+    acquire_lock default 1
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/history"
+    capture_streams env APR_BUSY_WAIT_SECONDS=01 bash "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" == 12 && ! -f "$APR_QUEUE_COUNT" ]]
+    jq -e --arg id "$id" '.code=="busy" and .data.processed==0 and .data.counts.queued==2 and
+        .data.blocked=={kind:"queue_admission",entry_id:$id,round:1}' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/history" .apr/queue/default.events.jsonl
+
+    APR_BUSY_WAIT_SECONDS=infinite bash "$APR_SCRIPT" queue run --once --json > "$TEST_DIR/run.json" 2> "$TEST_DIR/wait.stderr" &
+    local runner=$!
+    for ((i=0;i<300;i++)); do
+        if grep -q 'waiting for round 1' "$TEST_DIR/wait.stderr"; then break; fi
+        kill -0 "$runner" 2>/dev/null || break
+        sleep 0.05
+    done
+    bash "$APR_SCRIPT" queue cancel "$id"
+    wait "$runner"
+    jq -e '.counts.canceled==1 and .counts.done==1 and .entries[1].round==2 and .processed==1' "$TEST_DIR/run.json"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
 }
 
 @test "queue runner: completed controller interruption reconciles same run without another producer" {
