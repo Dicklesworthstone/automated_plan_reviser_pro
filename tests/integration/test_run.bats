@@ -1312,3 +1312,57 @@ assert_recovered_run() {
     attempt=$(jq -r .recovery.attempt_path "$ledger")
     [[ -L "$attempt/harvest.md" && -s "$attempt/harvest.md.target" ]]
 }
+
+# Exercise the human CLI through a pseudo-terminal. script(1) on util-linux
+# mirrors both input and stderr to the terminal and propagates the child status.
+confirm_tty() {
+    local answer="$1"
+    shift
+    command -v script >/dev/null || skip "script(1) unavailable"
+    script --version 2>/dev/null | grep -q util-linux || skip "util-linux script(1) required"
+    local command
+    printf -v command '%q ' bash "$APR_SCRIPT" "$@"
+    printf '%s\n' "$answer" | script -qec "$command" /dev/null
+}
+
+@test "run --confirm: declining shows the resolved bundle and leaves existing review evidence intact" {
+    printf 'original review\n' > .apr/rounds/default/round_1.md
+    cat > "$TEST_DIR/bin/oracle" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected Oracle invocation\n' >> "$TEST_DIR/provider_calls"
+exit 91
+EOF
+    run confirm_tty n run 1 --force --confirm --wait
+    [ "$status" -eq 130 ]
+    [[ "$output" == *'Start this review?'* ]]
+    [[ "$output" == *'SPECIFICATION.md'* && "$output" == *'sha256='* ]]
+    [[ ! -e "$TEST_DIR/provider_calls" && ! -e .apr/rounds/default/round_1.meta.json ]]
+    [[ $(cat .apr/rounds/default/round_1.md) == 'original review' ]]
+    local receipt=(.apr/confirmations/default/round_1.*)
+    jq -e '.confirm_enabled and .user_confirmed==false and .round==1 and .workflow=="default"' "${receipt[0]}"
+}
+
+@test "run --confirm: approved prompt hash matches retained producer bytes and metrics" {
+    export MOCK_ORACLE_WRITE_OUTPUT=1
+    run confirm_tty y run 1 --confirm --wait --no-preflight --no-retry
+    [ "$status" -eq 0 ]
+    local ledger=.apr/rounds/default/round_1.meta.json
+    jq -e '.state=="finished" and .launch_confirmation.user_confirmed and
+           .launch_confirmation.prompt_sha256==.inputs.prompt_hash and .launch_confirmation.at!=null' "$ledger"
+    local hash
+    hash=$(jq -r .inputs.prompt_hash "$ledger")
+    [[ "$output" == *"$hash"* ]]
+    jq -e --slurpfile ledger "$ledger" '
+        .rounds[0].launch_confirmation==$ledger[0].launch_confirmation
+    ' .apr/analytics/default/metrics.json
+}
+
+@test "run --confirm: unattended and robot invocations refuse an interactive launch immediately" {
+    run bash "$APR_SCRIPT" run 1 --confirm </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *"requires interactive"* ]]
+    run bash "$APR_SCRIPT" robot run 1 --confirm --compact </dev/null
+    [ "$status" -eq 2 ]
+    [[ "$output" == *'usage_error'* ]]
+    [ ! -e .apr/rounds/default/round_1.meta.json ]
+}

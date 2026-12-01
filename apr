@@ -5008,6 +5008,7 @@ ledger_write_start() {
     jq -nc --arg id "$APR_LEDGER_RUN_ID" --arg workflow "$workflow" --arg round "$round" \
         --arg slug "$slug" --arg config "$config_path" --arg output "$output_path" \
         --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson epoch "$(date +%s)" \
+        --argjson launch_decision "${APR_LAUNCH_DECISION:-null}" \
         --argjson owner "${BASHPID:-$$}" --arg queue_entry "${APR_QUEUE_ENTRY_ID:-}" \
         '{schema_version:"1.0.0",run_id:$id,workflow:$workflow,round:($round|tonumber),slug:$slug,
           state:"started",started_at:$started,started_epoch_s:$epoch,owner_pid:$owner,finished_at:null,duration_ms:null,
@@ -5016,6 +5017,7 @@ ledger_write_start() {
           invocation:{engine:"browser",model:null,thinking_time:null,remote_host:null,oracle_flags_used:[],oracle_args:[]},
           execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]},
           outcome:{ok:null,code:null,exit_code:null,oracle_exit_code:null,output_path:(if $output=="" then null else $output end)}} +
+          (if $launch_decision==null then {} else {launch_confirmation:$launch_decision} end) +
           (if $queue_entry=="" then {} else {queue_entry_id:$queue_entry} end)' \
         > "$candidate" || return "$EXIT_CONFIG_ERROR"
     APR_LEDGER_PENDING="$candidate"
@@ -5719,6 +5721,7 @@ ledger_hold_running_session() {
     APR_LEDGER_RECORD="$candidate"
 }
 
+APR_LAUNCH_DECISION=null
 APR_RUN_ACTIVE=false
 APR_RUN_ROUND=""
 APR_RUN_WORKFLOW=""
@@ -6804,7 +6807,8 @@ collect_round_document_metrics() {
 metrics_run_provenance() {
     jq -c '{run_id,execution,outcome,duration_ms,remote_pool:(.invocation.remote_pool // null),size_policy:(.inputs.size_policy // .validation.size_policy // null),trust:((.trust // {}) + {ledger_schema_version:.schema_version,
         prompt_sha256:.inputs.prompt_hash,ack_requested:.inputs.ack_requested,
-        files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes,trim}]})}' "$1"
+        files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes,trim}]})} +
+        (if .launch_confirmation==null then {} else {launch_confirmation} end)' "$1"
 }
 
 # Derive observed input statistics from the same snapshots passed to Oracle.
@@ -7437,6 +7441,60 @@ EOF
 # Run Revision Round
 # -----------------------------------------------------------------------------
 
+apr_confirm_launch() {
+    local workflow="$1" round="$2" slug="$3" model="$4" thinking="$5" manifest="$6" prompt="$7"
+    local lines="${APR_CONFIRM_LINES:-40}" hash bytes route pool approved=false stamp
+    if [[ ! "$lines" =~ ^(0|[1-9][0-9]{0,5})$ ]]; then
+        print_error "APR_CONFIRM_LINES must be between 0 (all lines) and 999999"
+        return "$EXIT_USAGE_ERROR"
+    fi
+    hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    bytes=$(printf '%s' "$prompt" | LC_ALL=C wc -c) || return "$EXIT_CONFIG_ERROR"
+    if [[ -n "${ORACLE_REMOTE_POOL:-}" ]]; then
+        pool=$(oracle_remote_pool_hosts) || { print_error "Invalid Oracle remote pool"; return "$EXIT_CONFIG_ERROR"; }
+        route=$(jq -r '"pool (selected at launch): "+join(", ")' <<< "$pool") || return "$EXIT_CONFIG_ERROR"
+    elif [[ -n "${ORACLE_REMOTE_HOST:-}" ]]; then
+        route=$(ledger_remote_authority "$ORACLE_REMOTE_HOST")
+        route="${route:-configured remote}"
+    else
+        route="Oracle default"
+    fi
+
+    printf '\nReview before launch\nWorkflow: %s   Round: %s   Slug: %s\n' "$workflow" "$round" "$slug" >&2
+    jq -nr --arg model "$model" --arg thinking "$thinking" --arg route "$route" \
+        '"Engine: browser   Model: \($model|@json)   Thinking time: \($thinking|@json)   Route: \($route)"' >&2 || return "$EXIT_CONFIG_ERROR"
+    printf 'Size policy: %s   Prompt: %d bytes   SHA256: %s\n' "${APR_SIZE_POLICY-strict}" "$bytes" "$hash" >&2
+    format_document_manifest "$manifest" >&2 || return "$EXIT_CONFIG_ERROR"
+
+    # Zero requests the entire prompt. Escape terminal controls only in the
+    # preview. Retained input capture verifies this prompt and manifest again.
+    printf '%s' "$prompt" | jq -Rr --argjson max "$lines" '
+        if $max==0 or input_line_number<=$max then
+            if test("[[:cntrl:]]") then @json else . end
+        elif input_line_number==($max+1) then "… (set APR_CONFIRM_LINES=0 for the full preview)"
+        else empty end' >&2 || return "$EXIT_CONFIG_ERROR"
+    if [[ "$GUM_AVAILABLE" == true ]]; then
+        if gum confirm --default=false "Start this review?"; then approved=true; fi
+    elif confirm "Start this review?"; then
+        approved=true
+    fi
+    stamp=$(iso_timestamp) || return "$EXIT_CONFIG_ERROR"
+    APR_LAUNCH_DECISION=$(jq -nc --arg wf "$workflow" --argjson round "$round" --arg hash "$hash" \
+        --argjson accepted "$approved" --arg at "$stamp" \
+        '{workflow:$wf,round:$round,confirm_enabled:true,user_confirmed:$accepted,at:$at,prompt_sha256:$hash}') || return "$EXIT_CONFIG_ERROR"
+    if [[ "$approved" != true ]]; then
+        # There is no run ledger on decline. Store only the decision metadata
+        # separately so a declined forced rerun preserves the earlier result.
+        local dir="$CONFIG_DIR/confirmations/$workflow" receipt
+        [[ ! -L "$CONFIG_DIR" && ! -L "$CONFIG_DIR/confirmations" && ! -L "$dir" ]] || return "$EXIT_CONFIG_ERROR"
+        (umask 077; mkdir -p "$dir") || return "$EXIT_CONFIG_ERROR"
+        receipt=$(umask 077; mktemp "$dir/round_${round}.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+        printf '%s\n' "$APR_LAUNCH_DECISION" > "$receipt" || return "$EXIT_CONFIG_ERROR"
+        print_info "Review declined"
+        return 130
+    fi
+}
+
 run_round() (
     local round_num="$1"
     while [[ "${#round_num}" -gt 1 && "$round_num" == 0* ]]; do round_num="${round_num#0}";done
@@ -7454,6 +7512,17 @@ run_round() (
     local skip_preflight="${SKIP_PREFLIGHT:-false}"
     local enable_retry="${ENABLE_RETRY:-true}"
     local show_manifest="${SHOW_MANIFEST:-false}"
+    local confirm_run="${RUN_CONFIRM:-false}" APR_LAUNCH_DECISION=null
+    if [[ "$confirm_run" == true ]]; then
+        if [[ "$dry_run" == true || "$render" == true || "$show_manifest" == true ]]; then
+            print_error "--confirm requires an actual run; omit it for a preview"
+            return "$EXIT_USAGE_ERROR"
+        fi
+        if ! can_prompt; then
+            print_error "--confirm requires interactive input and stderr; use --no-confirm for unattended execution"
+            return "$EXIT_USAGE_ERROR"
+        fi
+    fi
     local size_mode="${APR_SIZE_POLICY-strict}"
     if [[ "${APR_NO_LINT:-0}" == 1 && "$size_mode" != strict ]]; then
         apr_emit_error_code_tag usage_error
@@ -7608,48 +7677,6 @@ run_round() (
             return 0
         fi
     fi
-    if [[ "$show_manifest" != true && ( "$dry_run" != true || "$render" == true ) ]]; then
-        if ! check_oracle; then
-            APR_RUN_ERROR_CODE=dependency_missing;apr_emit_error_code_tag dependency_missing
-            print_error "Oracle not available";return "$EXIT_DEPENDENCY_ERROR"
-        fi
-    fi
-
-    # Preserve existing preflight diagnostics/order. The standalone metadata
-    # preview bypasses all Oracle checks, as before.
-    if [[ "$show_manifest" != true ]]; then
-        if [[ "$dry_run" != "true" && "$render" != "true" ]]; then
-            oracle_detect_features full "$thinking_time" || true
-            if [[ -n "$ORACLE_THINKING_TIME_ERROR" ]]; then
-                APR_RUN_ERROR_CODE=dependency_missing
-                apr_emit_error_code_tag dependency_missing
-                print_error "$ORACLE_THINKING_TIME_ERROR"
-                [[ -n "$ORACLE_THINKING_TIME_HINT" ]] && print_info "$ORACLE_THINKING_TIME_HINT"
-                return "$EXIT_DEPENDENCY_ERROR"
-            fi
-        fi
-        if [[ "${APR_NO_LINT:-0}" != 1 && "$skip_preflight" != "true" && "$dry_run" != "true" && "$render" != "true" ]]; then
-            local impl_for_preflight=""
-            [[ "$include_impl" == "true" && -n "$impl_path" ]] && impl_for_preflight="$impl_path"
-            local preflight_result=0
-            preflight_check "$readme_path" "$spec_path" "$impl_for_preflight" true "$thinking_time" || preflight_result=$?
-            if [[ $preflight_result -eq 1 ]]; then
-                print_error "Pre-flight checks failed. Fix the issues above and try again."
-                print_info "Use --no-preflight to skip these checks (not recommended)"
-                exit $EXIT_CONFIG_ERROR
-            fi
-            # preflight_result=2 means warnings only, continue execution.
-        else
-            verbose "Skipping pre-flight checks (skip_preflight=$skip_preflight dry_run=$dry_run render=$render)"
-            local required_path
-            for required_path in "$readme_path" "$spec_path"; do
-                if [[ ! -f "$required_path" ]]; then
-                    print_error "Required file not found: $required_path"
-                    exit $EXIT_CONFIG_ERROR
-                fi
-            done
-        fi
-    fi
     # Keep requested inclusion/reason even when the optional file is absent.
     # Use this same observation for final prompt and attachment selection.
     local manifest result=0
@@ -7768,6 +7795,54 @@ run_round() (
         return 1
     fi
 
+    if [[ "$confirm_run" == true ]]; then
+        # Waiting at the terminal owns no run. An interrupt or decline must
+        # leave previous execution evidence in place.
+        APR_RUN_ACTIVE=false
+        apr_confirm_launch "$workflow" "$round_num" "$slug" "$model" "$thinking_time" "$manifest" "$prompt" || return $?
+        [[ "$resume" == true ]] || APR_RUN_ACTIVE=true
+    fi
+
+    if [[ "$show_manifest" != true && ( "$dry_run" != true || "$render" == true ) ]]; then
+        if ! check_oracle; then
+            APR_RUN_ERROR_CODE=dependency_missing;apr_emit_error_code_tag dependency_missing
+            print_error "Oracle not available";return "$EXIT_DEPENDENCY_ERROR"
+        fi
+    fi
+
+    if [[ "$show_manifest" != true ]]; then
+        if [[ "$dry_run" != "true" && "$render" != "true" ]]; then
+            oracle_detect_features full "$thinking_time" || true
+            if [[ -n "$ORACLE_THINKING_TIME_ERROR" ]]; then
+                APR_RUN_ERROR_CODE=dependency_missing
+                apr_emit_error_code_tag dependency_missing
+                print_error "$ORACLE_THINKING_TIME_ERROR"
+                [[ -n "$ORACLE_THINKING_TIME_HINT" ]] && print_info "$ORACLE_THINKING_TIME_HINT"
+                return "$EXIT_DEPENDENCY_ERROR"
+            fi
+        fi
+        if [[ "${APR_NO_LINT:-0}" != 1 && "$skip_preflight" != "true" && "$dry_run" != "true" && "$render" != "true" ]]; then
+            local impl_for_preflight=""
+            [[ "$include_impl" == "true" && -n "$impl_path" ]] && impl_for_preflight="$impl_path"
+            local preflight_result=0
+            preflight_check "$readme_path" "$spec_path" "$impl_for_preflight" true "$thinking_time" || preflight_result=$?
+            if [[ $preflight_result -eq 1 ]]; then
+                print_error "Pre-flight checks failed. Fix the issues above and try again."
+                print_info "Use --no-preflight to skip these checks (not recommended)"
+                exit $EXIT_CONFIG_ERROR
+            fi
+            # preflight_result=2 means warnings only, continue execution.
+        else
+            verbose "Skipping pre-flight checks (skip_preflight=$skip_preflight dry_run=$dry_run render=$render)"
+            local required_path
+            for required_path in "$readme_path" "$spec_path"; do
+                if [[ ! -f "$required_path" ]]; then
+                    print_error "Required file not found: $required_path"
+                    exit $EXIT_CONFIG_ERROR
+                fi
+            done
+        fi
+    fi
     # Best-effort Oracle feature detection for accurate dry-run output and
     # to enable optional flags when preflight is skipped.
     # Note: In dry-run/render mode, preflight_check doesn't run, so check_oracle
@@ -11814,6 +11889,7 @@ show_help() {
         gum style --faint "  --round N            Round for lint or workflow explain (default 1)" >&2
         gum style --faint "  --fail-on-warn       Strict local policy; includes fenced prompt examples" >&2
         gum style --faint "  --no-lint            Explicit direct-run bypass, recorded in ledger" >&2
+        gum style --faint "  --confirm            Review the resolved prompt before launching" >&2
         gum style --faint "  --resume             Reuse a proven identical completed run offline" >&2
         gum style --faint "  --force              Intentionally rerun, retaining both answers" >&2
         gum style --faint "  --retry/--no-retry   Enable/disable auto-retry (default: enabled)" >&2
@@ -11939,6 +12015,7 @@ show_help() {
         echo "  --round N            Round for lint or workflow explain (default 1)" >&2
         echo "  --fail-on-warn       Strict local policy; includes fenced prompt examples" >&2
         echo "  --no-lint            Explicit direct-run bypass, recorded in ledger" >&2
+        echo "  --confirm            Review the resolved prompt before launching" >&2
         echo "  --resume             Reuse a proven identical completed run offline" >&2
         echo "  --force              Intentionally rerun, retaining both answers" >&2
         echo "  --retry/--no-retry   Enable/disable auto-retry (default: enabled)" >&2
@@ -12071,6 +12148,7 @@ main() {
     SKIP_PREFLIGHT=false
     RUN_RESUME=false
     RUN_FORCE=false
+    RUN_CONFIRM=false
     ENABLE_RETRY=true
     INTEGRATE_OUTPUT=""
     STATUS_HOURS="${APR_STATUS_HOURS:-72}"
@@ -12090,6 +12168,12 @@ main() {
                 export APR_FAIL_ON_WARN=1;shift ;;
             --no-lint)
                 export APR_NO_LINT=1;shift ;;
+            --confirm|--no-confirm)
+                if [[ "$command" != run ]] && ! is_non_negative_int "$command"; then
+                    print_error "$1 requires run"; return "$EXIT_USAGE_ERROR"
+                fi
+                if [[ "$1" == --confirm ]]; then RUN_CONFIRM=true; else RUN_CONFIRM=false; fi
+                shift ;;
             --resume)
                 if [[ "$command" != run ]] && ! is_non_negative_int "$command"; then
                     print_error "--resume requires run"; return "$EXIT_USAGE_ERROR"

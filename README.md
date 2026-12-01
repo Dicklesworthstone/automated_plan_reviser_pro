@@ -896,6 +896,21 @@ Example CSV export:
 
 Extended reasoning sessions can take 30-60 minutes. APR includes multiple features to ensure these expensive operations succeed reliably.
 
+### Review a round before launch
+
+Run `apr run 5 --confirm` from an interactive terminal to check the selected
+workflow, model, route, document hashes, prompt size and resolved instructions
+before APR starts Oracle. The default preview shows 40 prompt lines.
+`APR_CONFIRM_LINES=0 apr run 5 --confirm` shows the whole prompt. Approval
+applies to the displayed prompt and document hashes. If an input changes before
+APR retains it, the review stops.
+
+An approved run records the decision time and prompt hash in its ledger and
+metrics. Declining exits with status 130 and saves a private decision record in
+`.apr/confirmations/<workflow>/`. Existing round outputs and ledgers stay
+available. Confirmation is opt-in for human runs. Use `--no-confirm` to override
+an earlier `--confirm` in a shell alias.
+
 ### Pre-Flight Validation
 
 Run `apr doctor` to check the Oracle installation before starting a review. It works outside a project. Use `apr doctor --json` for a list of checks with stable IDs, or `apr robot doctor` for the robot response envelope.
