@@ -134,6 +134,32 @@ orphan_fixture() {
     jq -e '.rounds[0].run_id!=null and .rounds[0].documents.readme.char_count>25' .apr/analytics/default/metrics.json
 }
 
+@test "orphan recovery: a recycled local PID cannot keep a verified completed review blocked" {
+    orphan_fixture
+    local record=.apr/rounds/default/round_1.meta.json owner=$$ boot
+    [[ -r /proc/sys/kernel/random/boot_id ]] || skip "Linux process identity fixture"
+    boot=$(cat /proc/sys/kernel/random/boot_id)
+    jq -e --arg prefix "linux|$boot|" '.owner_identity|startswith($prefix)' "$record"
+    local live_identity
+    live_identity=$(apr_process_identity "$owner")
+    jq --argjson pid "$owner" --arg live "$live_identity" '.owner_pid=$pid | .owner_identity=$live' \
+        "$record" > "$TEST_DIR/matching-owner.json"
+    cp "$TEST_DIR/matching-owner.json" "$record"
+    capture_streams bash "$APR_SCRIPT" robot run-status "$APR_ORPHAN_REFERENCE" --compact
+    jq -e '.data.status=="running" and .data.owner_identity_status=="matched"' <<< "$CAPTURED_STDOUT"
+    jq --argjson pid "$owner" --arg identity "linux|$boot|$owner|0" \
+        '.owner_pid=$pid | .owner_identity=$identity' "$record" > "$TEST_DIR/reused-owner.json"
+    cp "$TEST_DIR/reused-owner.json" "$record"
+    capture_streams bash "$APR_SCRIPT" robot run-status "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.status=="unresolved" and .data.owner_pid_signalable==true and .data.owner_identity_status=="reused"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.recovered and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    kill -0 "$owner"
+    [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
+}
+
 @test "orphan recovery: completed recovery is idempotent offline after Oracle prunes its sessions" {
     orphan_fixture
     bash "$APR_SCRIPT" recover "$APR_ORPHAN_REFERENCE" --json > "$TEST_DIR/first.json"

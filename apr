@@ -4487,6 +4487,39 @@ queue_find_run() {
     printf '%s' "$found"
 }
 
+# Bind a PID to its start within a particular boot. If a host cannot supply
+# both observations, retain the conservative PID-only behavior.
+apr_process_identity() {
+    local pid="$1" boot started line
+    local -a fields
+    if [[ -r /proc/sys/kernel/random/boot_id && -r "/proc/$pid/stat" ]]; then
+        boot=$(</proc/sys/kernel/random/boot_id) || return 1
+        line=$(<"/proc/$pid/stat") || return 1
+        # Field 2 is parenthesized and can contain spaces and parentheses.
+        read -r -a fields <<< "${line##*) }"
+        started=${fields[19]:-}
+        [[ "$boot" =~ ^[[:xdigit:]-]{36}$ && "$started" =~ ^[0-9]+$ ]] || return 1
+        printf 'linux|%s|%s|%s' "$boot" "$pid" "$started"
+    elif [[ "$OSTYPE" == darwin* ]]; then
+        boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null) || return 1
+        started=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null) || return 1
+        started=$(LC_ALL=C date -j -u -f '%a %b %e %T %Y' "$started" +%s 2>/dev/null) || return 1
+        [[ "$boot" =~ ^[[:xdigit:]-]{36}$ && "$started" =~ ^[0-9]+$ ]] || return 1
+        printf 'macos|%s|%s|%s' "$boot" "$pid" "$started"
+    else return 1; fi
+}
+
+apr_owner_state() {
+    local pid="$1" record="$2" saved current
+    if ! [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || ((10#$pid > 2147483647)); then printf unknown; return; fi
+    if ! kill -0 "$pid" 2>/dev/null; then printf absent; return; fi
+    saved=$(jq -r '.owner_identity // empty' <<< "$record") || return 1
+    if [[ -z "$saved" ]] || ! current=$(apr_process_identity "$pid"); then printf pid_only
+    elif [[ "$saved" == "$current" ]]; then printf matched
+    elif [[ "${saved%|*}" == "${current%|*}" && "${saved##*|}" =~ ^[0-9]+$ ]]; then printf reused
+    else printf pid_only; fi
+}
+
 queue_observe_run() {
     local workflow="$1" entry="$2" file record state owner output metadata expected id round run_id bound private
     local allow_harvest="${3:-false}"
@@ -4515,7 +4548,7 @@ queue_observe_run() {
                     cmp -s "$private" "$file" || return "$EXIT_CONFIG_ERROR"
                     continue
                 fi
-                if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then sleep 0.2; continue; fi
+                case "$(apr_owner_state "$owner" "$record")" in matched|pid_only) sleep 0.2; continue ;; esac
                 [[ ! -f "$private" || -L "$private" ]] || continue
                 # The terminal may now live in a newer run's predecessor
                 # record. Reconcile the same verified outcome under the round
@@ -4538,7 +4571,9 @@ queue_observe_run() {
             jq -nc --argjson record "$record" --arg path "$file" '{record:$record,run_record_path:$path}'
             return 0
         fi
-        if [[ ! "$owner" =~ ^[0-9]+$ ]] || ! kill -0 "$owner" 2>/dev/null; then
+        local owner_state
+        owner_state=$(apr_owner_state "$owner" "$record") || return "$EXIT_CONFIG_ERROR"
+        if [[ "$owner_state" != matched && "$owner_state" != pid_only ]]; then
             # A worker may publish/link and exit after our started snapshot.
             # Reconcile that exact private record once; a dead started private
             # record remains busy instead of spinning or launching new work.
@@ -4616,8 +4651,7 @@ apr_reconcile_terminal_record() (
         (.state|IN("finished","failed","canceled")) and .inputs.status=="complete"
     ' "$snapshot" >/dev/null || return 1
     owner=$(jq -r '.owner_pid // empty' "$snapshot") || return 1
-    [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)) &&
-        ! kill -0 "$owner" 2>/dev/null || return 1
+    case "$(apr_owner_state "$owner" "$(<"$snapshot")")" in absent|reused) ;; *) return 1 ;; esac
     replay=$(apr_replay_data "$snapshot") || return 1
     state=$(jq -r .state "$snapshot") || return 1
     if [[ "$state" == finished ]]; then
@@ -4705,7 +4739,7 @@ apr_active_run_data() {
         (.run_id|test("^round_[0-9]+\\.[A-Za-z0-9]+$"))
     ' <<< "$record" >/dev/null || return 1
     owner=$(jq -r '.owner_pid // empty' <<< "$record")
-    if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then status=running; fi
+    case "$(apr_owner_state "$owner" "$record")" in matched|pid_only) status=running ;; esac
     jq -c --arg ledger "$canonical" --arg status "$status" '
         {workflow,round,run_id,ledger_path:$ledger,busy:true,status:$status,
          kind:(if $status=="running" then "session_already_running" else "run_unresolved" end),
@@ -5268,7 +5302,8 @@ ledger_publish() (
 # leaves a valid pending record, without invented hashes or terminal success.
 ledger_write_start() {
     local workflow="$1" round="$2" slug="$3" config_path="${4:-}" output_path="${5:-}"
-    local canonical_dir candidate result=0
+    local canonical_dir candidate result=0 owner="${BASHPID:-$$}" identity
+    identity=$(apr_process_identity "$owner") || identity=''
     [[ "$workflow" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]] && is_non_negative_int "$round" || return "$EXIT_USAGE_ERROR"
     canonical_dir="$CONFIG_DIR/rounds/$workflow"
     APR_LEDGER_FILE="$canonical_dir/round_${round}.meta.json"
@@ -5293,7 +5328,7 @@ ledger_write_start() {
         --arg slug "$slug" --arg config "$config_path" --arg output "$output_path" \
         --arg started "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson epoch "$(date +%s)" \
         --argjson launch_decision "${APR_LAUNCH_DECISION:-null}" \
-        --argjson owner "${BASHPID:-$$}" --arg queue_entry "${APR_QUEUE_ENTRY_ID:-}" \
+        --argjson owner "$owner" --arg identity "$identity" --arg queue_entry "${APR_QUEUE_ENTRY_ID:-}" \
         '{schema_version:"1.0.0",run_id:$id,workflow:$workflow,round:($round|tonumber),slug:$slug,
           state:"started",started_at:$started,started_epoch_s:$epoch,owner_pid:$owner,finished_at:null,duration_ms:null,
           config:{path:(if $config=="" then null else $config end),sha256:null},
@@ -5301,6 +5336,7 @@ ledger_write_start() {
           invocation:{engine:"browser",model:null,thinking_time:null,remote_host:null,oracle_flags_used:[],oracle_args:[]},
           execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]},
           outcome:{ok:null,code:null,exit_code:null,oracle_exit_code:null,output_path:(if $output=="" then null else $output end)}} +
+          (if $identity=="" then {} else {owner_identity:$identity} end) +
           (if $launch_decision==null then {} else {launch_confirmation:$launch_decision} end) +
           (if $queue_entry=="" then {} else {queue_entry_id:$queue_entry} end)' \
         > "$candidate" || return "$EXIT_CONFIG_ERROR"
@@ -6254,8 +6290,11 @@ apr_run_finish() {
 
 apr_run_worker_owner() {
     local candidate result=0
+    local owner="${BASHPID:-$$}" identity
+    identity=$(apr_process_identity "$owner") || identity=''
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-owner.XXXXXX") || return "$EXIT_CONFIG_ERROR"
-    jq -c --argjson owner "${BASHPID:-$$}" '.owner_pid=$owner' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson owner "$owner" --arg identity "$identity" '.owner_pid=$owner |
+        if $identity=="" then del(.owner_identity) else .owner_identity=$identity end' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || result=$?
     [[ "$result" -eq 0 ]] || return "$result"
     APR_LEDGER_RECORD="$candidate"
@@ -8705,10 +8744,13 @@ apr_recover_orphan() (
     # the actual kernel lock; an inherited descriptor keeps a useful child safe.
     owner=$(jq -r '.owner_pid // empty' <<< "$record")
     [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)) || return "$EXIT_CONFIG_ERROR"
-    if kill -0 "$owner" 2>/dev/null; then
+    case "$(apr_owner_state "$owner" "$record")" in
+    absent|reused) ;;
+    *)
         print_error "The recorded worker is still alive; wait for it before recovering this run"
         return "$EXIT_BUSY_ERROR"
-    fi
+        ;;
+    esac
     [[ ! -e "$private" && ! -L "$private" ]] || return "$EXIT_CONFIG_ERROR"
     [[ ! -L "$output" && ( ! -e "$output" || -f "$output" ) ]] || return "$EXIT_BUSY_ERROR"
     # Initialize the normal writer with this exact retained generation. No
@@ -8888,7 +8930,7 @@ cmd_recover() {
 # not a reservation or a claim of remote browser liveness.
 apr_run_status_data() {
     local reference="$1" workflow run_id round directory canonical private record current='' stored=''
-    local state status terminal=false current_run=null owner pid_signalable=null source output observed verified=null
+    local state status terminal=false current_run=null owner owner_state='' pid_signalable=null source output observed verified=null
     [[ "$reference" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_USAGE_ERROR"
     workflow="${reference#run:}"; run_id="${workflow#*:}"; workflow="${workflow%%:*}"
     round="${run_id#round_}"; round="${round%%.*}"
@@ -8949,20 +8991,19 @@ apr_run_status_data() {
         esac
     else
         owner=$(jq -r '.owner_pid // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
-        if [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)); then
-            pid_signalable=false
-            if kill -0 "$owner" 2>/dev/null; then pid_signalable=true; fi
-        fi
+        owner_state=$(apr_owner_state "$owner" "$record") || return "$EXIT_CONFIG_ERROR"
+        case "$owner_state" in matched|reused|pid_only) pid_signalable=true ;; absent) pid_signalable=false ;; esac
         if [[ "$state" != started ]]; then status=publication_pending
-        elif [[ "$pid_signalable" == true ]]; then status=running
+        elif [[ "$owner_state" == matched || "$owner_state" == pid_only ]]; then status=running
         else status=unresolved; fi
     fi
     jq -c --arg source "$source" --arg status "$status" --arg reference "$reference" \
         --argjson terminal "$terminal" --argjson current "$current_run" --argjson signalable "$pid_signalable" \
-        --argjson verified "$verified" '
+        --argjson verified "$verified" --arg owner_state "$owner_state" '
         {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
          current:$current,record_path:$source,attach_target:$reference,started_at,finished_at,duration_ms,
-         owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,remote_liveness:"unknown",
+         owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,
+         owner_identity_status:(if $owner_state=="" then null else $owner_state end),remote_liveness:"unknown",
          queue_entry_id:(.queue_entry_id // null),deferred_queue_entry_id:(.deferred_queue_entry_id // null),input_status:.inputs.status,
          composer_preview:(.trust.composer_preview // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),

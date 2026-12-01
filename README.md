@@ -1731,6 +1731,11 @@ document contents, provider arguments and diagnostic text stay out of the stream
 
 #### Recovering an orphaned review
 
+APR records the worker's process start time and boot identifier when available.
+A reused PID from the same boot can then be recognized by `run-status`,
+queue recovery and terminal repair. `owner_identity_status` distinguishes a
+matching process, a reused PID and a PID-only observation on older records.
+
 If the local APR worker stopped after submitting a review, use its retained run
 reference to recover the original completed Oracle session:
 
