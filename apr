@@ -4462,6 +4462,7 @@ queue_find_run() {
 
 queue_observe_run() {
     local workflow="$1" entry="$2" file record state owner output metadata expected id round run_id bound private
+    local allow_harvest="${3:-false}"
     id=$(jq -r .entry_id <<< "$entry"); round=$(jq -r .round <<< "$entry")
     bound=$(jq -r '.run_id // empty' <<< "$entry")
     while :; do
@@ -4515,6 +4516,13 @@ queue_observe_run() {
             # Reconcile that exact private record once; a dead started private
             # record remains busy instead of spinning or launching new work.
             if [[ "$file" != "$private" && -f "$private" && ! -L "$private" ]]; then continue; fi
+            if [[ "$file" == "$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json" ]] &&
+                { [[ "$allow_harvest" == true ]] || jq -e '.recovery.mode=="orphan" and .recovery.status=="recovered"' <<< "$record" >/dev/null; }; then
+                # Recover only this exact queue-bound generation under its own
+                # round lock. A prepared capture can finish entirely offline.
+                apr_recover_orphan "run:$workflow:$run_id" "$id" "$allow_harvest" >/dev/null || return $?
+                continue
+            fi
             print_error "Queue entry $id has a nonterminal run; preserving it without launching a duplicate"
             return "$EXIT_BUSY_ERROR"
         fi
@@ -4747,6 +4755,7 @@ queue_with_request_policy() (
 
 queue_run_data() (
     local workflow="$1" maximum="$2" status entry id round include runner result=0 processed=0 failures=0 code=ok
+    local allow_harvest="${3:-false}" observe_result
     local launch launch_exit stderr_file observed recovery
     local wait_seconds=infinite waiting_entry='' wait_started=0 wait_delay=0 remaining
     # Use the same validated decimal budget for local admission and Oracle.
@@ -4825,7 +4834,14 @@ queue_run_data() (
                 entry=$(jq -c --argjson binding "$(jq -c '.data|{run_id,ledger_path,run_record_path}' <<< "$launch")" '.+$binding' <<< "$entry")
             fi
         fi
-        observed=$(queue_observe_run "$workflow" "$entry") || return $?
+        observe_result=0
+        observed=$(queue_observe_run "$workflow" "$entry" "$allow_harvest") || observe_result=$?
+        if [[ "$observe_result" -ne 0 ]]; then
+            queue_status_data "$workflow" | jq -c --arg id "$id" --argjson round "$round" \
+                --argjson processed "$processed" --argjson failures "$failures" \
+                '.+{processed:$processed,failures:$failures,blocked:{kind:"queue_execution",entry_id:$id,round:$round}}' || return "$EXIT_CONFIG_ERROR"
+            return "$observe_result"
+        fi
         status=$(queue_status_data "$workflow") || return $?
         if jq -e '.record.outcome.code=="busy" and .record.oracle_failure_kind=="busy"' <<< "$observed" >/dev/null &&
             ! jq -e --arg id "$id" 'any(.entries[];.entry_id==$id and .status=="canceled")' <<< "$status" >/dev/null; then
@@ -4860,6 +4876,7 @@ queue_run_data() (
 
 cmd_queue() {
     local action="${1:-status}" workflow="${WORKFLOW:-default}" result=0 data='{}' code=ok maximum=0 round id
+    local allow_harvest=false
     [[ "$#" -eq 0 ]] || shift
     if ! command -v jq >/dev/null 2>&1; then print_error "Queue commands require jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"; fi
     if [[ "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
@@ -4887,6 +4904,7 @@ cmd_queue() {
                     case "$1" in
                         --once) maximum=1; shift ;;
                         --until-empty) maximum=0; shift ;;
+                        --recover) allow_harvest=true; shift ;;
                         --max)
                             maximum="${2:-}"
                             if [[ ! "$maximum" =~ ^[1-9][0-9]*$ || "${#maximum}" -gt 9 ]]; then result=$EXIT_USAGE_ERROR; break; fi
@@ -4894,7 +4912,7 @@ cmd_queue() {
                         *) result=$EXIT_USAGE_ERROR; break ;;
                     esac
                 done
-                if [[ "$result" -eq 0 ]]; then data=$(queue_run_data "$workflow" "$maximum") || result=$?; fi ;;
+                if [[ "$result" -eq 0 ]]; then data=$(queue_run_data "$workflow" "$maximum" "$allow_harvest") || result=$?; fi ;;
             *) result=$EXIT_USAGE_ERROR ;;
         esac
     fi
@@ -8533,6 +8551,7 @@ apr_recovery_restore_metrics() {
 apr_recover_orphan() (
     trap - EXIT INT TERM
     local reference="$1" workflow run_id round directory component canonical private snapshot record replay
+    local expected_entry="${2:-}" allow_harvest="${3:-true}"
     local owner state output base_output source marker marker_hash session metadata evidence after attempt candidate
     local result=0 capture output_metadata source_hash transcript_hash evidence_hash remote counters_source
     [[ "$reference" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_USAGE_ERROR"
@@ -8555,8 +8574,9 @@ apr_recover_orphan() (
     snapshot=$(mktemp "$directory/orphan-source.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     cat "$canonical" > "$snapshot" && chmod 400 "$snapshot" || return "$EXIT_CONFIG_ERROR"
     ledger_validate < "$snapshot" || return "$EXIT_CONFIG_ERROR"
-    jq -e --arg workflow "$workflow" --arg id "$run_id" --argjson round "$round" '
+    jq -e --arg workflow "$workflow" --arg id "$run_id" --argjson round "$round" --arg entry "$expected_entry" '
         .workflow==$workflow and .run_id==$id and .round==$round and .inputs.status=="complete" and
+        ($entry=="" or .queue_entry_id==$entry) and
         (.state|IN("started","finished"))
     ' "$snapshot" >/dev/null || return "$EXIT_CONFIG_ERROR"
     cmp -s "$canonical" "$snapshot" || return "$EXIT_BUSY_ERROR"
@@ -8623,6 +8643,7 @@ apr_recover_orphan() (
         apr_orphan_recovery_evidence "$snapshot" "$directory" || return $?
         source=$(jq -r .recovery.output_path "$snapshot")
     else
+        [[ "$allow_harvest" == true ]] || return "$EXIT_BUSY_ERROR"
         if [[ -e "$output" ]] && { [[ ! -f "$APR_RUN_OUTPUT" || -L "$APR_RUN_OUTPUT" ]] || ! cmp -s "$output" "$APR_RUN_OUTPUT"; }; then
             print_error "The round output conflicts with this producer; retained it without harvesting"
             return "$EXIT_BUSY_ERROR"
@@ -11936,7 +11957,7 @@ robot_help() {
             recover: "Recover an orphaned run from its verified completed session without a new review (recover run:<workflow>:<run_id>)",
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
-            queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--once|--until-empty|--max N], doctor",
+            queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--recover] [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",
@@ -12045,7 +12066,7 @@ cmd_robot() {
                 [[ "$robot_cmd" == workflow ]] || { robot_fail usage_error '{}' "Migration options require workflow migrate"; return $?; }
                 robot_args+=("$1"); shift
                 ;;
-            --once|--until-empty|--max)
+            --once|--until-empty|--max|--recover)
                 if [[ "$robot_cmd" != queue ]]; then robot_fail usage_error '{}' "Queue option requires the queue command"; return $?; fi
                 robot_args+=("$1")
                 if [[ "$1" == --max ]]; then
@@ -12576,7 +12597,7 @@ main() {
                 [[ "$command" == workflow ]] || { print_error "Migration options require workflow migrate"; return "$EXIT_USAGE_ERROR"; }
                 positional_args+=("$1"); shift
                 ;;
-            --once|--until-empty|--max)
+            --once|--until-empty|--max|--recover)
                 if [[ "$command" != queue ]]; then print_error "Queue option requires the queue command"; return "$EXIT_USAGE_ERROR"; fi
                 positional_args+=("$1")
                 if [[ "$1" == --max ]]; then

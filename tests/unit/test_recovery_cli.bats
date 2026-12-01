@@ -182,6 +182,54 @@ orphan_fixture() {
     [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
 }
 
+queue_orphan_fixture() {
+    queue_append_event default enqueue orphan-request '{"round":1,"include_impl":false}' >/dev/null
+    queue_append_event default start orphan-request "$(jq -nc --arg stamp "$(iso_timestamp)" '{runner_id:"old-runner",started_at:$stamp}')" >/dev/null
+    export APR_QUEUE_ENTRY_ID=orphan-request
+    orphan_fixture
+    unset APR_QUEUE_ENTRY_ID
+    bash "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/next-entry.json"
+}
+
+@test "queue orphan recovery: an opted-in drain harvests the exact original and serves the next FIFO request" {
+    queue_orphan_fixture
+    capture_streams bash "$APR_SCRIPT" robot queue run --recover --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$APR_ORPHAN_ID" '.ok and .data.processed==2 and .data.counts.done==2 and
+        .data.entries[0].run_id==$id and .data.entries[0].execution.attempts_count==2 and
+        .data.entries[1].reused and .data.entries[1].run_id==$id' <<< "$CAPTURED_STDOUT"
+    [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 && ! -e "$APR_ORPHAN_NETWORK" ]]
+    jq -e '.[0]=="session" and .[2]=="--harvest"' "$APR_ORPHAN_CALLS"
+    cmp "$APR_ORPHAN_EXPECTED" .apr/rounds/default/round_1.md
+}
+
+@test "queue orphan recovery: an unverified capture holds the FIFO and keeps the original ledger" {
+    queue_orphan_fixture
+    export APR_ORPHAN_MODE=unverified
+    capture_streams bash "$APR_SCRIPT" robot queue run --recover --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.code=="config_error" and .data.blocked.entry_id=="orphan-request" and
+        .data.counts.running==1 and .data.counts.queued==1' <<< "$CAPTURED_STDOUT"
+    [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 && ! -e .apr/rounds/default/round_1.md ]]
+    cmp "$TEST_DIR/original-started.json" .apr/rounds/default/round_1.meta.json
+}
+
+@test "queue orphan recovery: a replacement controller finishes an interrupted verified capture offline" {
+    queue_orphan_fixture
+    capture_streams bash -c '
+        source "$1"
+        ledger_write_finish_success() { return 4; }
+        cmd_recover "$2"
+    ' _ "$TEST_DIR/apr_functions.bash" "$APR_ORPHAN_REFERENCE"
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    export APR_ORPHAN_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" queue run --once --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$APR_ORPHAN_ID" '.counts.done==1 and .counts.queued==1 and .entries[0].run_id==$id' <<< "$CAPTURED_STDOUT"
+    [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 && ! -e "$APR_ORPHAN_NETWORK" ]]
+    cmp "$APR_ORPHAN_EXPECTED" .apr/rounds/default/round_1.md
+}
+
 @test "orphan recovery: legacy records retain honest incomplete counters instead of inventing an exit" {
     orphan_fixture
     jq 'del(.execution_checkpoint) | .execution={attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]}' \

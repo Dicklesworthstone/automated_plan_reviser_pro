@@ -1763,6 +1763,7 @@ apr queue add 2 --include-impl
 apr queue status
 apr queue run                      # FIFO until empty; waits for each result
 apr queue run --once                # Process one request
+apr queue run --recover             # Harvest verified orphaned reviews and continue draining
 apr queue run --max 5               # Bound the number processed
 apr queue cancel <entry-id>         # Retain history and any active worker
 apr queue doctor --json             # Inspect state and trailing-record warnings
@@ -1902,6 +1903,15 @@ even after a later rerun has finished. It verifies the original queue binding,
 saved inputs and successful answer, preserving the newer run's canonical ledger
 and both generations' outputs. Changed, ambiguous or unsafe predecessor records
 remain unresolved.
+
+If the worker died before publishing its answer, use `apr queue run --recover`
+or `apr robot queue run --recover --compact`. The runner checks the queue entry
+and run identity under the round lock, then uses the same verified session
+harvest as `apr recover`. On success it records the original execution counters
+and continues to the next request. An unverified harvest holds the FIFO and
+reports the blocked entry and round. If a previous recovery already saved and
+verified the answer, an ordinary drain can finish publication offline.
+
 Unresolved started executions or altered completed output block later work
 and preserve useful files. A new request can reuse the current successful round
 offline. APR checks local lint, the selected document manifest, prompt and
