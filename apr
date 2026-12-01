@@ -6316,6 +6316,7 @@ APR_LAUNCH_DECISION=null
 APR_DEFERRED_QUEUE_ENTRY=''
 APR_QUEUE_BIND_BEFORE_SUBMIT=false
 RUN_ENQUEUE_IF_BUSY=false
+RESULT_TIMEOUT=''
 APR_RUN_ACTIVE=false
 APR_RUN_ROUND=""
 APR_RUN_WORKFLOW=""
@@ -9085,6 +9086,7 @@ cmd_recover() {
 # not a reservation or a claim of remote browser liveness.
 apr_run_status_data() {
     local reference="$1" workflow run_id round directory canonical private record current='' stored=''
+    local include_answer="${2:-false}" answer=null
     local state status terminal=false current_run=null owner owner_state='' pid_signalable=null source output observed verified=null
     [[ "$reference" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_USAGE_ERROR"
     workflow="${reference#run:}"; run_id="${workflow#*:}"; workflow="${workflow%%:*}"
@@ -9134,12 +9136,17 @@ apr_run_status_data() {
                 status=output_unverified; verified=false
                 output=$(jq -r '.outcome.output_path // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
                 if [[ -n "$output" && -f "$output" && -r "$output" ]] && metrics_execution_path_safe "$output" &&
-                    observed=$(document_file_metadata "$output" readme required) &&
-                    jq -e --argjson observed "$observed" '
-                        (.output_observation.sha256|type=="string" and test("^[a-f0-9]{64}$")) and
-                        .output_observation.sha256==$observed.sha256 and .output_observation.bytes==$observed.bytes and $observed.bytes>0
-                    ' <<< "$record" >/dev/null; then
+                    { if [[ "$include_answer" == true ]]; then observed=$(apr_observe_stream "$output" true);
+                      else observed=$(document_file_metadata "$output" readme required); fi; } &&
+                    jq -e --argjson expected "$(jq -c .output_observation <<< "$record")" '
+                        .bytes>0 and .bytes==$expected.bytes and .sha256==$expected.sha256
+                    ' <<< "$observed" >/dev/null; then
                     status=completed; verified=true
+                    if [[ "$include_answer" == true ]]; then
+                        answer=$(jq -c '(.base64|@base64d) as $text |
+                            if ($text|@base64)==.base64 then {sha256,bytes,content:$text}
+                            else {sha256,bytes,content_base64:.base64} end' <<< "$observed") || return "$EXIT_CONFIG_ERROR"
+                    fi
                 fi ;;
             failed|canceled) status="$state" ;;
             *) return "$EXIT_CONFIG_ERROR" ;;
@@ -9152,10 +9159,10 @@ apr_run_status_data() {
         elif [[ "$owner_state" == matched || "$owner_state" == pid_only ]]; then status=running
         else status=unresolved; fi
     fi
-    jq -c --arg source "$source" --arg status "$status" --arg reference "$reference" \
+    printf '%s\n' "$record" "$answer" | jq -sc --arg source "$source" --arg status "$status" --arg reference "$reference" \
         --argjson terminal "$terminal" --argjson current "$current_run" --argjson signalable "$pid_signalable" \
         --argjson verified "$verified" --arg owner_state "$owner_state" '
-        {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
+        .[1] as $answer | .[0] | {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
          current:$current,record_path:$source,attach_target:$reference,started_at,finished_at,duration_ms,
          owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,
          owner_identity_status:(if $owner_state=="" then null else $owner_state end),remote_liveness:"unknown",
@@ -9163,7 +9170,8 @@ apr_run_status_data() {
          composer_preview:(.trust.composer_preview // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
-    ' <<< "$record" || return "$EXIT_CONFIG_ERROR"
+         + (if $answer==null then {} else {answer:$answer} end)
+    ' || return "$EXIT_CONFIG_ERROR"
     [[ "$status" != output_unverified ]] || return "$EXIT_CONFIG_ERROR"
 }
 
@@ -9216,6 +9224,58 @@ cmd_tail() (
         fi
     done
 )
+
+cmd_result() {
+    local reference="${1:-}" wait="${WAIT_MODE:-false}" timeout="${RESULT_TIMEOUT:-}" start=$SECONDS
+    local code=ok data='{}' status result=0 recorded_exit='' hint=''
+    if ! command -v jq >/dev/null 2>&1; then
+        print_error "Collecting a review result requires jq"; return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    if [[ "$#" != 1 || ( -n "$timeout" && ! "$timeout" =~ ^[0-9]{1,9}$ ) ||
+        "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
+        code=usage_error; hint="Use apr result run:<workflow>:<run-id> [--wait] [--timeout SECONDS]"
+    else
+        while :; do
+            data=$(apr_run_status_data "$reference" true) || result=$?
+            if [[ "$result" -ne 0 ]]; then
+                code=config_error; [[ "$result" != "$EXIT_USAGE_ERROR" ]] || code=usage_error
+                hint="Check the exact run reference and retained ledger and answer"
+                break
+            fi
+            status=$(jq -r .status <<< "$data") || return "$EXIT_CONFIG_ERROR"
+            case "$status" in
+                completed) break ;;
+                failed|canceled)
+                    code=$(jq -r '.outcome.code // "internal_error"' <<< "$data")
+                    recorded_exit=$(jq -r '.outcome.exit_code | select(.>0 and .<=255 and floor==.)' <<< "$data")
+                    hint="Inspect this run's recorded outcome and queue receipt"; break ;;
+                unresolved) code=busy; hint="Inspect this run with apr run-status or recover the original completed review"; break ;;
+                publication_pending)
+                    if ! jq -e '.owner_identity_status|IN("matched","pid_only")' <<< "$data" >/dev/null; then
+                        code=busy; hint="Terminal publication was interrupted; inspect the retained run"; break
+                    fi ;;
+            esac
+            if [[ "$wait" != true && -z "$timeout" ]]; then code=busy; hint="The review is still in progress"; break; fi
+            if [[ -n "$timeout" ]] && (( SECONDS-start >= 10#$timeout )); then
+                code=busy; hint="Wait timed out; use the same run reference to collect the result later"; break
+            fi
+            sleep 0.5
+        done
+    fi
+    [[ -n "$data" ]] || data=$(jq -nc --arg ref "$reference" '{attach_target:$ref}')
+    if [[ "$ROBOT_MODE" == true ]]; then
+        robot_json "$([[ "$code" == ok ]] && printf true || printf false)" "$code" "$data" "$hint"
+    elif [[ "${STATS_JSON:-false}" == true ]]; then
+        printf '%s\n' "$data"
+        [[ "$code" == ok ]] || print_error "$hint"
+    elif [[ "$code" == ok ]]; then
+        jq -jr '.answer | .content_base64 // (.content|@base64)' <<< "$data" | base64 --decode || return "$EXIT_CONFIG_ERROR"
+    else
+        print_error "$hint"
+    fi
+    if [[ -n "$recorded_exit" ]]; then return "$recorded_exit"; fi
+    return "$(apr_exit_code_for_code "$code")"
+}
 
 cmd_run_status() {
     local reference="${1:-}" result=0 data='' code=ok
@@ -11938,6 +11998,7 @@ robot_run() (
     session_id=$(oracle_session_wait)
     monitoring_hint="Session identity pending; use 'apr attach run:$workflow:$APR_LEDGER_RUN_ID' once Oracle allocates it"
     [[ -z "$session_id" ]] || monitoring_hint="Use 'apr attach $session_id' to monitor"
+    monitoring_hint+=". Collect this answer with 'apr robot result run:$workflow:$APR_LEDGER_RUN_ID --wait'"
     data=$(jq -nc \
         --arg slug "$session_id" --arg requested_slug "$slug" \
         --arg attach_target "run:$workflow:$APR_LEDGER_RUN_ID" \
@@ -12319,6 +12380,7 @@ robot_help() {
             bundle: "Export a private diagnostic snapshot offline (bundle run:<workflow>:<run_id>)",
             recover: "Recover an orphaned run from its verified completed session without a new review (recover run:<workflow>:<run_id>)",
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
+            result: "Retrieve the verified answer for one run reference, optionally waiting for its completion",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
             queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--recover] [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
@@ -12425,6 +12487,14 @@ cmd_robot() {
                 [[ "$robot_cmd" == replay ]] || { robot_fail usage_error '{}' "--include-bytes requires replay"; return $?; }
                 REPLAY_INCLUDE_BYTES=true; shift
                 ;;
+            --wait|--timeout)
+                [[ "$robot_cmd" == result ]] || { robot_fail usage_error '{}' "This wait option requires result"; return $?; }
+                WAIT_MODE=true
+                if [[ "$1" == --timeout ]]; then
+                    [[ "${2:-}" =~ ^[0-9]{1,9}$ ]] || { robot_fail usage_error '{}' "Timeout requires nonnegative seconds"; return $?; }
+                    RESULT_TIMEOUT="$2"; shift
+                fi
+                shift ;;
             --all|--apply|--yes)
                 [[ "$robot_cmd" == workflow ]] || { robot_fail usage_error '{}' "Migration options require workflow migrate"; return $?; }
                 robot_args+=("$1"); shift
@@ -12525,6 +12595,9 @@ cmd_robot() {
         run-status)
             cmd_run_status "${robot_args[@]}"
             ;;
+        result)
+            cmd_result "${robot_args[@]}"
+            ;;
         queue)
             cmd_queue "${robot_args[@]}"
             ;;
@@ -12582,6 +12655,7 @@ show_help() {
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
+        echo "    result <run:...>     Collect this run's verified answer (--wait or --timeout SECONDS)" >&2
         echo "    tail <run:...>       Read review events as JSONL (--follow to stream)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
@@ -12710,6 +12784,7 @@ show_help() {
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
+        echo "    result <run:...>     Collect this run's verified answer (--wait or --timeout SECONDS)" >&2
         echo "    tail <run:...>       Read review events as JSONL (--follow to stream)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
@@ -12840,7 +12915,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|bundle|recover|run-status|tail|robot|workflow) ;;
+            doctor|lint|queue|replay|bundle|recover|run-status|result|tail|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -12977,6 +13052,9 @@ main() {
                 WAIT_MODE=true
                 shift
                 ;;
+            --timeout)
+                [[ "$command" == result && "${2:-}" =~ ^[0-9]{1,9}$ ]] || { print_error "Use result --timeout SECONDS"; return "$EXIT_USAGE_ERROR"; }
+                RESULT_TIMEOUT="$2"; shift 2 ;;
             --login)
                 MANUAL_LOGIN=true
                 shift
@@ -13165,6 +13243,9 @@ main() {
             ;;
         run-status)
             cmd_run_status "${positional_args[@]}"
+            ;;
+        result)
+            cmd_result "${positional_args[@]}"
             ;;
         tail)
             cmd_tail "$tail_follow" "${positional_args[@]}"

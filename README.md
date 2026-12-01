@@ -1716,6 +1716,22 @@ contents. Historical generations use their own private terminal records,
 never a newer round's answer. Conflicting or unsafe records fail closed.
 Input custody can be independently reverified using `apr replay`.
 
+To collect the answer from the same run, use the launch response's exact
+`attach_target`. This also works after a forced rerun has replaced the current
+generation for that round.
+
+```bash
+apr result run:default:round_5.ABC123 --wait > review.md
+apr robot result run:default:round_5.ABC123 --timeout 120 --compact
+```
+
+The human command writes the verified answer bytes to stdout. Robot mode
+returns the same answer in `data.answer.content`, alongside its SHA-256 and
+byte count. For non-UTF-8 data it uses `content_base64`. The default is a
+single check. `--wait` follows the run and `--timeout SECONDS` sets a limit on
+waiting. A timeout returns `busy` and leaves the review running. A failed or
+canceled review returns its recorded failure code.
+
 #### Stream a review's progress
 
 Set `APR_EVENT_LOG=1` when starting a human, robot, or queued review to retain

@@ -212,6 +212,45 @@ assert_latest_review_readers() {
     cmp "$APR_RESUME_CALLS" "$TEST_DIR/calls-after-move"
 }
 
+@test "result: a run reference returns its exact verified answer after a forced successor" {
+    resume_forced_reader_fixture
+    local old latest
+    old=$(jq -r '.run_id' ".apr/runs/default/$RESUME_READER_ID/prior.meta.json")
+    latest="run:default:$RESUME_READER_ID"
+    capture_streams bash "$APR_SCRIPT" robot result "run:default:$old" --wait --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$old" --rawfile expected "$TEST_DIR/reader-original-answer" \
+        '.ok and .data.run_id==$id and .data.current==false and .data.output_verified and
+         .data.answer.content==$expected and .data.answer.bytes==($expected|utf8bytelength)' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$latest" > "$TEST_DIR/result.md"
+    cmp "$TEST_DIR/result.md" "$RESUME_READER_OUTPUT"
+    printf 'Unverified modification\n' >> "$RESUME_READER_ORIGINAL"
+    capture_streams bash "$APR_SCRIPT" robot result "run:default:$old" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.answer==null' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+}
+
+@test "result: wait returns the detached review on its original reference" {
+    sed '/^output=/i\
+if [[ " $* " == *" --write-output "* ]]; then while [[ ! -e "$APR_RESUME_RELEASE" ]]; do sleep 0.2; done; fi
+' "$TEST_DIR/provider-bin/oracle" > "$TEST_DIR/paused-oracle"
+    cp "$TEST_DIR/paused-oracle" "$TEST_DIR/provider-bin/oracle"
+    export APR_RESUME_RELEASE="$TEST_DIR/release"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local reference
+    reference=$(jq -er '.data|select(.status=="running")|.attach_target' <<< "$CAPTURED_STDOUT")
+    (sleep 1; touch "$APR_RESUME_RELEASE") &
+    local release_pid=$!
+    capture_streams bash "$APR_SCRIPT" robot result "$reference" --timeout 20 --compact
+    wait "$release_pid"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg target "$reference" --rawfile original .apr/rounds/default/round_1.md \
+        '.data.attach_target==$target and .data.answer.content==$original' <<< "$CAPTURED_STDOUT"
+    [[ $(wc -l < "$APR_RESUME_REVIEWS") -eq 1 ]]
+}
+
 @test "resume: human and robot reuse identical completed work offline without replacing provenance" {
     resume_completed_fixture
     export APR_CHECK_UPDATES=1

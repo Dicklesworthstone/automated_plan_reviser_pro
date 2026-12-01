@@ -160,6 +160,32 @@ orphan_fixture() {
     [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
 }
 
+@test "result: a bounded observer can time out then collect the same recovered run" {
+    orphan_fixture
+    local ledger=.apr/rounds/default/round_1.meta.json
+    jq --argjson owner "$$" '.owner_pid=$owner | del(.owner_identity)' "$ledger" > "$TEST_DIR/live-observation.json"
+    cp "$TEST_DIR/live-observation.json" "$ledger"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_ORPHAN_REFERENCE" --timeout 0 --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy" and .data.status=="running" and (.hint|contains("timed out"))' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_ORPHAN_CALLS" ]]
+    bash "$APR_SCRIPT" robot result "$APR_ORPHAN_REFERENCE" --timeout 20 --compact > "$TEST_DIR/wait.json" &
+    local watcher=$!
+    sleep 0.3
+    jq '.owner_pid=2147483647' "$ledger" > "$TEST_DIR/original-dead.json"
+    # An observer holding no locks must also release an unresolved run rather
+    # than block indefinitely when its local worker exits.
+    mv "$TEST_DIR/original-dead.json" "$ledger"
+    local exit_code=0
+    wait "$watcher" || exit_code=$?
+    [[ "$exit_code" -eq 12 ]]
+    jq -e '.data.status=="unresolved" and .data.answer==null' "$TEST_DIR/wait.json"
+    bash "$APR_SCRIPT" recover "$APR_ORPHAN_REFERENCE" --json > "$TEST_DIR/recovered.json"
+    bash "$APR_SCRIPT" result "$APR_ORPHAN_REFERENCE" --wait > "$TEST_DIR/answer.md"
+    cmp "$TEST_DIR/answer.md" "$APR_ORPHAN_EXPECTED"
+    [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
+}
+
 @test "orphan recovery: completed recovery is idempotent offline after Oracle prunes its sessions" {
     orphan_fixture
     bash "$APR_SCRIPT" recover "$APR_ORPHAN_REFERENCE" --json > "$TEST_DIR/first.json"
@@ -254,6 +280,17 @@ queue_orphan_fixture() {
     jq -e --arg id "$APR_ORPHAN_ID" '.counts.done==1 and .counts.queued==1 and .entries[0].run_id==$id' <<< "$CAPTURED_STDOUT"
     [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 && ! -e "$APR_ORPHAN_NETWORK" ]]
     cmp "$APR_ORPHAN_EXPECTED" .apr/rounds/default/round_1.md
+}
+
+@test "result: terminal failure preserves the producer outcome and never emits a partial answer" {
+    orphan_fixture
+    ledger_write_finish_error internal_error 17 "$APR_RUN_OUTPUT" 81
+    ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_ORPHAN_REFERENCE" --wait --compact
+    [[ "$CAPTURED_STATUS" -eq 17 ]]
+    jq -e '.ok==false and .code=="internal_error" and .data.status=="failed" and
+        .data.outcome.oracle_exit_code==81 and .data.answer==null' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_ORPHAN_CALLS" ]]
 }
 
 @test "orphan recovery: legacy records retain honest incomplete counters instead of inventing an exit" {
