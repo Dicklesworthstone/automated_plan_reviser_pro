@@ -49,6 +49,61 @@ EOF
     export PATH="$TEST_DIR/bin:$PATH" APR_LINT_PRODUCERS="$TEST_DIR/producers"
 }
 
+@test "lint credentials: selected files warn by location and strict runs refuse before Oracle" {
+    lint_fixture
+    local token; printf -v token 'ghp_%036d' 17
+    printf '\nexample ghp_short then %s\n' "$token" >> IMPL.md
+    printf 'A risk-management-process-for-continuous-delivery example.\n' >> README.md
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e 'all(.warnings[]; .details.kind!="possible_credential")' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" lint 1 --include-impl --json
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e 'any(.warnings[]; .source.file=="IMPL.md" and .source.line==10 and .details.hits==[{line:10,family:"github_token"}])' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --include-impl --fail-on-warn --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -f "$APR_LINT_PRODUCERS" && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    export APR_SECRET_SCAN_ALLOW_SHA256
+    APR_SECRET_SCAN_ALLOW_SHA256=$(document_sha256_stdin < IMPL.md)
+    capture_streams bash "$APR_SCRIPT" lint 1 --include-impl --fail-on-warn --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    printf 'Changed after fixture approval.\n' >> IMPL.md
+    capture_streams bash "$APR_SCRIPT" lint 1 --include-impl --fail-on-warn --json
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+}
+
+@test "lint credentials: assembled instructions are scanned and overlapping QC errors omit credential text" {
+    lint_fixture
+    local token; printf -v token 'sk-%040d' 18
+    printf '  Example Authorization: Bearer %s\n' "$token" >> .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e 'any(.warnings[]; .source.label=="prompt" and .details.kind=="possible_credential")' <<< "$CAPTURED_STDOUT"
+    printf '  TODO: replace sk-example and %s\n' "$token" >> .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e 'any(.errors[]; any(.details.hits[]?; .text=="[credential-bearing line omitted]"))' <<< "$CAPTURED_STDOUT"
+}
+
+@test "lint credentials: strict capture checks the snapshot when the lint read saw other bytes" {
+    lint_fixture
+    local token; printf -v token 'xoxb-%036d' 19
+    printf 'Illustrative private token %s\n' "$token" >> SPEC.md
+    export APR_TEST_SPEC_SIZE
+    APR_TEST_SPEC_SIZE=$(wc -c < SPEC.md); APR_TEST_SPEC_SIZE=${APR_TEST_SPEC_SIZE//[[:space:]]/}
+    cat > "$TEST_DIR/bin/head" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$#" == 2 && "$1" == -c && "$2" == "$APR_TEST_SPEC_SIZE" ]]; then
+    tr '[:alnum:]' 'X'
+else
+    exec /usr/bin/head "$@"
+fi
+EOF
+    chmod +x "$TEST_DIR/bin/head"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --fail-on-warn --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -f "$APR_LINT_PRODUCERS" && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    assert_json_value "$CAPTURED_STDOUT" .code attachment_mismatch
+}
+
 @test "lint policies: fenced examples pass and outside placeholders retain precise failures" {
     local prompt=$'A useful review.\n```bash\n${EXAMPLE} {{README}} TODO: example\n```\nDone.'
     capture_streams prompt_quality_check "$prompt" '' example

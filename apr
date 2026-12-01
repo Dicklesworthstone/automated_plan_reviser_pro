@@ -1360,6 +1360,43 @@ PROMPT_QC_REASON=""
 PROMPT_QC_DETAILS=""
 PROMPT_QC_HITS='[]'
 
+# Keep diagnostic snippets free of recognized credentials, including lines
+# that also contain an unrelated prompt placeholder. POSIX awk on older
+# hosts does not always support interval quantifiers.
+APR_CREDENTIAL_AWK='
+    function has_token(s, pattern, min, max,    token) {
+        while (match(s, "(^|[^A-Za-z0-9_])" pattern)) {
+            token=substr(s,RSTART,RLENGTH)
+            s=substr(s,RSTART+RLENGTH)
+            sub(/^[^A-Za-z0-9_]/,"",token)
+            if (length(token)>=min && (!max || length(token)<=max)) return 1
+        }
+        return 0
+    }
+    function credential_family(s,    prefix, tail) {
+        if (s ~ /-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----/) return "private_key"
+        if (index(s,"gh") && has_token(s,"(gh[pousr]_|github_pat_)[A-Za-z0-9_]+",30)) return "github_token"
+        if (index(s,"sk-") && has_token(s,"sk-[A-Za-z0-9_-]+",32)) return "api_key"
+        if (index(s,"xox") && has_token(s,"xox[baprs]-[A-Za-z0-9-]+",24)) return "slack_token"
+        if ((index(s,"AKIA") || index(s,"ASIA")) && has_token(s,"(AKIA|ASIA)[A-Z0-9]+",20,20)) return "aws_access_key"
+        tail=tolower(s)
+        while (match(tail, /(^|[^a-z0-9_])bearer[[:blank:]]+[a-z0-9._~+\/-]+/)) {
+            prefix=substr(tail,RSTART,RLENGTH)
+            tail=substr(tail,RSTART+RLENGTH)
+            sub(/^.*[[:blank:]]/,"",prefix)
+            if (length(prefix)>=20) return "bearer_token"
+        }
+        return ""
+    }
+    function qc_excerpt(s) { return credential_family(s) ? "[credential-bearing line omitted]" : substr(s,1,160) }
+'
+
+apr_credential_hits() {
+    LC_ALL=C awk "$APR_CREDENTIAL_AWK"'
+        { family=credential_family($0); if (family!="" && ++count<=8) print NR, family }
+    '
+}
+
 # Validate that the prompt we send to Oracle/ChatGPT does not contain obvious
 # unexpanded placeholders (e.g. {{README}}). APR does NOT expand mustache-style
 # placeholders; if they appear here, the model will see them verbatim.
@@ -1383,14 +1420,14 @@ prompt_quality_check() {
     [[ "${APR_FAIL_ON_WARN:-0}" != 1 ]] || scan_fences=1
     hits=$(awk -v fences="$scan_fences" -v curly="${APR_ALLOW_CURLY_PLACEHOLDERS:-0}" \
         -v shell="${APR_QC_SHELL_PLACEHOLDERS:-1}" -v quotes="${APR_QC_IGNORE_QUOTES:-0}" \
-        -v allow="${APR_QC_ALLOW_TOKENS:-}" '
+        -v allow="${APR_QC_ALLOW_TOKENS:-}" "$APR_CREDENTIAL_AWK"'
         BEGIN {n=split(allow,allowed,"\n");fence="";width=0;hits=0}
         {
             line=$0;mark=line;sub(/^ ? ? ?/,"",mark)
             # APR directives must never reach the provider unexpanded, even
             # inside examples or when ordinary placeholder checks are relaxed.
             if(index(line,"[[APR:")) {
-                if(hits<8) {print NR "\t" substr($0,1,160);hits++}
+                if(hits<8) {print NR "\t" qc_excerpt($0);hits++}
                 next
             }
             was_fenced=(fence!="")
@@ -1425,7 +1462,7 @@ prompt_quality_check() {
             bad=(curly!=1 && (index(line,"{{")||index(line,"}}")))
             if(shell!=0 && line~/\$\{[^}]+\}|\$[A-Z_][A-Z0-9_]*/)bad=1
             if(line~/<(REPLACE_ME|INSERT|FILL_ME|YOUR_[A-Z_]+)>/ || line~/(^|[^[:alnum:]_])TODO:|(^|[^[:alnum:]_])TBD([^[:alnum:]_]|$)/)bad=1
-            if(bad && hits<8) {print NR "\t" substr($0,1,160);hits++}
+            if(bad && hits<8) {print NR "\t" qc_excerpt($0);hits++}
         }
     ' <<< "$prompt") || return 1
     if [[ -n "$hits" ]]; then
@@ -1442,7 +1479,7 @@ prompt_quality_check() {
 
         cfg_hits=""
         if [[ -n "$config_path" && -f "$config_path" ]]; then
-            cfg_hits=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK"'hits < 8 && (index($0,"{{") || index($0,"}}")) { printf "  %s:%d: %s\n", FILENAME, NR, $0; hits++ }' "$config_path")
+            cfg_hits=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK$APR_CREDENTIAL_AWK"'hits < 8 && (index($0,"{{") || index($0,"}}")) { printf "  %s:%d: %s\n", FILENAME, NR, qc_excerpt($0); hits++ }' "$config_path")
         fi
 
         PROMPT_QC_DETAILS=$(
@@ -3459,6 +3496,39 @@ apr_size_preview_files() {
     print_info "Retained exact preview inputs in $root"
 }
 
+# Report locations only. The allowlist identifies a complete outgoing input
+# by its digest, so editing an approved example makes it eligible for scanning.
+validation_scan_credentials() {
+    local prompt="$1" manifest="$2" source role row hits hash kept
+    local allow=$'\n'"${APR_SECRET_SCAN_ALLOW_SHA256:-}"$'\n'
+    while IFS= read -r row; do
+        role=$(jq -r .role <<< "$row") || return "$EXIT_CONFIG_ERROR"
+        if [[ "$role" == prompt ]]; then
+            source=''
+            hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+            [[ "$allow" != *$'\n'"$hash"$'\n'* ]] || continue
+            hits=$(apr_credential_hits <<< "$prompt") || return "$EXIT_CONFIG_ERROR"
+        else
+            hash=$(jq -r .sha256 <<< "$row") || return "$EXIT_CONFIG_ERROR"
+            [[ "$allow" != *$'\n'"$hash"$'\n'* ]] || continue
+            source=$(jq -r '.path+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"
+            source=${source%.}
+            # Only the retained prefix goes out in auto-trim mode. The
+            # generated marker contains the path already covered by the prompt.
+            kept=$(jq -r '.trim.kept_bytes // .bytes' <<< "$row") || return "$EXIT_CONFIG_ERROR"
+            hits=$(head -c "$kept" < "$source" | apr_credential_hits) || return "$EXIT_CONFIG_ERROR"
+        fi
+        [[ -n "$hits" ]] || continue
+        local line family details
+        read -r line family <<< "$hits"
+        details=$(printf '%s\n' "$hits" | jq -Rsc '{kind:"possible_credential",hits:(split("\n")|
+            map(select(length>0)|split(" ")|{line:(.[0]|tonumber),family:.[1]}))}') || return "$EXIT_CONFIG_ERROR"
+        validation_add_finding warning validation_failed "Possible $family in outgoing $role at line $line" \
+            "Remove the credential before submission; approve a known public fixture only by its exact outgoing SHA-256" \
+            "$source" "$role" "$details" "$line" || return "$EXIT_CONFIG_ERROR"
+    done < <(jq -c '.files[] | select(.included)' <<< "$manifest"; printf '%s\n' '{"role":"prompt"}')
+}
+
 validate_workflow_local() {
     if ! command -v jq >/dev/null 2>&1;then
         print_error "Local validation requires jq";apr_emit_error_code_tag dependency_missing;return "$EXIT_DEPENDENCY_ERROR"
@@ -3635,6 +3705,7 @@ validate_workflow_local() {
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON (assembled prompt)" "Remove unexpanded placeholders" "$config" prompt
                     fi
                     if [[ "$template_result" -eq 0 && -n "$prompt" ]]; then
+                        validation_scan_credentials "$prompt" "$manifest" || return "$EXIT_CONFIG_ERROR"
                         # Count the exact final -p bytes, including UTF-8 and trailing
                         # newlines. Attached document bytes remain in the manifest.
                         prompt_bytes=$(printf '%s' "$prompt" | LC_ALL=C wc -c) || return "$EXIT_CONFIG_ERROR"
@@ -3703,7 +3774,7 @@ validation_apply_resolved() {
 
 render_local_validation() {
     local result="$1" message
-    while IFS= read -r message; do print_error "$message"; done < <(jq -r '.errors[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"+([(.details.hits // [])[]|" Prompt line \(.line): \(.text)"]|join(""))' <<< "$result")
+    while IFS= read -r message; do print_error "$message"; done < <(jq -r '.errors[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"+([(.details.hits // [])[]|select(has("text"))|" Prompt line \(.line): \(.text)"]|join(""))' <<< "$result")
     while IFS= read -r message; do print_warning "$message"; done < <(jq -r '.warnings[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"' <<< "$result")
     while IFS= read -r message; do print_warning "$message"; done < <(jq -r '
         .resolved.size_policy.files[]? | select(.trimmed) |
@@ -5175,6 +5246,19 @@ apr_capture_replay_bundle() {
             cp "$copy_source" "$target" || return "$EXIT_CONFIG_ERROR"
         fi
         metadata=$(document_file_metadata "$target" "$role" required) || return $?
+        # Strict runs also check the retained bytes. A source can change
+        # between the manifest observation and the earlier path-based scan.
+        if [[ "${APR_FAIL_ON_WARN:-0}" == 1 && "${APR_NO_LINT:-0}" != 1 ]]; then
+            local retained_hash retained_hits allowed_hashes=$'\n'"${APR_SECRET_SCAN_ALLOW_SHA256:-}"$'\n'
+            retained_hash=$(jq -r .sha256 <<< "$metadata") || return "$EXIT_CONFIG_ERROR"
+            if [[ "$allowed_hashes" != *$'\n'"$retained_hash"$'\n'* ]]; then
+                retained_hits=$(apr_credential_hits < "$target") || return "$EXIT_CONFIG_ERROR"
+                if [[ -n "$retained_hits" ]]; then
+                    print_error "Credential detected in retained $role before submission (line and family: ${retained_hits%%$'\n'*})"
+                    return "$EXIT_CONFIG_ERROR"
+                fi
+            fi
+        fi
         if ! jq -ne --argjson row "$row" --argjson copy "$metadata" '$row.bytes==$copy.bytes and $row.sha256==$copy.sha256' >/dev/null; then
             print_error "Selected $role bytes changed before capture; refusing a different bundle"
             return "$EXIT_CONFIG_ERROR"

@@ -270,7 +270,12 @@ EOF
     replay_fixture
     dd if=/dev/zero bs=1024 count=900 >> docs/readme/source.md 2> "$TEST_DIR/dd.stderr"
     cp docs/readme/source.md "$TEST_DIR/seeds/large-readme"
-    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry > "$TEST_DIR/run.stdout" 2> "$TEST_DIR/run.stderr"
+    capture_streams env APR_MAX_BUNDLE_BYTES=200000 bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -f "$APR_REPLAY_CAPTURE/count" ]]
+    jq -e 'any(.errors[]; .details.kind=="bundle_budget")' <<< "$CAPTURED_STDOUT"
+    # Admit this intentionally oversized fixture and exercise the full
+    # scan, snapshot and byte-for-byte replay export.
+    APR_MAX_BUNDLE_BYTES=1048576 bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry > "$TEST_DIR/run.stdout" 2> "$TEST_DIR/run.stderr"
     cmp "$TEST_DIR/seeds/large-readme" "$APR_REPLAY_CAPTURE/input-1-1"
     for mode in human robot; do
         if [[ "$mode" == human ]]; then

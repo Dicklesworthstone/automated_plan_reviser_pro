@@ -1758,6 +1758,19 @@ only. Template variants and final generated prompts are checked. JSON-quoted
 manifest filenames escape marker characters without altering actual names;
 authored lines resembling metadata are still checked.
 
+Lint scans the assembled prompt and selected outgoing documents for common
+credential formats, including private-key headers, AWS access key IDs, API and
+GitHub tokens, Slack tokens, and bearer authorization headers. Each warning
+identifies the input, line, and credential family. JSON includes up to eight
+matching lines per input as line numbers and family names. Fenced examples
+are scanned because their contents also go to Oracle. Auto-trim scans the
+retained prefix. A finding warns by default and blocks submission with
+`--fail-on-warn`. For an intentional public test fixture, set
+`APR_SECRET_SCAN_ALLOW_SHA256` to its outgoing SHA-256 from the manifest
+(one digest per line). Approval expires when the input changes. Review the
+outgoing material before approving it. The check recognizes specific patterns
+and leaves submitted bytes intact.
+
 Models outside `5.2 Thinking`/`gpt-5.2-pro` and missing or lighter thinking time
 produce concrete policy warnings. Setup's strong/heavy defaults remain quiet.
 Intentional experiments can set `APR_ALLOW_NONPRO_MODELS=1` and/or
