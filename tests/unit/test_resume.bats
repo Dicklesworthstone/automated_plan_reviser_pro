@@ -53,6 +53,54 @@ resume_completed_fixture() {
     export APR_RESUME_BLOCK=1
 }
 
+@test "integration provenance: retargeting a workflow preserves the reviewed spec, model and generation" {
+    resume_completed_fixture
+    local id original
+    id=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    original=$(document_sha256_stdin < SPECIFICATION.md)
+    cp SPECIFICATION.md future.md
+    sed -e 's/spec: SPECIFICATION.md/spec: future.md/' -e 's/5.2 Thinking/Future Reviewer/' \
+        -e 's@output_dir: .apr/rounds/default@output_dir: future-output@' \
+        .apr/workflows/default.yaml > "$TEST_DIR/retargeted.yaml"
+    cp "$TEST_DIR/retargeted.yaml" .apr/workflows/default.yaml
+    mkdir future-output
+    printf 'An unrelated review for the newly configured destination.\n' > future-output/round_1.md
+    capture_streams bash "$APR_SCRIPT" robot integrate 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$id" --arg hash "$original" '.data as $d | $d.spec_path=="SPECIFICATION.md" and
+        $d.provenance=={source:"run_ledger",run_id:$id,reviewer_model:"5.2 Thinking",spec_status:"matched",
+            reviewed_spec_sha256:$hash,current_spec_sha256:$hash} and
+        ($d.prompt|contains("Future Reviewer") or contains("future.md") or contains("unrelated review")|not)' <<< "$CAPTURED_STDOUT"
+    printf 'A revision after the review.\n' >> SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" integrate 1 --quiet
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *'specification document at: SPECIFICATION.md'* &&
+       "$CAPTURED_STDOUT" == *'specification has changed since this review'* && "$CAPTURED_STDERR" == *'have changed since run'* ]]
+    local human="$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot integrate 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(jq -r .data.prompt <<< "$CAPTURED_STDOUT") == "$human" ]]
+    jq -e '.data.provenance | .spec_status=="changed" and .current_spec_sha256!=.reviewed_spec_sha256' <<< "$CAPTURED_STDOUT"
+    mv SPECIFICATION.md "$TEST_DIR/original-spec-moved"
+    capture_streams bash "$APR_SCRIPT" robot integrate 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .data.kind=="spec_unavailable"' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "integration provenance: prompt exports preserve input files through aliases and hardlinks" {
+    resume_completed_fixture
+    cp SPECIFICATION.md "$TEST_DIR/expected-spec"
+    ln SPECIFICATION.md spec-hardlink
+    ln -s .apr/rounds/default/round_1.md review-symlink
+    local path
+    for path in ./SPECIFICATION.md spec-hardlink review-symlink .apr/rounds/default/round_1.md; do
+        capture_streams bash "$APR_SCRIPT" integrate 1 --output "$path"
+        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    done
+    cmp SPECIFICATION.md "$TEST_DIR/expected-spec"
+    cmp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
 # Give each generation unmistakable content and retain both public files.
 # Readers must use execution evidence, never the original name or file mtime.
 resume_forced_reader_fixture() {

@@ -689,6 +689,16 @@ apr integrate 5 --copy
 apr integrate 5 --output round5_prompt.md
 ```
 
+For a recorded review, the integration prompt names the specification, README,
+and reviewer model selected for that run. Changing the workflow for a later
+round leaves earlier integration targets bound to their original review. If the
+specification has since been edited, the prompt asks the coding agent to
+reconcile the feedback with the current text. A missing original specification
+stops integration. `apr robot integrate` includes the run ID, reviewed and
+current specification hashes, and `spec_status` in `data.provenance`.
+Archives predating the ledger use the current workflow and report
+`spec_status: "unverified"`.
+
 The generated prompt:
 - Includes context priming (instructs Claude to read AGENTS.md, README, spec)
 - Wraps the GPT Pro output in appropriate delimiters

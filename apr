@@ -2933,6 +2933,7 @@ round_review_error() {
 
 round_review_path() {
     local workflow="$1" round="$2" output_dir="${3:-}" optional="${4:-false}"
+    local view="${5:-path}"
     local record content run_id output metadata base retained=false
     local -A seen=()
     if ! is_valid_workflow_name "$workflow" || ! [[ "$round" =~ ^[0-9]{1,9}$ ]]; then
@@ -2959,6 +2960,14 @@ round_review_path() {
         retained=true
         if [[ $(jq -r .state <<< "$content") == finished ]]; then
             output=$(jq -r .outcome.output_path <<< "$content") || return "$EXIT_CONFIG_ERROR"
+            if [[ "$view" == integration && "$output" != "$base" && "$output" != "${base%.md}.${run_id}.md" ]]; then
+                # A workflow's output directory can change after publication.
+                # Confirm the old directory from the same retained generation.
+                local replay saved_dir
+                replay=$(apr_replay_data "$record") || return "$EXIT_CONFIG_ERROR"
+                saved_dir=$(jq -er --arg id "$run_id" 'select(.run_id==$id) | .resolved_config.output_dir | select(length>0)' <<< "$replay") || return "$EXIT_CONFIG_ERROR"
+                base=$(round_output_path "$saved_dir" "$round")
+            fi
             if [[ "$output" != "$base" && "$output" != "${base%.md}.${run_id}.md" ]]; then
                 round_review_error "$workflow" "$round" "successful record names an unexpected output path"
                 return $?
@@ -2971,7 +2980,12 @@ round_review_path() {
                 round_review_error "$workflow" "$round" "latest successful answer is missing, unsafe, or changed: $output"
                 return $?
             fi
-            printf '%s' "$output"
+            if [[ "$view" == integration ]]; then
+                jq -ce '(.inputs.files[]|select(.role=="spec" and .included)) as $spec |
+                    {path:.outcome.output_path,review_sha256:.output_observation.sha256,run_id,
+                     spec_path:$spec.path,spec_sha256:($spec.trim.original_sha256 // $spec.sha256),
+                     readme_path:(.inputs.files[]|select(.role=="readme" and .included)|.path),model:.invocation.model}' <<< "$content"
+            else printf '%s' "$output"; fi
             return 0
         fi
         record="$CONFIG_DIR/runs/$workflow/$run_id/prior.meta.json"
@@ -2985,7 +2999,8 @@ round_review_path() {
         return $?
     fi
     # Archives created before run ledgers retain the original round path.
-    printf '%s' "$base"
+    if [[ "$view" == integration ]]; then jq -nc --arg path "$base" '{path:$path,run_id:null}'
+    else printf '%s' "$base"; fi
 }
 
 # Enumerate logical rounds, including a retained rerun whose first answer is no
@@ -9224,58 +9239,68 @@ diff_rounds() {
 # Integrate - Generate Claude Code integration prompt
 # -----------------------------------------------------------------------------
 
-generate_integration() {
-    local round_num="$1"
-    local workflow="${WORKFLOW:-default}"
-    local output_path="${INTEGRATE_OUTPUT:-}"
-    local copy_to_clipboard="${COPY:-false}"
-
-    verbose "generate_integration: round=$round_num workflow=$workflow output=${output_path:-<stdout>} copy=$copy_to_clipboard"
-
-    # Verify workflow exists
-    local workflow_file="$CONFIG_DIR/workflows/${workflow}.yaml"
-    if [[ ! -f "$workflow_file" ]]; then
-        print_error "Workflow '$workflow' not found"
-        print_info "Run 'apr list' to see available workflows"
-        exit $EXIT_CONFIG_ERROR
+# Shared by both integration entry points. The selector returns the output
+# and its own generation's inputs together, including after a failed rerun.
+prepare_integration() {
+    local workflow="$1" round_num="$2" config="$CONFIG_DIR/workflows/$1.yaml"
+    local rounds_dir selection run_id model reviewer readme=README.md expected actual digest sealed review warning=''
+    integration_problem=workflow_config
+    rounds_dir=$(workflow_output_dir "$workflow") || return "$EXIT_CONFIG_ERROR"
+    integration_problem=review_evidence
+    selection=$(round_review_path "$workflow" "$round_num" "$rounds_dir" false integration) || return "$EXIT_CONFIG_ERROR"
+    round_file=$(jq -r '.path+"."' <<< "$selection"); round_file=${round_file%.}
+    run_id=$(jq -r '.run_id // empty' <<< "$selection")
+    if [[ -z "$run_id" && ! -f "$config" ]]; then
+        integration_problem=workflow_missing; print_error "Workflow '$workflow' not found"; return "$EXIT_CONFIG_ERROR"
     fi
-
-    # Get workflow config
-    local spec_path
-    spec_path=$(yaml_unquote "$(get_config_value "spec" "$workflow_file")")
-    if [[ -z "$spec_path" ]]; then
-        print_error "Spec path not configured in workflow '$workflow'"
-        print_info "Check 'spec:' in $workflow_file"
-        exit $EXIT_CONFIG_ERROR
-    fi
-    if [[ ! -f "$spec_path" ]]; then
-        print_error "Spec file not found: $spec_path"
-        print_info "Check 'spec:' in $workflow_file"
-        exit $EXIT_CONFIG_ERROR
-    fi
-    local reviewer
-    reviewer=$(integration_reviewer_label "$workflow_file")
-
-    local rounds_dir round_file
-    rounds_dir=$(workflow_output_dir "$workflow") || return $?
-    round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir") || return $?
     if [[ ! -f "$round_file" ]]; then
-        print_error "Round $round_num not found for workflow '$workflow'"
-        print_info "Run 'apr history' to see available rounds"
-        exit $EXIT_CONFIG_ERROR
+        integration_problem=round_missing; print_error "Round $round_num not found for workflow '$workflow'"; return "$EXIT_CONFIG_ERROR"
     fi
-
-    local round_size
-    round_size=$(du -h "$round_file" 2>/dev/null | cut -f1)
-
-    # Build the integration prompt
-    local prompt
-    prompt=$(cat <<EOF
-First read ALL of the AGENTS.md file and README.md file super carefully
+    sealed=$(cat < "$round_file" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    sealed=${sealed%.}
+    if [[ -n "$run_id" ]]; then
+        digest=$(printf '%s' "$sealed" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+        if [[ "$digest" != "$(jq -r .review_sha256 <<< "$selection")" ]]; then
+            print_error "The selected review changed while preparing its integration prompt"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        spec_path=$(jq -r '.spec_path+"."' <<< "$selection"); spec_path=${spec_path%.}
+        readme=$(jq -r '.readme_path+"."' <<< "$selection"); readme=${readme%.}
+        model=$(jq -r '.model // empty' <<< "$selection")
+        reviewer="the APR reviewer model${model:+ ($model)}"
+    else
+        integration_problem=workflow_config
+        spec_path=$(get_config_value spec "$config") || return "$EXIT_CONFIG_ERROR"
+        spec_path=$(yaml_unquote "$spec_path")
+        reviewer=$(integration_reviewer_label "$config")
+    fi
+    if [[ -z "$spec_path" || ( ! -f "$spec_path" && ( -n "$run_id" || "$ROBOT_MODE" != true ) ) ]]; then
+        integration_problem=spec_unavailable
+        print_error "The specification selected for this review is unavailable: $spec_path"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    provenance='{"source":"legacy_workflow","spec_status":"unverified","run_id":null}'
+    if [[ -n "$run_id" ]]; then
+        expected=$(jq -er '.spec_sha256 | select(type=="string" and length==64)' <<< "$selection") || return "$EXIT_CONFIG_ERROR"
+        actual=$(document_sha256_stdin < "$spec_path") || return "$EXIT_CONFIG_ERROR"
+        local status=matched
+        if [[ "$actual" != "$expected" ]]; then
+            status=changed
+            warning=$'\nThe specification has changed since this review. Reconcile each recommendation with the current document before applying edits.\n'
+            print_warning "Specification contents have changed since run $run_id: $spec_path"
+        fi
+        provenance=$(jq -nc --arg id "$run_id" --arg model "$model" --arg status "$status" --arg expected "$expected" --arg actual "$actual" \
+            '{source:"run_ledger",run_id:$id,reviewer_model:$model,spec_status:$status,reviewed_spec_sha256:$expected,current_spec_sha256:$actual}') || return "$EXIT_CONFIG_ERROR"
+    fi
+    # Match the historical prompt's removal of trailing review newlines,
+    # after verifying every original byte against the ledger observation.
+    review=$(printf '%s' "$sealed")
+    round_chars=${#review}
+    prompt="First read ALL of the AGENTS.md file and $readme file super carefully
 and understand ALL of both! Then use your code investigation agent mode
 to fully understand the code and technical architecture of the project.
 Read ALL of the specification document at: $spec_path
-
+$warning
 Now integrate the following feedback from $reviewer
 (Round $round_num of the APR iterative refinement process). For each
 suggestion, carefully evaluate whether you agree with the proposed change.
@@ -9285,14 +9310,29 @@ Be meticulous and use ultrathink.
 
 ---
 
-$(cat "$round_file")
-EOF
-)
+$review"
+}
+
+generate_integration() {
+    local round_num="$1" workflow="${WORKFLOW:-default}"
+    local output_path="${INTEGRATE_OUTPUT:-}" copy_to_clipboard="${COPY:-false}"
+    local spec_path round_file prompt round_chars provenance integration_problem round_size
+    prepare_integration "$workflow" "$round_num" || return $?
+    round_size=$(du -h "$round_file" 2>/dev/null | cut -f1)
 
     # Output handling
     if [[ -n "$output_path" ]]; then
-        # Write to file
-        echo "$prompt" > "$output_path"
+        # Reject source aliases before opening the destination. Replace a
+        # regular export by rename, so a late hardlink cannot truncate input.
+        if [[ -L "$output_path" || ( -e "$output_path" && ! -f "$output_path" ) ||
+            "$output_path" -ef "$spec_path" || "$output_path" -ef "$round_file" ]]; then
+            print_error "Choose a regular export path distinct from the specification and selected review"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        local export_dir export_temp
+        export_dir=$(dirname -- "$output_path") || return "$EXIT_CONFIG_ERROR"
+        export_temp=$(umask 077; mktemp "$export_dir/.apr-integrate.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+        printf '%s\n' "$prompt" > "$export_temp" && mv -f -- "$export_temp" "$output_path" || return "$EXIT_CONFIG_ERROR"
         print_success "Integration prompt saved to: $output_path"
     elif [[ "$copy_to_clipboard" == "true" ]]; then
         # Copy to clipboard
@@ -11839,76 +11879,28 @@ robot_integrate() {
         return $?
     fi
 
-    # Verify workflow exists
-    local workflow_file="$CONFIG_DIR/workflows/${workflow}.yaml"
-    if [[ ! -f "$workflow_file" ]]; then
-        robot_fail "usage_error" "$(jq -nc --arg wf "$workflow" '{argument: "workflow", value: $wf}')" "Workflow not found"
+    local spec_path round_file prompt round_chars provenance integration_problem result=0
+    prepare_integration "$workflow" "$round_num" || result=$?
+    if [[ "$result" -ne 0 ]]; then
+        local code=config_error
+        case "$integration_problem" in workflow_missing|round_missing) code=usage_error ;; esac
+        robot_fail "$code" "$(jq -nc --arg kind "$integration_problem" --arg wf "$workflow" '{kind:$kind,workflow:$wf}')" \
+            "Inspect the selected workflow, original specification and retained review"
         return $?
     fi
-
-    # Get spec path
-    local spec_path
-    spec_path=$(yaml_unquote "$(get_config_value "spec" "$workflow_file")")
-    if [[ -z "$spec_path" ]]; then
-        robot_fail "config_error" '{"field":"spec"}' "Spec path not configured in workflow"
-        return $?
-    fi
-    local reviewer
-    reviewer=$(integration_reviewer_label "$workflow_file")
-
-    local rounds_dir round_file
-    if ! rounds_dir=$(workflow_output_dir "$workflow"); then
-        robot_fail config_error "$(jq -nc --arg wf "$workflow" '{kind:"workflow_config",workflow:$wf}')" \
-            "Cannot read the workflow output directory; repair the workflow configuration"
-        return $?
-    fi
-    if ! round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir"); then
-        robot_fail config_error "$(jq -nc --arg round "$round_num" '{kind:"review_evidence",round:$round}')" \
-            "Cannot verify the selected review; inspect its retained ledger and answer"
-        return $?
-    fi
-    if [[ ! -f "$round_file" ]]; then
-        robot_fail "usage_error" "$(jq -nc --arg r "$round_num" --arg wf "$workflow" '{argument: "round", value: $r, workflow: $wf}')" "Round not found"
-        return $?
-    fi
-
-    local round_content round_size
-    round_content=$(cat "$round_file")
-    round_size=${#round_content}
-
-    # Build the integration prompt
-    local prompt
-    prompt=$(cat <<'PROMPT_HEADER'
-First read ALL of the AGENTS.md file and README.md file super carefully
-and understand ALL of both! Then use your code investigation agent mode
-to fully understand the code and technical architecture of the project.
-PROMPT_HEADER
-)
-    prompt+="
-Read ALL of the specification document at: $spec_path
-
-Now integrate the following feedback from $reviewer
-(Round $round_num of the APR iterative refinement process). For each
-suggestion, carefully evaluate whether you agree with the proposed change.
-Then apply the changes you endorse to the specification document.
-
-Be meticulous and use ultrathink.
-
----
-
-$round_content"
 
     local data
     data=$(printf '%s' "$prompt" | jq -Rsc \
         --arg workflow "$workflow" \
         --argjson round "$round_num" \
         --arg spec_path "$spec_path" \
-        --argjson round_size "$round_size" \
+        --argjson provenance "$provenance" --argjson round_size "$round_chars" \
         --argjson prompt_size "${#prompt}" \
         '{
             workflow: $workflow,
             round: $round,
             spec_path: $spec_path,
+            provenance: $provenance,
             prompt: .,
             stats: {
                 round_chars: $round_size,
