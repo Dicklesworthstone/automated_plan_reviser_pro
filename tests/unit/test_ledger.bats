@@ -288,6 +288,7 @@ EOF
 }
 
 @test "ledger writer: actual busy policy counts waiting separately from ordinary retries" {
+    export APR_EVENT_LOG=1
     start_runtime_ledger
     bind_runtime_ledger
     cat > "$TEST_DIR/busy-producer" <<'EOF'
@@ -322,6 +323,7 @@ EOF
         .execution.retries_count==0 and .execution.busy_wait_count==1 and
         .execution.busy_wait_total_ms>=1000 and .execution.retry_reasons==[]
     ' "$APR_LEDGER_FILE"
+    jq -se '[.[]|select(.event_type=="busy_wait" or .event_type=="retry_wait")]|map([.event_type,.fields.attempt])==[["busy_wait",1]]' "$APR_EVENT_FILE"
 }
 
 @test "ledger writer: incomplete output cannot publish successful terminal state" {
@@ -492,6 +494,54 @@ EOF
     [[ ${#retained[@]} -eq 1 && -f "${retained[0]}" ]]
     [[ $(wc -l < "${retained[0]}") -eq 100 ]]
     grep -q 'FAILED producer attempt' "${retained[0]}"
+}
+
+@test "event log: a foreground retry records launch intent, native exits, wait and terminal outcome" {
+    runtime_cli_fixture retry_success
+    export APR_MAX_RETRIES=2 APR_EVENT_LOG=1
+    printf 'Private document marker NEVER_IN_EVENTS.\n' >> SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") == 2 ]]
+    local id; id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    local file=".apr/runs/default/$id/events.jsonl"
+    [[ $(file_mode_octal "$file") == 600 ]]
+    bash "$APR_SCRIPT" tail "$id" -w default > "$TEST_DIR/review-events"
+    cmp "$file" "$TEST_DIR/review-events"
+    jq -se --arg id "$id" 'all(.[];.run_id==$id and .workflow=="default" and .round==1 and .event_version==1 and (.timestamp|fromdateiso8601)>0) and
+        map(.event_type)==["run_started","inputs_bound","producer_starting","producer_exited","retry_wait",
+          "producer_starting","producer_exited","run_terminal"] and
+        ([.[]|select(.event_type=="producer_exited")|.fields.exit_code]==[19,0]) and
+        .[-1].fields=={state:"finished",attempts:2,exit_code:0,code:"ok",recovered:false} and
+        (tostring|contains("NEVER_IN_EVENTS")|not)' "$file"
+    export APR_EVENT_LOG=0
+    capture_streams bash "$APR_SCRIPT" run 2 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local other; other=$(jq -r .run_id .apr/rounds/default/round_2.meta.json)
+    [[ ! -e ".apr/runs/default/$other/events.jsonl" ]]
+    capture_streams bash "$APR_SCRIPT" tail "run:default:$other"
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+}
+
+@test "event log: follow a detached producer from its run reference through terminal publication" {
+    runtime_cli_fixture slow
+    export APR_EVENT_LOG=1 APR_CLI_RELEASE_FILE="$TEST_DIR/release"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local ref id follower i
+    ref=$(jq -er .data.attach_target <<< "$CAPTURED_STDOUT"); id=${ref##*:}
+    bash "$APR_SCRIPT" tail "$ref" --follow > "$TEST_DIR/live.jsonl" &
+    follower=$!
+    for ((i=0;i<200;i++)); do
+        if grep -q 'producer_starting' "$TEST_DIR/live.jsonl"; then break; fi
+        sleep 0.05
+    done
+    touch "$APR_CLI_RELEASE_FILE"
+    [[ "$i" -lt 200 ]]
+    for ((i=0;i<200;i++)); do kill -0 "$follower" 2>/dev/null || break; sleep 0.05; done
+    if kill -0 "$follower" 2>/dev/null; then kill "$follower"; return 1; fi
+    wait "$follower"
+    cmp "$TEST_DIR/live.jsonl" ".apr/runs/default/$id/events.jsonl"
+    jq -se '.[-1].event_type=="run_terminal" and .[-1].fields.code=="ok"' "$TEST_DIR/live.jsonl"
 }
 
 @test "ledger integration: a complete retry publishes only its own answer and retains the failed attempt" {

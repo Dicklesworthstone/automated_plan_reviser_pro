@@ -552,5 +552,11 @@ EOF
 }
 
 @test "orphan recovery: completed submitted conversation survives a nonzero client exit without resubmission" {
+    export APR_EVENT_LOG=1
     check_disconnected_review_recovery completed
+    local id; id=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    bash "$APR_SCRIPT" tail "$id" > "$TEST_DIR/recovery-events.jsonl"
+    jq -se 'map(.event_type)==["run_started","inputs_bound","producer_starting","producer_exited","session_held","run_terminal"] and
+        .[3].fields.exit_code==7 and .[4].fields.status=="completed" and
+        .[-1].fields.recovered and .[-1].fields.attempts==1' "$TEST_DIR/recovery-events.jsonl"
 }

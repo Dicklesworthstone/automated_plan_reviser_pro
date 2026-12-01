@@ -1659,6 +1659,7 @@ run_oracle_once() {
         print_error "Cannot retain producer launch counters; Oracle was not started"
         return 1
     fi
+    apr_run_event producer_starting "$APR_LEDGER_RECORD"
     if [[ -n "${APR_LAUNCH_READY_FILE:-}" ]]; then
         printf '%s\n' "$APR_ATTEMPTS_COUNT" > "$APR_LAUNCH_READY_FILE" 2>/dev/null || true
     fi
@@ -1671,6 +1672,7 @@ run_oracle_once() {
     } 3>&1
     ORACLE_EXIT_CODE="${pipeline_status[0]}"
     ORACLE_FAILURE_KIND=$(oracle_failure_kind "$ORACLE_EXIT_CODE" "$stderr_file")
+    apr_run_event producer_exited "$APR_LEDGER_RECORD" "$ORACLE_EXIT_CODE"
 
     if [[ "${pipeline_status[1]}" -ne 0 ]]; then
         ORACLE_FAILURE_KIND="capture_error"
@@ -1762,6 +1764,7 @@ run_oracle_with_retry() {
 
             # Status diagnostics consume the same wait budget and never replace
             # the last producer's native exit or busy classification.
+            apr_run_event busy_wait "$APR_LEDGER_RECORD"
             probe_seconds=$ORACLE_BUSY_STATUS_TIMEOUT
             if [[ "$ORACLE_BUSY_WAIT_SECONDS" != infinite ]] && ((probe_seconds > remaining)); then
                 probe_seconds=$remaining
@@ -1812,6 +1815,7 @@ run_oracle_with_retry() {
                 ((retry_delay <= remaining)) || retry_delay=$remaining
             fi
             print_info "Retrying in ${retry_delay}s..."
+            apr_run_event retry_wait "$APR_LEDGER_RECORD" "$retry_delay"
             sleep "$retry_delay"
             # Exponential backoff: 10s, 30s, 90s
             backoff=$((backoff * 3))
@@ -5049,12 +5053,39 @@ APR_LEDGER_RECORD=""
 APR_LEDGER_PENDING=""
 APR_LEDGER_DIR=""
 APR_LEDGER_RUN_ID=""
+APR_EVENT_FILE=""
 APR_ATTEMPTS_COUNT=0
 APR_RETRIES_COUNT=0
 APR_BUSY_WAIT_COUNT=0
 APR_BUSY_WAIT_TOTAL_MS=0
 APR_RETRY_REASONS='[]'
 ORACLE_RETRY_SESSION=''
+
+# A run has one producer at a time under the round lock. Write one compact
+# line per observation. A diagnostic write failure cannot authorize another
+# submission, override a native exit, or prevent canonical publication.
+apr_run_event() {
+    [[ -n "$APR_EVENT_FILE" ]] || return 0
+    local event="$1" record="$2" value="${3:-null}" row
+    if metrics_execution_path_safe "$APR_EVENT_FILE" &&
+        [[ -f "$APR_EVENT_FILE" && -n "$record" ]] &&
+        row=$(jq -ce --arg event "$event" --argjson value "$value" --argjson attempt "$APR_ATTEMPTS_COUNT" '
+            {event_version:1,timestamp:(now|todateiso8601),run_id,workflow,round,event_type:$event,
+             fields:(if $event=="run_started" then {queued:(.queue_entry_id!=null)}
+                     elif $event=="inputs_bound" then {documents:([.inputs.manifest.files[]|select(.included)]|length)}
+                     elif $event=="producer_starting" or $event=="busy_wait" then {attempt:$attempt}
+                     elif $event=="retry_wait" then {attempt:$attempt,delay_seconds:$value}
+                     elif $event=="producer_exited" then {attempt:$attempt,exit_code:$value}
+                     elif $event=="session_held" then {status:.retry_guard.status}
+                     elif $event=="run_terminal" then {state,code:.outcome.code,exit_code:.outcome.exit_code,
+                         attempts:.execution.attempts_count,recovered:(.recovery.status=="recovered")}
+                     else {} end)}' "$record") &&
+        printf '%s\n' "$row" >> "$APR_EVENT_FILE"; then
+        return 0
+    fi
+    print_warning "Could not append review progress; consult the run ledger for its recorded outcome"
+    return 0
+}
 
 ledger_reset_execution() {
     APR_ATTEMPTS_COUNT=0
@@ -5114,6 +5145,7 @@ ledger_publish() (
     ln "$candidate" "${candidate}.publish" || return "$EXIT_CONFIG_ERROR"
     mv -f "${candidate}.publish" "$APR_LEDGER_FILE" || result=$?
     [[ "$result" -eq 0 ]] || return "$EXIT_CONFIG_ERROR"
+    if [[ "$initial" == true ]]; then apr_run_event run_started "$candidate"; fi
 )
 
 # Start is deliberately usable before config/doc validation. A process crash
@@ -5126,12 +5158,20 @@ ledger_write_start() {
     APR_LEDGER_FILE="$canonical_dir/round_${round}.meta.json"
     APR_LEDGER_RECORD=""
     APR_LEDGER_PENDING=""
+    APR_EVENT_FILE=""
     APR_LEDGER_RUN_ID=""
     APR_LEDGER_DIR=""
     ledger_reset_execution
     mkdir -p "$canonical_dir" "$CONFIG_DIR/runs/$workflow" || return "$EXIT_CONFIG_ERROR"
     APR_LEDGER_DIR=$(umask 077; mktemp -d "$CONFIG_DIR/runs/$workflow/round_${round}.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     APR_LEDGER_RUN_ID="${APR_LEDGER_DIR##*/}"
+    if [[ "${APR_EVENT_LOG:-0}" == 1 ]]; then
+        if (umask 077; set -C; : > "$APR_LEDGER_DIR/events.jsonl"); then
+            APR_EVENT_FILE="$APR_LEDGER_DIR/events.jsonl"
+        else
+            print_warning "Could not create the review event log; the run ledger remains available"
+        fi
+    fi
     candidate=$(umask 077; mktemp "$canonical_dir/.round_${round}.record.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -nc --arg id "$APR_LEDGER_RUN_ID" --arg workflow "$workflow" --arg round "$round" \
         --arg slug "$slug" --arg config "$config_path" --arg output "$output_path" \
@@ -5792,6 +5832,7 @@ ledger_bind_inputs() {
     ledger_publish "$candidate" || result=$?
     [[ "$result" -eq 0 ]] || return "$result"
     APR_LEDGER_RECORD="$candidate"
+    apr_run_event inputs_bound "$candidate"
 }
 
 ledger_write_finish() {
@@ -5816,6 +5857,7 @@ ledger_write_finish() {
     ledger_publish "$candidate" || result=$?
     [[ "$result" -eq 0 ]] || return "$result"
     APR_LEDGER_RECORD="$candidate"
+    apr_run_event run_terminal "$candidate"
 }
 
 ledger_write_finish_success() {
@@ -5861,6 +5903,7 @@ ledger_hold_submitted_session() {
     ' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || return $?
     APR_LEDGER_RECORD="$candidate"
+    apr_run_event session_held "$candidate"
 }
 
 APR_LAUNCH_DECISION=null
@@ -8519,6 +8562,8 @@ apr_recover_orphan() (
     # execution cleanup trap may turn an unsuccessful inspection into failure.
     APR_LEDGER_FILE="$canonical"; APR_LEDGER_RECORD="$snapshot"
     APR_LEDGER_DIR="$directory"; APR_LEDGER_RUN_ID="$run_id"
+    APR_EVENT_FILE=""
+    [[ ! -f "$directory/events.jsonl" ]] || APR_EVENT_FILE="$directory/events.jsonl"
     APR_RUN_WORKFLOW="$workflow"; APR_RUN_ROUND="$round"
     APR_RUN_OUTPUT="$directory/output.md"; APR_RUN_OUTPUT_PATH="$output"; APR_RUN_PRIOR_OUTPUT=''
     APR_RUN_ACTIVE=false
@@ -8751,6 +8796,56 @@ apr_run_status_data() {
     ' <<< "$record" || return "$EXIT_CONFIG_ERROR"
     [[ "$status" != output_unverified ]] || return "$EXIT_CONFIG_ERROR"
 }
+
+# Read from one descriptor so reruns cannot switch a follower to a different
+# stream. Keep a partial append until its newline becomes visible.
+cmd_tail() (
+    local follow="$1" reference="${2:-}" workflow run_id round directory file line partial='' row final_drain=false
+    if [[ "$#" != 2 ]]; then
+        print_error "Usage: apr tail <run:workflow:run_id|run_id> [--follow]"
+        return "$EXIT_USAGE_ERROR"
+    fi
+    [[ "$reference" == run:* ]] || reference="run:${WORKFLOW:-default}:$reference"
+    if [[ ! "$reference" =~ ^run:([A-Za-z0-9_][A-Za-z0-9._-]*):(round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+)$ ]]; then
+        print_error "Use the exact run reference or run ID returned by APR"
+        return "$EXIT_USAGE_ERROR"
+    fi
+    workflow="${BASH_REMATCH[1]}"; run_id="${BASH_REMATCH[2]}"; round="${BASH_REMATCH[3]}"
+    directory="$CONFIG_DIR/runs/$workflow/$run_id"; file="$directory/events.jsonl"
+    if ! metrics_execution_path_safe "$file" || [[ ! -f "$file" || ! -r "$file" ]]; then
+        print_error "No readable event log for $reference; start the review with APR_EVENT_LOG=1"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    command -v jq >/dev/null || { print_error "Reading review events requires jq"; return "$EXIT_DEPENDENCY_ERROR"; }
+    exec 7< "$file" || return "$EXIT_CONFIG_ERROR"
+    while :; do
+        if IFS= read -r line <&7; then
+            if ! row=$(jq -cse --arg wf "$workflow" --arg id "$run_id" --argjson round "$round" '
+                select(length==1) | .[0] | select(.event_version==1 and .workflow==$wf and
+                    .run_id==$id and .round==$round and (.timestamp|type=="string") and (.fields|type=="object") and
+                    (.event_type|IN("run_started","inputs_bound","producer_starting","producer_exited",
+                        "busy_wait","retry_wait","session_held","run_terminal")))' <<< "$partial$line" 2>/dev/null); then
+                print_error "Invalid event in the retained review log"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            partial=''
+            printf '%s\n' "$row" || return 1
+            if [[ "$follow" == true && $(jq -r .event_type <<< "$row") == run_terminal ]]; then return 0; fi
+        else
+            partial+="$line"
+            if [[ "$follow" != true || "$final_drain" == true ]]; then
+                if [[ -n "$partial" || "$final_drain" == true ]]; then
+                    print_error "The review event log is incomplete; inspect apr run-status $reference"
+                    return "$EXIT_CONFIG_ERROR"
+                fi
+                return 0
+            fi
+            # The terminal event precedes the private terminal link. Drain
+            # once more if publication raced the EOF we just observed.
+            if [[ -f "$directory/terminal.meta.json" ]]; then final_drain=true; else sleep 0.25; fi
+        fi
+    done
+)
 
 cmd_run_status() {
     local reference="${1:-}" result=0 data='' code=ok
@@ -12065,6 +12160,7 @@ show_help() {
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
+        echo "    tail <run:...>       Read review events as JSONL (--follow to stream)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
@@ -12192,6 +12288,7 @@ show_help() {
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
+        echo "    tail <run:...>       Read review events as JSONL (--follow to stream)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
@@ -12321,7 +12418,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|bundle|recover|run-status|robot|workflow) ;;
+            doctor|lint|queue|replay|bundle|recover|run-status|tail|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -12379,9 +12476,13 @@ main() {
     BACKFILL_FORCE=false
 
     local positional_args=()
+    local tail_follow=false
 
     while [[ $# -gt 0 ]]; do
         case $1 in
+            --follow)
+                [[ "$command" == tail ]] || { print_error "--follow requires apr tail"; return "$EXIT_USAGE_ERROR"; }
+                tail_follow=true; shift ;;
             --fail-on-warn)
                 export APR_FAIL_ON_WARN=1;shift ;;
             --no-lint)
@@ -12642,6 +12743,9 @@ main() {
             ;;
         run-status)
             cmd_run_status "${positional_args[@]}"
+            ;;
+        tail)
+            cmd_tail "$tail_follow" "${positional_args[@]}"
             ;;
         queue)
             cmd_queue "${positional_args[@]}"

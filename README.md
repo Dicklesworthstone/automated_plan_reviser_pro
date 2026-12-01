@@ -1654,6 +1654,33 @@ contents. Historical generations use their own private terminal records,
 never a newer round's answer. Conflicting or unsafe records fail closed.
 Input custody can be independently reverified using `apr replay`.
 
+#### Stream a review's progress
+
+Set `APR_EVENT_LOG=1` when starting a human, robot, or queued review to retain
+progress in the private run directory. Use the exact `attach_target` from the
+launch response to read the JSONL from another terminal.
+
+```bash
+APR_EVENT_LOG=1 apr robot run 5 --compact
+apr tail run:default:round_5.ABC123 --follow
+apr tail round_5.ABC123 -w default | jq -c 'select(.event_type=="producer_exited")'
+```
+
+Each line includes `event_version`, a UTC `timestamp`, `workflow`, `round`,
+`run_id`, `event_type`, and `fields`. Events record the start of a run, input
+binding, each producer launch intent and observed exit, busy and retry waits,
+a session held for recovery, and the published ledger outcome. The native
+producer exit and the overall review outcome have separate events. An empty
+or interrupted timeline can end before either observation. Check `run-status`
+for the authoritative ledger and output verification.
+
+`apr tail` prints existing events and exits. With `--follow` it also streams
+subsequent events through the terminal outcome. Ctrl-C stops observation.
+A run held for recovery can remain open until a later `apr recover`. Logging
+is off by default. A logging failure warns and the review continues. Events
+contain run identifiers, timings, counters, and outcome codes. The prompt,
+document contents, provider arguments and diagnostic text stay out of the stream.
+
 #### Recovering an orphaned review
 
 If the local APR worker stopped after submitting a review, use its retained run
