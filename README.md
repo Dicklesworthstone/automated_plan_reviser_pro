@@ -1747,9 +1747,12 @@ inputs, and one verified Oracle session bound to that run's private output.
 When APR retained a running session after a client disconnect, recovery also
 requires that exact session ID and creation time; a later session cannot replace
 it even if Oracle has pruned the original metadata.
-Restore the original `ORACLE_REMOTE_HOST` for a remote review (the recorded
-selected host if the review used a pool). Recovery does not select another pool
-host. Oracle harvest uses the session's saved browser connection and conversation;
+Restore the original `ORACLE_REMOTE_HOST` for a single-host remote review. For
+a pooled review, recovery accepts the original ordered `ORACLE_REMOTE_POOL`
+and a configured `ORACLE_REMOTE_TOKEN`. It restores the host recorded by the
+producer, including during `queue run --recover`, without probing the pool.
+An explicit `ORACLE_REMOTE_HOST` must match the recorded selection. Oracle
+harvest uses the session's saved browser connection and conversation;
 that connection must be reachable from the recovering machine. APR harvests that
 session without submitting another review or rebuilding inputs from today's files.
 Live ownership, uncertain session identity, changed evidence, conflicting output,

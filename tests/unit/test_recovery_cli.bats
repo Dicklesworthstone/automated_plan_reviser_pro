@@ -17,6 +17,7 @@ setup() {
 set -euo pipefail
 jq -nc --args '$ARGS.positional' -- "$@" >> "$APR_ORPHAN_CALLS"
 [[ "$APR_ORPHAN_BLOCK" != 1 ]] || exit 91
+[[ -z "${APR_ORPHAN_EXPECT_HOST:-}" || "${ORACLE_REMOTE_HOST:-}" == "$APR_ORPHAN_EXPECT_HOST" ]] || exit 89
 [[ "$#" -eq 5 && "$1" == session && "$2" == "$APR_ORPHAN_SESSION" && "$3" == --harvest && "$4" == --write-output ]] || exit 92
 output="$5"
 [[ "$output" == "$APR_ORPHAN_DIRECTORY"/orphan-recovery.*/harvest.md ]] || exit 93
@@ -332,7 +333,7 @@ queue_orphan_fixture() {
     cmp "$TEST_DIR/original-started.json" .apr/rounds/default/round_1.meta.json
 }
 
-@test "orphan recovery: pool routing survives checkpoints and recovery without reselection or credential persistence" {
+orphan_pool_routing() {
     export ORACLE_REMOTE_POOL='first.test:9333,second.test:9333'
     export ORACLE_REMOTE_HOST=second.test:9333 ORACLE_REMOTE_TOKEN=fixture-original-pool-token
     APR_REMOTE_ARGS=(--remote-host "$ORACLE_REMOTE_HOST" --remote-token "$ORACLE_REMOTE_TOKEN")
@@ -342,6 +343,30 @@ queue_orphan_fixture() {
            {host:"first.test:9333",code:"ok",detail:"Authenticated Oracle health response",hint:"",capacity:"busy",version:"0.20.0"},
            {host:"second.test:9333",code:"ok",detail:"Authenticated Oracle health response",hint:"",capacity:"available",version:"0.20.0"}]}
     ')
+}
+
+@test "queue orphan recovery: replacement worker restores the original selected member of the same configured pool" {
+    orphan_pool_routing
+    queue_orphan_fixture
+    unset ORACLE_REMOTE_HOST
+    export APR_ORPHAN_EXPECT_HOST=second.test:9333
+    capture_streams env ORACLE_REMOTE_POOL='second.test:9333,first.test:9333' bash "$APR_SCRIPT" robot queue run --recover --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_ORPHAN_CALLS" && ! -e "$APR_ORPHAN_NETWORK" ]]
+    capture_streams env ORACLE_REMOTE_TOKEN='' bash "$APR_SCRIPT" robot queue run --recover --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_ORPHAN_CALLS" && ! -e "$APR_ORPHAN_NETWORK" ]]
+    export ORACLE_REMOTE_TOKEN=fixture-rotated-pool-token
+    capture_streams bash "$APR_SCRIPT" robot queue run --recover --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_ORPHAN_CALLS") == 1 && ! -e "$APR_ORPHAN_NETWORK" ]]
+    jq -e --arg run "$APR_ORPHAN_ID" '.data.counts.done==1 and .data.entries[0].run_id==$run' <<< "$CAPTURED_STDOUT"
+    jq -e --slurpfile before "$TEST_DIR/original-started.json" '
+        .invocation==$before[0].invocation and .execution==$before[0].execution
+    ' "$APR_ORPHAN_DIRECTORY/terminal.meta.json"
+    [[ "$CAPTURED_STDOUT$CAPTURED_STDERR" != *fixture-rotated-pool-token* ]]
+    ! grep -rF 'fixture-rotated-pool-token' .apr
+}
+
+@test "orphan recovery: pool routing survives checkpoints and recovery without reselection or credential persistence" {
+    orphan_pool_routing
     orphan_fixture
     # Harvest uses Oracle's saved session transport, not a new service-pool
     # selection. A changed pool and current service config cannot reroute it.

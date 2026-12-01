@@ -8746,6 +8746,25 @@ apr_recover_orphan() (
             print_error "The retained disconnected session does not match this capture candidate; the run remains unresolved"
             return "$EXIT_CONFIG_ERROR"
         }
+        # A replacement controller ordinarily inherits the pool, not the
+        # producer's per-process selection. Restore only the previously chosen
+        # member of the identical ordered pool. Never probe or select again.
+        if [[ -z "${ORACLE_REMOTE_HOST:-}" && -n "${ORACLE_REMOTE_POOL:-}" ]] &&
+            jq -e '.invocation.remote_pool.selected_host!=null' "$snapshot" >/dev/null; then
+            local hosts
+            hosts=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
+            if [[ -z "${ORACLE_REMOTE_TOKEN:-}" || "$ORACLE_REMOTE_TOKEN" == *[[:cntrl:]]* ]]; then
+                print_error "Restore ORACLE_REMOTE_TOKEN for the original Oracle pool before harvesting"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            if ! ORACLE_REMOTE_HOST=$(jq -er --argjson hosts "$hosts" '.invocation |
+                select(.remote_pool.hosts==$hosts and .remote_pool.selected_host==.remote_host) |
+                .remote_host as $host | select($hosts|index($host)!=null) | $host' "$snapshot"); then
+                print_error "Restore the original ordered ORACLE_REMOTE_POOL or explicitly select the run's original host"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            export ORACLE_REMOTE_HOST
+        fi
         remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
         [[ "$remote" == "$(jq -r '.invocation.remote_host // ""' "$snapshot")" ]] || {
             print_error "Restore this run's original ORACLE_REMOTE_HOST before harvesting its session"
