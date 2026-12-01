@@ -1742,6 +1742,10 @@ run_oracle_with_retry() {
             return 0
         fi
 
+        if [[ "$ORACLE_FAILURE_KIND" == busy && "${RUN_ENQUEUE_IF_BUSY:-false}" == true && -z "${APR_QUEUE_ENTRY_ID:-}" ]]; then
+            return "$EXIT_BUSY_ERROR"
+        fi
+
         if [[ "$ORACLE_FAILURE_KIND" == busy && "$ORACLE_BUSY_WAIT_SECONDS" != 0 ]]; then
             APR_BUSY_WAIT_COUNT=$((APR_BUSY_WAIT_COUNT + 1))
             wait_segment=$SECONDS
@@ -4174,7 +4178,8 @@ queue_validate_events() {
             (.workflow|type=="string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$")) and
             (.entry_id|type=="string" and test("^[A-Za-z0-9_.-]+$")) and
             (.event_id|type=="string" and length>0) and
-            (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean")
+            (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
+                ((has("strict_lint")|not) or (.strict_lint|type=="boolean"))
              elif .event=="start" then (.runner_id|type=="string" and length>0) and (.started_at|stamp)
              elif .event=="bind" then (.run_id|type=="string" and length>0) and
                 (.ledger_path|type=="string" and length>0) and (.run_record_path|type=="string" and length>0)
@@ -4304,7 +4309,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl}
+        if $event=="enqueue" then {round,include_impl,strict_lint}
         elif $event=="start" then {runner_id,started_at,runner_pid}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
         elif $event=="wait" then {waiting_code,waiting_since,execution}
@@ -4344,6 +4349,32 @@ queue_mutate() {
         [[ "$result" -ne "$EXIT_BUSY_ERROR" ]] || sleep 0.05
     done
     return "$result"
+}
+
+# Hand off only one explicit admission refusal. Even a small answer file or
+# unidentifiable new Oracle session makes submission uncertain. Old sessions
+# are excluded by the inventory recorded before this producer started.
+queue_defer_refused_run() {
+    local inventory dir id metadata payload
+    [[ "$ORACLE_FAILURE_KIND" == busy && "$APR_ATTEMPTS_COUNT" == 1 && -z "${APR_QUEUE_ENTRY_ID:-}" && -n "$APR_RUN_OUTPUT" &&
+        ! -e "$APR_RUN_OUTPUT" && ! -L "$APR_RUN_OUTPUT" ]] || return 1
+    inventory=$(cat "$APR_LEDGER_DIR/oracle-session-start") || return 1
+    [[ "${inventory%%$'\n'*}" =~ ^[0-9]+$ ]] || return 1
+    for dir in "${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/"*; do
+        [[ -d "$dir" ]] || continue
+        id=${dir##*/}
+        [[ $'\n'"$inventory"$'\n' != *$'\n'"$id"$'\n'* ]] || continue
+        metadata="$dir/meta.json"
+        [[ ! -L "$dir" && -f "$metadata" && ! -L "$metadata" ]] &&
+            jq -se --arg id "$id" --arg path "$APR_RUN_OUTPUT" '
+                length==1 and (.[0]|.id==$id and (.options.writeOutputPath|type=="string" and length>0 and .!=$path))
+            ' "$metadata" >/dev/null 2>&1 || return 1
+    done
+    id="entry-$APR_LEDGER_RUN_ID"
+    payload=$(jq -nc --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
+        --arg strict "${APR_FAIL_ON_WARN:-0}" '{round:$round,include_impl:$include,strict_lint:($strict=="1")}') || return "$EXIT_CONFIG_ERROR"
+    queue_mutate "$APR_RUN_WORKFLOW" enqueue "$id" "$payload" >/dev/null || return $?
+    APR_DEFERRED_QUEUE_ENTRY="$id"
 }
 
 # Follow only the published round lineage. Private predecessor records name the
@@ -4700,7 +4731,9 @@ queue_run_data() (
                     '.+{processed:$processed,failures:$failures,code:"busy",blocked:{kind:"queue_admission",entry_id:$id,round:$round}}' <<< "$status"
                 return "$EXIT_BUSY_ERROR"
             fi
-            if queue_try_reuse "$workflow" "$id" "$round" "$include"; then
+            local strict_lint="${APR_FAIL_ON_WARN:-0}"
+            if [[ $(jq -r '.strict_lint // false' <<< "$entry") == true ]]; then strict_lint=1; fi
+            if APR_FAIL_ON_WARN="$strict_lint" queue_try_reuse "$workflow" "$id" "$round" "$include"; then
                 processed=$((processed+1))
                 continue
             else
@@ -4734,6 +4767,8 @@ queue_run_data() (
                 WORKFLOW="$workflow"; INCLUDE_IMPL="$include"
                 # A direct-run escape hatch never waives FIFO entry validity.
                 export APR_NO_LINT=0
+                export APR_FAIL_ON_WARN="$strict_lint"
+                RUN_ENQUEUE_IF_BUSY=false
                 export APR_QUEUE_ENTRY_ID="$id"
                 export APR_BUSY_WAIT_SECONDS="$wait_seconds"
                 ORACLE_BUSY_WAIT_SECONDS="$wait_seconds"
@@ -4904,6 +4939,10 @@ ledger_validate() {
         (.round | natural) and (.slug | type=="string" and length>0) and
         (.started_at | timestamp) and
         (.state | IN("started","finished","failed","canceled")) and
+        ((has("deferred_queue_entry_id")|not) or
+            (.deferred_queue_entry_id==("entry-"+.run_id) and .queue_entry_id==null and
+             .state=="failed" and .oracle_failure_kind=="busy" and .outcome.code=="busy" and
+             .execution.attempts_count==1)) and
         (.config | type=="object" and has("path") and has("sha256")) and
         (.config.path | .==null or type=="string") and
         (.config.sha256 | .==null or digest) and
@@ -5765,8 +5804,9 @@ ledger_write_finish() {
         --argjson native "$native" --arg finish "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --argjson now "$now" \
         --argjson attempts "$APR_ATTEMPTS_COUNT" --argjson retries "$APR_RETRIES_COUNT" \
         --argjson busy "$APR_BUSY_WAIT_COUNT" --argjson busy_ms "$APR_BUSY_WAIT_TOTAL_MS" \
-        --argjson reasons "$APR_RETRY_REASONS" --arg failure_kind "${ORACLE_FAILURE_KIND:-}" \
+        --argjson reasons "$APR_RETRY_REASONS" --arg failure_kind "${ORACLE_FAILURE_KIND:-}" --arg deferred "${APR_DEFERRED_QUEUE_ENTRY:-}" \
         '.state=$state | .finished_at=$finish | .duration_ms=([0,($now-.started_epoch_s)*1000]|max) |
+         (if $deferred!="" then .deferred_queue_entry_id=$deferred else . end) |
          (if .inputs.status=="pending" then .inputs.status="failed" else . end) |
          .execution={attempts_count:$attempts,retries_count:$retries,busy_wait_count:$busy,busy_wait_total_ms:$busy_ms,retry_reasons:$reasons} |
          .oracle_failure_kind=(if $failure_kind=="" then null else $failure_kind end) |
@@ -5824,6 +5864,8 @@ ledger_hold_submitted_session() {
 }
 
 APR_LAUNCH_DECISION=null
+APR_DEFERRED_QUEUE_ENTRY=''
+RUN_ENQUEUE_IF_BUSY=false
 APR_RUN_ACTIVE=false
 APR_RUN_ROUND=""
 APR_RUN_WORKFLOW=""
@@ -8703,7 +8745,7 @@ apr_run_status_data() {
         {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
          current:$current,record_path:$source,attach_target:$reference,started_at,finished_at,duration_ms,
          owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,remote_liveness:"unknown",
-         queue_entry_id:(.queue_entry_id // null),input_status:.inputs.status,
+         queue_entry_id:(.queue_entry_id // null),deferred_queue_entry_id:(.deferred_queue_entry_id // null),input_status:.inputs.status,
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
     ' <<< "$record" || return "$EXIT_CONFIG_ERROR"
@@ -10982,6 +11024,13 @@ robot_run() (
     [[ -n "${APR_BUSY_WAIT_SECONDS+x}" ]] || ORACLE_BUSY_WAIT_SECONDS=0
     local busy_policy=retry
     [[ "$ORACLE_BUSY_WAIT_SECONDS" == 0 ]] || busy_policy="wait"
+    if [[ "${RUN_ENQUEUE_IF_BUSY:-false}" == true ]]; then
+        if [[ "$force" == true || "${APR_NO_LINT:-0}" == 1 ]]; then
+            robot_fail usage_error '{"kind":"enqueue_options"}' "--enqueue-if-busy requires lint and cannot force a queued overwrite"
+            return $?
+        fi
+        busy_policy=enqueue
+    fi
 
     verbose "robot_run: round=$round_num workflow=$workflow include_impl=$include_impl"
 
@@ -11250,6 +11299,9 @@ robot_run() (
         APR_LAUNCH_READY_FILE="$ready_file"
         apr_run_worker_owner || exit $?
         run_oracle_recorded "$result_file" "true" "${oracle_args[@]}" || worker_exit=$?
+        if [[ "$busy_policy" == enqueue && "$ORACLE_FAILURE_KIND" == busy ]]; then
+            queue_defer_refused_run || print_warning "Busy review was not deferred; inspect the retained attempt and queue status"
+        fi
         apr_run_finish "$worker_exit" 1
     ) >"$oracle_log" 2>&1 &
     local oracle_pid=$!
@@ -11259,7 +11311,8 @@ robot_run() (
 
     # Verify the process is actually running
     local launch_status="running"
-    if [[ -s "$APR_LEDGER_DIR/terminal.meta.json" ]] || ! kill -0 "$oracle_pid" 2>/dev/null; then
+    if [[ -s "$APR_LEDGER_DIR/terminal.meta.json" ]] || ! kill -0 "$oracle_pid" 2>/dev/null ||
+        { [[ "$busy_policy" == enqueue && -s "$result_file" ]] && [[ $(sed -n '2p' "$result_file") == busy ]]; }; then
         local result_exit=0 result_kind="" result_oracle_exit=""
         wait "$oracle_pid" || result_exit=$?
         APR_RUN_ACTIVE=false
@@ -11283,6 +11336,19 @@ robot_run() (
                 "The client exited with a review marked ${result_kind#session_}; inspect the retained run and use apr recover for a completed conversation"
             return $?
         elif [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
+            if [[ "$busy_policy" == enqueue && -f "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
+                local queued
+                if queued=$(jq -ce --arg id "$APR_LEDGER_RUN_ID" --argjson include "${INCLUDE_IMPL:-false}" '
+                    select(.run_id==$id and .oracle_failure_kind=="busy" and .outcome.code=="busy" and
+                        .deferred_queue_entry_id==("entry-"+$id)) |
+                    {workflow,round,run_id,include_impl:$include,status:"queued",busy:true,policy:"enqueue",
+                     queue_entry_id:.deferred_queue_entry_id,remote_host:.invocation.remote_host,retry_after_ms:null,
+                     oracle_exit:.outcome.oracle_exit_code,attach_target:("run:"+.workflow+":"+.run_id)}
+                ' "$APR_LEDGER_DIR/terminal.meta.json"); then
+                    robot_json true ok "$queued" "Use apr robot queue status to inspect the deferred request"
+                    return 0
+                fi
+            fi
             robot_fail "busy" "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
                 --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
                 '{reason:"oracle_busy", busy:true, policy:$policy, remote_host:($remote|select(length>0) // null),
@@ -11754,6 +11820,7 @@ robot_help() {
             "--no-lint": "Explicitly bypass local lint for run; recorded in ledger",
             "--resume": "Reuse a proven identical completed run offline; active/unresolved executions return busy",
             "--force": "Intentionally rerun and retain both answers; never bypass active run ownership",
+            "--enqueue-if-busy": "Queue a first verified Oracle admission refusal; monitor detached handoff with run-status",
             "-f, --format FORMAT": "Robot output format: json or toon (env: APR_OUTPUT_FORMAT, TOON_DEFAULT_FORMAT)",
             "--stats": "Show token savings statistics (JSON vs TOON byte comparison)",
             "--compact": "Minified JSON output"
@@ -11800,6 +11867,7 @@ cmd_robot() {
     local robot_args=()
     RUN_RESUME=false
     RUN_FORCE=false
+    local RUN_ENQUEUE_IF_BUSY=false
 
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -11811,6 +11879,8 @@ cmd_robot() {
                 RUN_RESUME=true;shift ;;
             --force)
                 RUN_FORCE=true;shift ;;
+            --enqueue-if-busy)
+                RUN_ENQUEUE_IF_BUSY=true;shift ;;
             --round)
                 [[ -n "${2:-}" ]] || { robot_fail usage_error '{}' "--round requires an integer";return $?; }
                 LINT_ROUND="$2";shift 2 ;;
@@ -11893,6 +11963,9 @@ cmd_robot() {
     }
 
     robot_cmd="${robot_cmd:-help}"
+    if [[ "$RUN_ENQUEUE_IF_BUSY" == true && "$robot_cmd" != run ]]; then
+        robot_fail usage_error '{"kind":"run_option"}' "--enqueue-if-busy requires robot run"; return $?
+    fi
     if [[ "$robot_cmd" != run && ( "$RUN_RESUME" == true || "$RUN_FORCE" == true ) ]]; then
         robot_fail usage_error '{"kind":"run_option"}' "--resume and --force require robot run"
         return $?

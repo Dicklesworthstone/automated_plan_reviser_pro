@@ -1042,9 +1042,22 @@ only a successful review attempt ends contention. Probe errors/timeouts cannot
 replace the producer's error. Without a bounded timeout utility, APR skips this
 optional diagnostic and continues its bounded retry policy. APR never attaches
 to another session while polling. Robot launch JSON includes `data.busy_policy`
-(`retry` or `wait`); an active waiting worker remains `running`, with progress in
-its retained log and final classification in its result file. Persistent queue
-integration remains pending; these options do not create or enqueue work.
+(`retry`, `wait`, or `enqueue`). Use `apr robot run 5 --enqueue-if-busy`
+to hand the round to the persistent FIFO after Oracle explicitly refuses
+its first submission with `busy` or `queue_full`. This flag takes precedence
+over the busy wait budget. An immediate handoff returns success with
+`data.status="queued"` and `data.queue_entry_id`. If the launcher has
+already returned `running`, use `apr robot run-status <attach_target>`.
+The original attempt retains its busy outcome and `deferred_queue_entry_id`
+identifies its queued successor. Use `apr robot queue status` to inspect it
+and `apr robot queue run` to drain it.
+
+Deferred entries retain the workflow, round, requested implementation flag
+and strict-lint requirement. The runner validates current project documents
+and uses the runner's environment, as with `queue add`. An occupied local
+round, a partial answer, a possibly related new Oracle session or an earlier
+producer attempt prevents automatic handoff. Queue workers apply their own
+busy policy. `--force` and `--no-lint` are incompatible with this option.
 
 If the worker has already completed successfully at the launch check, APR
 validates and retains its output instead of reporting a startup failure; robot

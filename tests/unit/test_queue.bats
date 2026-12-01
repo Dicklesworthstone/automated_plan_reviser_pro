@@ -372,6 +372,22 @@ count=0
 [[ ! -f "$APR_QUEUE_COUNT" ]] || count=$(cat "$APR_QUEUE_COUNT")
 count=$((count+1)); printf '%s\n' "$count" > "$APR_QUEUE_COUNT"
 printf '%s\n' "$slug" >> "$APR_QUEUE_STARTS"
+if [[ "$APR_QUEUE_MODE" == late_busy ]]; then
+    for ((i=0; i<300; i++)); do [[ ! -f "$APR_QUEUE_RELEASE_FILE" ]] || break; sleep 0.1; done
+    printf 'ERROR: queue_full\n' >&2; exit 7
+fi
+if [[ "$APR_QUEUE_MODE" == prior_failure_busy ]]; then
+    if [[ "$count" == 1 ]]; then printf 'Transient error\n' >&2; exit 19; fi
+    printf 'ERROR: busy\n' >&2; exit 7
+fi
+if [[ "$APR_QUEUE_MODE" == new_session_busy ]]; then
+    mkdir -p "$HOME/.oracle/sessions/new-session"
+    printf 'ERROR: busy\n' >&2; exit 7
+fi
+if [[ "$APR_QUEUE_MODE" == partial_busy ]]; then
+    printf 'Partial provider answer' > "$output"
+    printf 'ERROR: busy\n' >&2; exit 7
+fi
 if [[ "$APR_QUEUE_MODE" == always_busy || ( "$APR_QUEUE_MODE" == busy && "$count" -eq 1 ) ]]; then printf 'ERROR: busy: another review is active\n' >&2; exit 7; fi
 if [[ "$APR_QUEUE_MODE" == failed ]]; then
     printf 'The producer stopped before completing this review' > "$output"
@@ -615,6 +631,63 @@ EOF
     jq -e '.record.state=="finished" and .record.outcome.ok and .record.output_observation.bytes>2000' <<< "$CAPTURED_STDOUT"
     cmp "$TEST_DIR/known-terminal" "$private"
     cmp "$TEST_DIR/retained-terminal" "$private"
+}
+
+@test "busy handoff: immediate refusal durably queues the requested inputs once and drains" {
+    queue_test_producer always_busy
+    export APR_MAX_RETRIES=3 APR_BUSY_WAIT_SECONDS=infinite
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --include-impl --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.ok and .code=="ok" and .data.status=="queued" and .data.policy=="enqueue" and .data.oracle_exit==7 and .data.include_impl' <<< "$CAPTURED_STDOUT"
+    local id; id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    jq -e --arg id "$id" '.deferred_queue_entry_id==$id and .state=="failed" and .outcome.code=="busy"' .apr/rounds/default/round_1.meta.json
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e --arg id "$id" '.data.counts.done==1 and (.data.entries|length)==1 and .data.entries[0].entry_id==$id and .data.entries[0].include_impl' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: a detached refusal preserves strict lint when another process drains the queue" {
+    queue_test_producer late_busy
+    export APR_QUEUE_RELEASE_FILE="$TEST_DIR/release-busy"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --fail-on-warn --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.status=="running" and .data.busy_policy=="enqueue"' <<< "$CAPTURED_STDOUT"
+    local ref terminal; ref=$(jq -er .data.attach_target <<< "$CAPTURED_STDOUT")
+    terminal=$(jq -er .data.run_record_path <<< "$CAPTURED_STDOUT")
+    touch "$APR_QUEUE_RELEASE_FILE"
+    for ((i=0;i<600;i++)); do [[ ! -s "$terminal" ]] || break; sleep 0.05; done
+    capture_streams bash "$APR_SCRIPT" robot run-status "$ref" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.outcome.code=="busy" and (.data.deferred_queue_entry_id|startswith("entry-"))' <<< "$CAPTURED_STDOUT"
+    printf 'Short spec.\n' > SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.failed==1 and .data.entries[0].strict_lint' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: ambiguous new sessions and earlier producer attempts prevent deferral" {
+    queue_test_producer new_session_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    [[ ! -f .apr/queue/default.events.jsonl ]]
+    export APR_QUEUE_MODE=prior_failure_busy APR_MAX_RETRIES=3 APR_QUEUE_COUNT="$TEST_DIR/fresh-count"
+    capture_streams bash "$APR_SCRIPT" robot run 2 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    [[ ! -f .apr/queue/default.events.jsonl ]]
+}
+
+@test "busy handoff: uncertain output and incompatible options never enqueue" {
+    queue_test_producer partial_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.code=="busy" and (.data.queue_entry_id==null)' <<< "$CAPTURED_STDOUT"
+    for option in --force --no-lint; do
+        capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy "$option" --compact
+        [[ "$CAPTURED_STATUS" -eq 2 ]]
+    done
+    capture_streams bash "$APR_SCRIPT" robot validate 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 2 && ! -f .apr/queue/default.events.jsonl ]]
 }
 
 @test "queue runner: explicit busy exhaustion retains pending work and blocks later producer launches" {
