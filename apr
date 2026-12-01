@@ -4243,6 +4243,46 @@ queue_mutate() {
     return "$result"
 }
 
+# Follow only the published round lineage. Private predecessor records name the
+# generation they preserve, not the newer directory that happens to hold them.
+# An exact run may stop at its match; a queue lookup requires a unique binding.
+apr_round_record_in_lineage() {
+    local workflow="$1" round="$2" selector="$3" identity="$4"
+    local file content run_id found='' predecessor=false matches=false
+    local -A seen=()
+    is_valid_workflow_name "$workflow" && [[ "$round" =~ ^(0|[1-9][0-9]{0,8})$ ]] || return "$EXIT_CONFIG_ERROR"
+    [[ "$selector" == queue || ( "$selector" == run && "$identity" =~ ^round_${round}\.[A-Za-z0-9]+$ ) ]] || return "$EXIT_CONFIG_ERROR"
+    [[ -n "$identity" ]] || return "$EXIT_CONFIG_ERROR"
+    file="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    while [[ -e "$file" || -L "$file" ]]; do
+        [[ -f "$file" && -r "$file" ]] && metrics_execution_path_safe "$file" || return "$EXIT_CONFIG_ERROR"
+        content=$(cat "$file") && ledger_validate <<< "$content" || return "$EXIT_CONFIG_ERROR"
+        run_id=$(jq -er --arg wf "$workflow" --argjson round "$round" \
+            'select(.workflow==$wf and .round==$round)|.run_id' <<< "$content") || return "$EXIT_CONFIG_ERROR"
+        [[ "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ && -z "${seen[$run_id]:-}" ]] || return "$EXIT_CONFIG_ERROR"
+        seen[$run_id]=1
+        # Started records cannot legitimately have been superseded by a new
+        # producer. Their presence in predecessor history is conflicting state.
+        if [[ "$predecessor" == true ]] && jq -e '.state=="started"' <<< "$content" >/dev/null; then
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        matches=false
+        if [[ "$selector" == run && "$run_id" == "$identity" ]]; then
+            matches=true
+        elif [[ "$selector" == queue ]] && jq -e --arg id "$identity" '.queue_entry_id==$id' <<< "$content" >/dev/null; then
+            matches=true
+        fi
+        if [[ "$matches" == true ]]; then
+            [[ -z "$found" ]] || return "$EXIT_CONFIG_ERROR"
+            found="$file"
+            [[ "$selector" != run ]] || break
+        fi
+        file="$CONFIG_DIR/runs/$workflow/$run_id/prior.meta.json"
+        predecessor=true
+    done
+    printf '%s' "$found"
+}
+
 queue_find_run() {
     local workflow="$1" entry_id="$2" round="$3" file found='' count=0
     for file in "$CONFIG_DIR/runs/$workflow"/*/terminal.meta.json; do
@@ -4254,9 +4294,7 @@ queue_find_run() {
     done
     [[ "$count" -le 1 ]] || return "$EXIT_CONFIG_ERROR"
     if [[ "$count" -eq 0 ]]; then
-        file="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
-        if [[ -f "$file" && ! -L "$file" ]] && jq -e --arg id "$entry_id" --arg wf "$workflow" --argjson round "$round" \
-            '.queue_entry_id==$id and .workflow==$wf and .round==$round' "$file" >/dev/null; then found="$file"; fi
+        found=$(apr_round_record_in_lineage "$workflow" "$round" queue "$entry_id") || return $?
     fi
     printf '%s' "$found"
 }
@@ -4270,7 +4308,10 @@ queue_observe_run() {
         [[ -n "$file" ]] || { print_error "Queue entry $id has an unresolved execution; inspect retained state before retrying"; return "$EXIT_BUSY_ERROR"; }
         record=$(cat "$file") || return "$EXIT_CONFIG_ERROR"
         ledger_validate <<< "$record" || return "$EXIT_CONFIG_ERROR"
+        jq -e --arg wf "$workflow" --arg id "$id" --argjson round "$round" \
+            '.workflow==$wf and .queue_entry_id==$id and .round==$round' <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
         run_id=$(jq -r .run_id <<< "$record")
+        [[ "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ ]] || return "$EXIT_CONFIG_ERROR"
         [[ -z "$bound" || "$bound" == "$run_id" ]] || return "$EXIT_CONFIG_ERROR"
         state=$(jq -r .state <<< "$record")
         owner=$(jq -r '.owner_pid // empty' <<< "$record")
@@ -4287,15 +4328,14 @@ queue_observe_run() {
                 fi
                 if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then sleep 0.2; continue; fi
                 [[ ! -f "$private" || -L "$private" ]] || continue
-                # The worker can die after publishing its terminal canonical
-                # record but before linking the immutable private record.
-                # Reconcile only that verified terminal outcome, under the
-                # same round lock a live producer would still own.
+                # The terminal may now live in a newer run's predecessor
+                # record. Reconcile the same verified outcome under the round
+                # lock, without replacing that newer canonical generation.
                 if (trap - EXIT INT TERM; acquire_lock "$workflow" "$round" &&
-                    apr_reconcile_terminal_record "$workflow" "$round" "$run_id"); then
+                    apr_reconcile_terminal_record "$workflow" "$round" "$run_id" "$id"); then
                     continue
                 fi
-                print_error "Queue entry $id lacks its private terminal record; preserving the canonical outcome"
+                print_error "Queue entry $id lacks its private terminal record; preserving the retained outcome"
                 return "$EXIT_BUSY_ERROR"
             fi
             if [[ "$state" == finished ]]; then
@@ -4340,14 +4380,16 @@ queue_record_outcome() {
     queue_mutate "$workflow" "$event" "$id" "$payload" >/dev/null
 }
 
-# Repair only the interrupted canonical-to-private terminal publication. The
-# caller already owns this round's kernel lock; reacquiring it would deadlock
+# Repair only interrupted terminal publication from the canonical record or
+# its verified predecessor lineage. The newer canonical always stays intact.
+# The caller already owns this round's kernel lock; reacquiring it would deadlock
 # resume and queue reuse. A started record is never promoted by this helper.
 # Canonical bytes and public output remain unchanged, including on refusal.
 apr_reconcile_terminal_record() (
     trap - EXIT INT TERM
     local workflow="$1" round="$2" run_id="$3" directory canonical private component
-    local snapshot owner replay state output expected metadata
+    local snapshot owner replay state output expected metadata source canonical_snapshot
+    local entry_id="${4:-}"
     is_valid_workflow_name "$workflow" && [[ "$round" =~ ^(0|[1-9][0-9]{0,8})$ &&
         "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ ]] || return 1
     directory="$CONFIG_DIR/runs/$workflow/$run_id"
@@ -4365,11 +4407,16 @@ apr_reconcile_terminal_record() (
     # bytes. Retain an independent snapshot rather than linking a mutable file.
     exec 8>>"${canonical}.lock" || return 1
     apr_kernel_lock 8 || return 1
+    canonical_snapshot=$(umask 077; mktemp "$directory/canonical-reconcile.XXXXXX") || return 1
+    cat "$canonical" > "$canonical_snapshot" && chmod 400 "$canonical_snapshot" || return 1
+    source=$(apr_round_record_in_lineage "$workflow" "$round" run "$run_id") || return 1
+    [[ -n "$source" ]] || return 1
     snapshot=$(umask 077; mktemp "$directory/terminal-reconcile.XXXXXX") || return 1
-    cat "$canonical" > "$snapshot" || return 1
+    cat "$source" > "$snapshot" || return 1
     ledger_validate < "$snapshot" || return 1
-    jq -e --arg wf "$workflow" --arg id "$run_id" --argjson round "$round" '
+    jq -e --arg wf "$workflow" --arg id "$run_id" --argjson round "$round" --arg entry "$entry_id" '
         .workflow==$wf and .run_id==$id and .round==$round and
+        ($entry=="" or .queue_entry_id==$entry) and
         (.state|IN("finished","failed","canceled")) and .inputs.status=="complete"
     ' "$snapshot" >/dev/null || return 1
     owner=$(jq -r '.owner_pid // empty' "$snapshot") || return 1
@@ -4382,12 +4429,13 @@ apr_reconcile_terminal_record() (
         expected=$(jq -er --arg round "$round" \
             '.resolved_config.output_dir | select(type=="string" and length>0) | .+"/round_"+$round+".md"' <<< "$replay") || return 1
         [[ "$output" == "$expected" || "$output" == "${expected%.md}.${run_id}.md" ]] || return 1
-        [[ -f "$output" && ! -L "$output" ]] && validate_output_file "$output" || return 1
+        [[ -f "$output" ]] && metrics_execution_path_safe "$output" && validate_output_file "$output" || return 1
         metadata=$(document_file_metadata "$output" readme required) || return 1
         jq -e --argjson observed "$metadata" \
             '.output_observation.sha256==$observed.sha256 and .output_observation.bytes==$observed.bytes' "$snapshot" >/dev/null || return 1
     fi
-    cmp -s "$canonical" "$snapshot" || return 1
+    [[ $(apr_round_record_in_lineage "$workflow" "$round" run "$run_id") == "$source" ]] || return 1
+    cmp -s "$canonical" "$canonical_snapshot" && cmp -s "$source" "$snapshot" || return 1
     [[ ! -e "$private" && ! -L "$private" ]] || return 1
     chmod 400 "$snapshot" || return 1
     ln -n "$snapshot" "$private" || return 1

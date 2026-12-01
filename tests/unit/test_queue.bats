@@ -373,6 +373,11 @@ count=0
 count=$((count+1)); printf '%s\n' "$count" > "$APR_QUEUE_COUNT"
 printf '%s\n' "$slug" >> "$APR_QUEUE_STARTS"
 if [[ "$APR_QUEUE_MODE" == always_busy || ( "$APR_QUEUE_MODE" == busy && "$count" -eq 1 ) ]]; then printf 'ERROR: busy: another review is active\n' >&2; exit 7; fi
+if [[ "$APR_QUEUE_MODE" == failed ]]; then
+    printf 'The producer stopped before completing this review' > "$output"
+    printf 'Deliberate fixture producer failure.\n' >&2
+    exit 19
+fi
 if [[ "$APR_QUEUE_MODE" == slow ]]; then
     if [[ -n "${APR_QUEUE_RELEASE_FILE:-}" ]]; then
         waited=0
@@ -384,7 +389,7 @@ if [[ "$APR_QUEUE_MODE" == slow ]]; then
         sleep 2
     fi
 fi
-for ((i=0;i<100;i++)); do printf 'A complete useful queue review for %s.\n' "$slug"; done > "$output"
+for ((i=0;i<100;i++)); do printf '%s %s.\n' "${APR_QUEUE_TEXT:-A complete useful queue review for}" "$slug"; done > "$output"
 EOF
     chmod +x "$TEST_DIR/probe-bin/oracle"
     export APR_QUEUE_COUNT="$TEST_DIR/paid-count" APR_QUEUE_STARTS="$TEST_DIR/paid-starts" APR_QUEUE_MODE="${1:-success}"
@@ -700,4 +705,136 @@ EOF
         [[ "$CAPTURED_STDERR" == *'APR_ERROR_CODE=usage_error'* ]]
         cmp "$TEST_DIR/queued-before" .apr/queue/default.events.jsonl
     done
+}
+
+# Reconstruct an already-stranded request independently of any new prevention
+# during force: its original canonical terminal is retained in the successor
+# chain, while its private terminal name was never published.
+queue_history_fixture() {
+    local outcome="$1" depth="${2:-1}" stamp payload generation
+    queue_test_producer
+    [[ "$outcome" != failed ]] || export APR_QUEUE_MODE=failed
+    export APR_QUEUE_HISTORY_ENTRY="history-$outcome"
+    queue_append_event default enqueue "$APR_QUEUE_HISTORY_ENTRY" '{"round":1,"include_impl":false}' >/dev/null
+    stamp=$(iso_timestamp)
+    queue_append_event default start "$APR_QUEUE_HISTORY_ENTRY" "$(jq -nc --arg stamp "$stamp" \
+        '{runner_id:"interrupted-controller",runner_pid:2147483647,started_at:$stamp}')" >/dev/null
+    export APR_QUEUE_ENTRY_ID="$APR_QUEUE_HISTORY_ENTRY"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    if [[ "$outcome" == failed ]]; then [[ "$CAPTURED_STATUS" -eq 19 ]]; else [[ "$CAPTURED_STATUS" -eq 0 ]]; fi
+    unset APR_QUEUE_ENTRY_ID
+    export APR_QUEUE_HISTORY_RUN
+    APR_QUEUE_HISTORY_RUN=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    export APR_QUEUE_HISTORY_PRIVATE=".apr/runs/default/$APR_QUEUE_HISTORY_RUN/terminal.meta.json"
+    cp "$APR_QUEUE_HISTORY_PRIVATE" "$TEST_DIR/original-terminal.json"
+    cp .apr/rounds/default/round_1.md "$TEST_DIR/original-public-answer.md"
+    payload=$(jq -nc --arg id "$APR_QUEUE_HISTORY_RUN" --arg private "$APR_QUEUE_HISTORY_PRIVATE" \
+        '{run_id:$id,run_record_path:$private,ledger_path:".apr/rounds/default/round_1.meta.json"}')
+    queue_append_event default bind "$APR_QUEUE_HISTORY_ENTRY" "$payload" >/dev/null
+
+    export APR_QUEUE_MODE=success
+    for ((generation=1;generation<=depth;generation++)); do
+        export APR_QUEUE_TEXT="Replacement generation $generation preserves independent completed recommendations for"
+        capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+        [[ "$CAPTURED_STATUS" -eq 0 ]]
+        if [[ "$generation" -eq 1 ]]; then
+            export APR_QUEUE_HISTORY_SOURCE=".apr/runs/default/$(jq -r .run_id .apr/rounds/default/round_1.meta.json)/prior.meta.json"
+        fi
+    done
+    mv "$APR_QUEUE_HISTORY_PRIVATE" "$TEST_DIR/interrupted-terminal-link.json"
+    export APR_QUEUE_HISTORY_NEWEST APR_QUEUE_HISTORY_OUTPUT APR_QUEUE_HISTORY_PRODUCERS
+    APR_QUEUE_HISTORY_NEWEST=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+    APR_QUEUE_HISTORY_OUTPUT=$(jq -r .outcome.output_path .apr/rounds/default/round_1.meta.json)
+    APR_QUEUE_HISTORY_PRODUCERS=$(cat "$APR_QUEUE_COUNT")
+    [[ "$APR_QUEUE_HISTORY_PRODUCERS" -eq $((depth+1)) ]]
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/latest-canonical.json"
+    cp "$APR_QUEUE_HISTORY_OUTPUT" "$TEST_DIR/latest-answer.md"
+    bash "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/later-request.json"
+}
+
+queue_history_assert_preserved() {
+    cmp "$TEST_DIR/latest-canonical.json" .apr/rounds/default/round_1.meta.json
+    cmp "$TEST_DIR/latest-answer.md" "$APR_QUEUE_HISTORY_OUTPUT"
+    cmp "$TEST_DIR/original-public-answer.md" .apr/rounds/default/round_1.md
+    cmp "$TEST_DIR/original-terminal.json" "$APR_QUEUE_HISTORY_PRIVATE"
+    [[ $(cat "$APR_QUEUE_COUNT") -eq "$APR_QUEUE_HISTORY_PRODUCERS" ]]
+}
+
+queue_history_assert_refused() {
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -ne 0 && ! -e "$APR_QUEUE_HISTORY_PRIVATE" ]]
+    cmp "$TEST_DIR/held-events.jsonl" .apr/queue/default.events.jsonl
+    cmp "$TEST_DIR/latest-canonical.json" .apr/rounds/default/round_1.meta.json
+    cmp "$TEST_DIR/latest-answer.md" "$APR_QUEUE_HISTORY_OUTPUT"
+    [[ $(cat "$APR_QUEUE_COUNT") -eq "$APR_QUEUE_HISTORY_PRODUCERS" ]]
+}
+
+@test "queue history: an interrupted successful terminal reconciles through multiple forced successors without relaunch" {
+    queue_history_fixture finished 2
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    printf 'Recovered queue exit: %s\n' "$CAPTURED_STATUS"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$APR_QUEUE_HISTORY_RUN" --slurpfile original "$TEST_DIR/original-terminal.json" '
+        .ok and .data.counts.done==1 and .data.counts.queued==1 and
+        .data.entries[0].run_id==$id and .data.entries[0].execution==$original[0].execution and
+        .data.entries[0].output_path==$original[0].outcome.output_path
+    ' <<< "$CAPTURED_STDOUT"
+    queue_history_assert_preserved
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") -eq $((APR_QUEUE_HISTORY_PRODUCERS+1)) ]]
+    jq -e '.ok and .data.counts.done==2 and .data.counts.queued==0' <<< "$CAPTURED_STDOUT"
+    [[ $(tail -n 1 "$APR_QUEUE_STARTS") == apr-default-round-2 ]]
+}
+
+@test "queue history: an interrupted failed terminal retains its original failure after a successful forced successor" {
+    queue_history_fixture failed
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    printf 'Recovered queue exit: %s\n' "$CAPTURED_STATUS"
+    [[ "$CAPTURED_STATUS" -eq 19 ]]
+    jq -e --arg id "$APR_QUEUE_HISTORY_RUN" --slurpfile original "$TEST_DIR/original-terminal.json" '
+        (.ok|not) and .code=="internal_error" and .data.counts.failed==1 and .data.counts.queued==1 and
+        .data.entries[0].run_id==$id and .data.entries[0].execution==$original[0].execution and
+        .data.entries[0].exit_code==$original[0].outcome.exit_code and .data.entries[0].exit_code==19
+    ' <<< "$CAPTURED_STDOUT"
+    queue_history_assert_preserved
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") -eq $((APR_QUEUE_HISTORY_PRODUCERS+1)) ]]
+    jq -e '.ok and .data.counts.failed==1 and .data.counts.done==1 and .data.counts.queued==0' <<< "$CAPTURED_STDOUT"
+    [[ $(tail -n 1 "$APR_QUEUE_STARTS") == apr-default-round-2 ]]
+}
+
+@test "queue history: unsafe lineage binding and original output cannot settle an interrupted request" {
+    queue_history_fixture finished 2
+    local prior=".apr/runs/default/$APR_QUEUE_HISTORY_NEWEST/prior.meta.json" output
+    mv "$prior" "$TEST_DIR/retained-prior.json"
+    ln -s "$TEST_DIR/retained-prior.json" "$prior"
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/held-events.jsonl"
+    queue_history_assert_refused
+
+    mv "$prior" "$TEST_DIR/retained-prior-link"
+    cp "$TEST_DIR/latest-canonical.json" "$prior"
+    queue_history_assert_refused
+    cp "$TEST_DIR/retained-prior.json" "$prior"
+
+    mv "$APR_QUEUE_HISTORY_SOURCE" "$TEST_DIR/retained-original-ancestor.json"
+    jq '.queue_entry_id="another-request"' "$TEST_DIR/retained-original-ancestor.json" > "$APR_QUEUE_HISTORY_SOURCE"
+    queue_history_assert_refused
+    mv "$APR_QUEUE_HISTORY_SOURCE" "$TEST_DIR/rejected-original-binding.json"
+    mv "$TEST_DIR/retained-original-ancestor.json" "$APR_QUEUE_HISTORY_SOURCE"
+
+    output=$(jq -r .outcome.output_path "$TEST_DIR/original-terminal.json")
+    printf '\nChanged original completed answer.\n' >> "$output"
+    queue_history_assert_refused
+    cp "$TEST_DIR/original-public-answer.md" "$output"
+    mv "$output" "$TEST_DIR/retained-original-output.md"
+    ln -s "$TEST_DIR/retained-original-output.md" "$output"
+    queue_history_assert_refused
+    mv "$output" "$TEST_DIR/rejected-original-output-link"
+    mv "$TEST_DIR/retained-original-output.md" "$output"
+
+    # The refusals do not poison the request: restoring the original evidence
+    # makes the same retained outcome recoverable without another producer.
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    queue_history_assert_preserved
 }

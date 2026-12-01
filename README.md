@@ -1761,6 +1761,12 @@ and conflicting run bindings are held without truncating history.
 The runner waits for a validated private terminal record, not launch
 acknowledgement. Restart reconciles the same completed queue-bound run and
 checks successful output bytes against its digest without another producer.
+If a worker stopped after publishing its terminal ledger but before linking its
+private record, restart can repair that link from the exact retained predecessor
+even after a later rerun has finished. It verifies the original queue binding,
+saved inputs and successful answer, preserving the newer run's canonical ledger
+and both generations' outputs. Changed, ambiguous or unsafe predecessor records
+remain unresolved.
 Unresolved started executions or altered completed output block later work
 and preserve useful files. A new request can reuse the current successful round
 offline. APR checks local lint, the selected document manifest, prompt and
