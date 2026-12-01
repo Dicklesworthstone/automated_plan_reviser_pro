@@ -362,7 +362,14 @@ document_sha256_stdin() {
 }
 
 document_manifest_path_valid() {
-    local path="$1"
+    local path="$1" hits
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        hits=$(printf '%s' "$path" | apr_credential_hits) || return "$EXIT_CONFIG_ERROR"
+        if [[ -n "$hits" ]]; then
+            print_error "Redaction cannot safely publish a credential-bearing path; rename the document"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+    fi
     # jq replaces invalid UTF-8. Reject that instead of producing colliding,
     # misleading filenames; valid control characters are escaped reversibly.
     local raw_path encoded_path
@@ -475,6 +482,10 @@ build_document_manifest() {
         return "$EXIT_DEPENDENCY_ERROR"
     fi
     local readme_row spec_row impl_row skip_reason
+    case "${APR_REDACT:-0}" in
+        0|1) ;;
+        *) print_error "APR_REDACT must be 0 or 1"; return "$EXIT_CONFIG_ERROR" ;;
+    esac
     document_manifest_path_valid "$impl" || return $?
     readme_row=$(document_file_metadata "$readme" readme required) || return $?
     spec_row=$(document_file_metadata "$spec" spec required) || return $?
@@ -493,6 +504,13 @@ build_document_manifest() {
             --arg reason "$impl_reason" --arg skip "$skip_reason" \
             '{role:"implementation",path:$path,basename:$basename,bytes:null,sha256:null,included:false,reason:$reason,skip_reason:$skip}') || return $?
     fi
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        readme_row=$(apr_redact_manifest_row "$readme_row") || return "$EXIT_CONFIG_ERROR"
+        spec_row=$(apr_redact_manifest_row "$spec_row") || return "$EXIT_CONFIG_ERROR"
+        if jq -e .included <<< "$impl_row" >/dev/null; then
+            impl_row=$(apr_redact_manifest_row "$impl_row") || return "$EXIT_CONFIG_ERROR"
+        fi
+    fi
     # Buffer all rows before publishing: a later required/read/hash failure
     # must never leak a successful partial manifest to stdout.
     jq -ncS --argjson readme "$readme_row" --argjson spec "$spec_row" --argjson impl "$impl_row" \
@@ -505,7 +523,8 @@ format_document_manifest() {
         "Current local document metadata preview (not a sent attachment receipt)",
         (.files | sort_by(.role,.path)[] |
             if .included then
-                "\(.role): \(.path | @json) — \(.bytes) bytes; sha256=\(.sha256); reason=\(.reason)"
+                "\(.role): \(.path | @json) — \(.bytes) bytes; sha256=\(.sha256); reason=\(.reason)" +
+                (if .redaction==null then "" else "; redacted matches=\(.redaction.counts|tojson)" end)
             else
                 "\(.role): \(.path | @json) — skipped (\(.skip_reason)); reason=\(.reason)"
             end)
@@ -1395,6 +1414,57 @@ apr_credential_hits() {
     LC_ALL=C awk "$APR_CREDENTIAL_AWK"'
         { family=credential_family($0); if (family!="" && ++count<=8) print NR, family }
     '
+}
+
+# Produce one UTF-8 observation, retaining trailing newlines and rejecting
+# binary input before it reaches a Bash variable. Private-key material is
+# removed through its closing line (or EOF for an unterminated block).
+apr_redact_encoded() {
+    jq -Rsc '
+        . as $encoded | @base64d as $text |
+        if ($text|@base64)!=$encoded or ($text|test("[\u0000]")) then
+            error("redaction requires UTF-8 text without NUL bytes")
+        else
+            reduce ([
+                ["private_key","-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.*?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\\z)","m"],
+                ["bearer_token","(?<![A-Za-z0-9_])Bearer[ \\t]+[A-Za-z0-9._~+/-]{20,}=*","i"],
+                ["github_token","(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{26,}|github_pat_[A-Za-z0-9_]{19,})",""],
+                ["api_key","(?<![A-Za-z0-9_])sk-[A-Za-z0-9_-]{29,}",""],
+                ["slack_token","(?<![A-Za-z0-9_])xox[baprs]-[A-Za-z0-9-]{19,}",""],
+                ["aws_access_key","(?<![A-Za-z0-9_])(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Z0-9])",""]
+            ][]) as [$family,$pattern,$flags] ({text:$text,counts:{}};
+                ([.text|scan($pattern;$flags)]|length) as $n |
+                if $n==0 then . else .counts[$family]=$n |
+                    .text |= gsub($pattern;"[REDACTED:"+$family+"]";$flags) end)
+        end'
+}
+
+apr_redact_text() {
+    base64 | tr -d '\r\n' | apr_redact_encoded | jq -ej .text
+}
+
+# Verify the entire source, even when replacing a credential would mask a
+# concurrent edit. No raw input is written to intermediate files or argv.
+apr_redact_source() {
+    local source="$1" expected="$2" encoded digest
+    encoded=$(base64 < "$source" | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
+    digest=$(printf '%s' "$encoded" | base64 --decode | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    if [[ "$digest" != "$expected" ]]; then
+        print_error "Selected source changed during redaction"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    printf '%s' "$encoded" | apr_redact_encoded
+}
+
+apr_redact_manifest_row() {
+    local row="$1" path result hash
+    path=$(jq -r '.path+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"; path=${path%.}
+    result=$(apr_redact_source "$path" "$(jq -r .sha256 <<< "$row")") || return "$EXIT_CONFIG_ERROR"
+    hash=$(jq -ej .text <<< "$result" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson row "$row" --arg hash "$hash" '
+        . as $sent | $row | .redaction={policy:"credentials-v1",original_bytes:.bytes,
+            original_sha256:.sha256,counts:$sent.counts} | .bytes=($sent.text|utf8bytelength) | .sha256=$hash
+    ' <<< "$result"
 }
 
 # Validate that the prompt we send to Oracle/ChatGPT does not contain obvious
@@ -2716,6 +2786,12 @@ template_directive_read() {
     text=${text%.}
     APR_TEMPLATE_SOURCE_BYTES=${#text}
     APR_TEMPLATE_SOURCE_SHA=$(printf '%s' "$text" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        # Transform before EXCERPT truncation: a short prefix can hide a
+        # credential's identifying suffix or the end of a private key block.
+        text=$(printf '%s' "$text" | apr_redact_text && printf '.') || return "$EXIT_CONFIG_ERROR"
+        text=${text%.}
+    fi
     # An explicit EXCERPT remains a cap on the original source. The other
     # directives describe the same transformed bytes as the selected attachment.
     # Compare file identity, so a harmless relative spelling/symlink cannot
@@ -2731,11 +2807,11 @@ template_directive_read() {
                 # observation, which may follow a concurrent source write.
                 # Bind the trace to that observation rather than the earlier
                 # untransformed read performed above.
-                APR_TEMPLATE_SOURCE_BYTES=$(jq -r .trim.original_bytes <<< "$row") || return "$EXIT_CONFIG_ERROR"
-                APR_TEMPLATE_SOURCE_SHA=$(jq -r .trim.original_sha256 <<< "$row") || return "$EXIT_CONFIG_ERROR"
+                APR_TEMPLATE_SOURCE_BYTES=$(jq -r '.redaction.original_bytes // .trim.original_bytes' <<< "$row") || return "$EXIT_CONFIG_ERROR"
+                APR_TEMPLATE_SOURCE_SHA=$(jq -r '.redaction.original_sha256 // .trim.original_sha256' <<< "$row") || return "$EXIT_CONFIG_ERROR"
                 break
             fi
-        done < <(jq -c '.files[]|select(.included and .trim!=null)' <<< "$APR_SIZE_MANIFEST")
+        done < <(jq -c '.files[]|select(.included and (.trim!=null or .redaction!=null))' <<< "$APR_SIZE_MANIFEST")
     fi
     sent_bytes=${#text}
     sent_sha=$(printf '%s' "$text" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
@@ -2769,6 +2845,10 @@ expand_prompt_template() {
     local remaining="$1" config="$2" label="${3:-template}" enabled='' result='' trace=''
     local prefix body directive arguments path suffix quote limit='' line=1 newlines record
     local APR_TEMPLATE_VALUE='' APR_TEMPLATE_SOURCE_BYTES=0 APR_TEMPLATE_SOURCE_SHA='' APR_TEMPLATE_EMITTED_BYTES=0
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        remaining=$(printf '%s' "$remaining" | apr_redact_text && printf '.') || return "$EXIT_CONFIG_ERROR"
+        remaining=${remaining%.}
+    fi
     if [[ -n "$config" ]]; then
         enabled=$(get_config_value template_directives "$config") || return "$EXIT_CONFIG_ERROR"
         enabled=$(yaml_unquote "$enabled") || return "$EXIT_CONFIG_ERROR"
@@ -2869,7 +2949,8 @@ expand_prompt_template() {
         [[ -f "$APR_TEMPLATE_TRACE_FILE" && ! -L "$APR_TEMPLATE_TRACE_FILE" ]] || return "$EXIT_CONFIG_ERROR"
         printf '%s' "$trace" >> "$APR_TEMPLATE_TRACE_FILE" || return "$EXIT_CONFIG_ERROR"
     fi
-    printf '%s' "$result"
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then printf '%s' "$result" | apr_redact_text
+    else printf '%s' "$result"; fi
 }
 
 load_prompt_template() {
@@ -2985,7 +3066,7 @@ round_review_path() {
             elif [[ "$view" == integration ]]; then
                 jq -ce '(.inputs.files[]|select(.role=="spec" and .included)) as $spec |
                     {path:.outcome.output_path,review_sha256:.output_observation.sha256,run_id,
-                     spec_path:$spec.path,spec_sha256:($spec.trim.original_sha256 // $spec.sha256),
+                     spec_path:$spec.path,spec_sha256:($spec.redaction.original_sha256 // $spec.trim.original_sha256 // $spec.sha256),
                      readme_path:(.inputs.files[]|select(.role=="readme" and .included)|.path),model:.invocation.model}' <<< "$content"
             else printf '%s' "$output"; fi
             return 0
@@ -3265,7 +3346,12 @@ apr_size_trim_text() {
         print_error "Cannot read a selected document while preparing its size policy"
         return "$EXIT_CONFIG_ERROR"
     }
-    size_encoded=$(base64 < "$size_source" | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
+    if jq -e '.redaction!=null' <<< "$size_original" >/dev/null; then
+        size_encoded=$(apr_redact_source "$size_source" "$(jq -r .redaction.original_sha256 <<< "$size_original")" |
+            jq -er '.text|@base64') || return "$EXIT_CONFIG_ERROR"
+    else
+        size_encoded=$(base64 < "$size_source" | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
+    fi
     # Reject lossy UTF-8 decoding and binary/NUL data before entering a Bash
     # string. Hash and count this same full observation, including its tail.
     if ! size_text=$(printf '%s' "$size_encoded" | jq -jRse '
@@ -3337,6 +3423,17 @@ apr_size_document() {
             return "$EXIT_CONFIG_ERROR"
         fi
         printf '%s' "$APR_SIZE_TEXT"
+    elif jq -e '.redaction!=null' <<< "$size_sent" >/dev/null; then
+        local masked
+        masked=$(apr_redact_source "$size_source" "$(jq -r .redaction.original_sha256 <<< "$size_sent")") || return "$EXIT_CONFIG_ERROR"
+        size_hash=$(jq -ej .text <<< "$masked" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+        if ! jq -e --arg hash "$size_hash" --argjson expected "$size_sent" '
+            $expected.sha256==$hash and $expected.bytes==(.text|utf8bytelength) and
+            $expected.redaction.counts==.counts' <<< "$masked" >/dev/null; then
+            print_error "Prepared document does not match the accepted redaction plan"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        jq -ej .text <<< "$masked"
     else
         cat < "$size_source"
     fi
@@ -3542,7 +3639,11 @@ validation_scan_credentials() {
             # Only the retained prefix goes out in auto-trim mode. The
             # generated marker contains the path already covered by the prompt.
             kept=$(jq -r '.trim.kept_bytes // .bytes' <<< "$row") || return "$EXIT_CONFIG_ERROR"
-            hits=$(head -c "$kept" < "$source" | apr_credential_hits) || return "$EXIT_CONFIG_ERROR"
+            if jq -e '.redaction!=null' <<< "$row" >/dev/null; then
+                hits=$(apr_size_document "$source" "$row" | apr_credential_hits) || return "$EXIT_CONFIG_ERROR"
+            else
+                hits=$(head -c "$kept" < "$source" | apr_credential_hits) || return "$EXIT_CONFIG_ERROR"
+            fi
         fi
         [[ -n "$hits" ]] || continue
         local line family details
@@ -4202,6 +4303,7 @@ queue_validate_events() {
             (.event_id|type=="string" and length>0) and
             (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
                 ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
+                ((has("redact")|not) or (.redact|type=="boolean")) and
                 ((has("request_sha256")|not) or (.request_sha256|type=="string" and test("^[a-f0-9]{64}\\z"))) and
                 ((has("deferred_policy")|not) or (.deferred_policy |
                     (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
@@ -4345,7 +4447,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_sha256}
+        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_sha256,redact}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -4413,9 +4515,10 @@ queue_defer_refused_run() {
 queue_enqueue_accepted_run() {
     local id="entry-$APR_LEDGER_RUN_ID" payload
     payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
-        --arg hash "$deferred_hash" --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" '
+        --arg hash "$deferred_hash" --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" --arg redact "${APR_REDACT:-0}" '
         select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),request_sha256:$hash,
-            deferred_policy:{verify_composer:($verify=="1"),require_ack:($ack=="1"),mode,max_prompt_bytes,max_bundle_bytes}}
+            deferred_policy:{verify_composer:($verify=="1"),require_ack:($ack=="1"),mode,max_prompt_bytes,max_bundle_bytes}} +
+            (if $redact=="1" then {redact:true} else {} end)
     ' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
     queue_mutate "$APR_RUN_WORKFLOW" enqueue "$id" "$payload" >/dev/null || return $?
     APR_DEFERRED_QUEUE_ENTRY="$id"
@@ -4843,6 +4946,7 @@ queue_with_request_policy() (
     local entry="$1" policy verify
     shift
     if jq -e '.strict_lint==true' <<< "$entry" >/dev/null; then export APR_FAIL_ON_WARN=1; fi
+    if jq -e '.redact==true' <<< "$entry" >/dev/null; then export APR_REDACT=1; fi
     if jq -e 'has("deferred_policy")' <<< "$entry" >/dev/null; then
         policy=$(jq -er '.deferred_policy | [.mode,.max_prompt_bytes,.max_bundle_bytes,
             (if .require_ack then 1 else 0 end),(if .verify_composer then 1 else 0 end)] | @tsv' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
@@ -5002,7 +5106,8 @@ cmd_queue() {
                 elif [[ ! -d "$CONFIG_DIR" ]]; then result=$EXIT_CONFIG_ERROR; code=not_configured
                 else
                     id="entry-$(date -u +%Y%m%dT%H%M%SZ)-${BASHPID:-$$}-${RANDOM}-${RANDOM}"
-                    data=$(queue_mutate "$workflow" enqueue "$id" "$(jq -nc --argjson round "$round" --argjson incl "${INCLUDE_IMPL:-false}" '{round:$round,include_impl:$incl}')") || result=$?
+                    data=$(queue_mutate "$workflow" enqueue "$id" "$(jq -nc --argjson round "$round" --argjson incl "${INCLUDE_IMPL:-false}" \
+                        --arg redact "${APR_REDACT:-0}" '{round:$round,include_impl:$incl} + (if $redact=="1" then {redact:true} else {} end)')") || result=$?
                 fi ;;
             status|doctor)
                 if [[ "$#" -ne 0 ]]; then result=$EXIT_USAGE_ERROR; else data=$(queue_status_data "$workflow") || result=$?; fi ;;
@@ -5080,6 +5185,14 @@ ledger_validate() {
                     (.original_bytes|natural) and (.original_sha256|digest) and
                     (.kept_bytes|natural) and (.marker_bytes|natural and .>0) and
                     .kept_bytes<.original_bytes) and .bytes==(.trim.kept_bytes+.trim.marker_bytes));
+        def redaction_row:
+            .redaction==null or (.included and (.redaction |
+                type=="object" and .policy=="credentials-v1" and (.original_sha256|digest) and
+                (.original_bytes|natural) and (.counts|type=="object" and
+                 all(to_entries[]; (.key|IN("private_key","github_token","api_key","slack_token","aws_access_key","bearer_token")) and
+                    (.value|natural and .>0)))) and
+                (if (.redaction.counts|length)==0 then .redaction.original_sha256==(.trim.original_sha256 // .sha256)
+                    and .redaction.original_bytes==(.trim.original_bytes // .bytes) else true end));
         def size_plan($manifest):
             . as $plan | type=="object" and .schema_version=="1.0.0" and
             (.mode|IN("strict","warn-only","auto-trim")) and
@@ -5155,7 +5268,7 @@ ledger_validate() {
             (.role | IN("readme","spec","implementation")) and
             (.path | type=="string") and (.basename | type=="string") and
             ((has("display_path") | not) or (.display_path | type=="string")) and
-            (.included | type=="boolean") and trim_row and
+            (.included | type=="boolean") and trim_row and redaction_row and
             (.inclusion_reason | IN("required","optional","impl_every_n")) and
             (if .included then (.bytes | natural) and (.sha256 | digest) and .skip_reason==null
              else .bytes==null and .sha256==null and (.skip_reason | IN("not_requested","not_configured","missing_optional")) end))) and
@@ -5185,8 +5298,8 @@ ledger_validate() {
                 all(.files[]; type=="object" and has("role") and has("path") and has("basename") and
                     has("bytes") and has("sha256") and has("included") and has("reason") and has("skip_reason"))) and
             ((.inputs.files | map({role,path:(.display_path // .path),basename,bytes,sha256,included,
-                reason:.inclusion_reason,skip_reason,trim}) | sort_by(.role)) ==
-             (.inputs.manifest.files | map({role,path,basename,bytes,sha256,included,reason,skip_reason,trim}) | sort_by(.role)))
+                reason:.inclusion_reason,skip_reason,trim,redaction}) | sort_by(.role)) ==
+             (.inputs.manifest.files | map({role,path,basename,bytes,sha256,included,reason,skip_reason,trim,redaction}) | sort_by(.role)))
          else .inputs.prompt_hash==null end) and
         (.invocation | type=="object" and has("engine") and has("model") and has("thinking_time") and
             has("remote_host") and has("oracle_flags_used") and has("oracle_args")) and
@@ -5464,6 +5577,9 @@ apr_capture_config() {
         for field in template template_with_impl; do
             template=$(get_yaml_block "$field" - <<< "$raw") || return "$EXIT_CONFIG_ERROR"
             [[ -n "$template" ]] || continue
+            if [[ "${APR_REDACT:-0}" == 1 ]]; then
+                template=$(printf '%s' "$template" | apr_redact_text) || return "$EXIT_CONFIG_ERROR"
+            fi
             printf '%s: |\n' "$field"
             printf '%s\n' "$template" | sed 's/^/  /' || return "$EXIT_CONFIG_ERROR"
         done
@@ -5599,7 +5715,7 @@ apr_capture_replay_bundle() {
         target="$root/$role/$(oracle_snapshot_basename "$basename" "$role")"
         copy_source="$source"
         [[ "$copy_source" == /* ]] || copy_source="./$copy_source"
-        if jq -e '.trim!=null' <<< "$row" >/dev/null; then
+        if jq -e '.trim!=null or .redaction!=null' <<< "$row" >/dev/null; then
             # Regenerate from the entire accepted source observation. The
             # helper checks its discarded tail too, then checks sent bytes.
             apr_size_document "$copy_source" "$row" > "$target" || return "$EXIT_CONFIG_ERROR"
@@ -8292,7 +8408,7 @@ run_round() (
         for ((index=1; index<${#file_args[@]}; index+=2)); do
             oracle_literal_file_path "${file_args[index]}" || snapshot_preview=true
         done
-        if [[ "$size_mode" == auto-trim || "$snapshot_preview" == true ]]; then
+        if [[ "$size_mode" == auto-trim || "$snapshot_preview" == true || "${APR_REDACT:-0}" == 1 ]]; then
             local -a APR_SIZE_PREVIEW_ARGS=()
             apr_size_preview_files "$manifest" "$(jq -c .resolved.size_policy <<< "$APR_RUN_VALIDATION")" "$prompt" || return "$EXIT_CONFIG_ERROR"
             file_args=("${APR_SIZE_PREVIEW_ARGS[@]}")

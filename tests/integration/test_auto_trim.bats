@@ -8,7 +8,7 @@ setup() {
     cd "$TEST_PROJECT" || return
     setup_test_workflow default
     mkdir -p docs "$TEST_DIR/bin" "$TEST_DIR/capture" "$TEST_DIR/originals"
-    unset APR_VERIFY_COMPOSER APR_TEST_PREVIEW
+    unset APR_REDACT APR_VERIFY_COMPOSER APR_TEST_PREVIEW
     unset APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK APR_NO_LINT
     unset APR_TRIM_MUTATE_FILE APR_TRIM_BLOCK ORACLE_REMOTE_POOL ORACLE_REMOTE_HOST ORACLE_REMOTE_TOKEN
     export APR_TRIM_CAPTURE="$TEST_DIR/capture" APR_NO_NPX=1
@@ -105,6 +105,70 @@ EOF
 }
 
 teardown() { teardown_test_environment; }
+
+@test "redaction: render, clipboard, producer and offline replay agree on sanitized bytes" {
+    export APR_REDACT=1 APR_REQUIRE_ACK=1 APR_VERIFY_COMPOSER=1
+    local token='ghp_0123456789abcdef0123456789abcdef' key='sk-1234567890abcdefghijklmnopqrstuvwxyz'
+    printf 'Résumé\nBearer %s.jwt-tail\n%s\n' "$token" "$token" > README.md
+    printf 'Specification.\n-----BEGIN RSA PRIVATE KEY-----\nprivate-body\n-----END RSA PRIVATE KEY-----\nFinal.\n' > SPECIFICATION.md
+    printf '%s\n' "$key" > docs/context
+    trim_template <<EOF
+Review these documents. Configured fixture: $token
+Complete: [[APR:FILE docs/context]]
+Excerpt: [[APR:EXCERPT docs/context 8]]
+EOF
+    cp README.md SPECIFICATION.md "$TEST_DIR/originals/"
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview"
+    jq -e '.data.prompt|contains("[REDACTED:github_token]") and contains("Complete: [REDACTED:api_key]") and contains("Excerpt: [REDACTE")' "$TEST_DIR/preview"
+    bash "$APR_SCRIPT" run 1 --render --copy > "$TEST_DIR/clipboard"
+    [[ $(cat "$APR_TRIM_CAPTURE/render/copy") == true ]]
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    cmp "$APR_TRIM_CAPTURE/render/README.md" "$APR_TRIM_CAPTURE/run/README.md"
+    cmp "$APR_TRIM_CAPTURE/render/SPECIFICATION.md" "$APR_TRIM_CAPTURE/run/SPECIFICATION.md"
+    cmp "$APR_TRIM_CAPTURE/render/prompt" "$APR_TRIM_CAPTURE/run/prompt"
+    cmp README.md "$TEST_DIR/originals/README.md"
+    cmp SPECIFICATION.md "$TEST_DIR/originals/SPECIFICATION.md"
+    local ledger=.apr/rounds/default/round_1.meta.json id
+    id=$(jq -r .run_id "$ledger")
+    jq -e --arg hash "$(sha256sum "$APR_TRIM_CAPTURE/run/SPECIFICATION.md" | cut -d' ' -f1)" \
+       '.state=="finished" and .trust.ack.ack_matches_manifest and .trust.composer_preview.status=="matched" and
+        any(.inputs.files[]; .role=="spec" and .sha256==$hash and .redaction.counts.private_key==1 and .redaction.original_sha256!=$hash)' "$ledger"
+    export APR_TRIM_BLOCK=1
+    bash "$APR_SCRIPT" robot replay 1 --include-bytes --compact > "$TEST_DIR/replay"
+    jq -jr '.data.files[]|select(.role=="readme")|.base64' "$TEST_DIR/replay" | base64 --decode |
+        cmp - "$APR_TRIM_CAPTURE/run/README.md"
+    trim_assert_captured_manifest "$TEST_DIR/preview" .data.manifest "$APR_TRIM_CAPTURE/run"
+    if grep -rF -e "$token" -e "$key" -e private-body -e '.jwt-tail' "$APR_TRIM_CAPTURE/run" ".apr/runs/default/$id/inputs" \
+            "$TEST_DIR/preview" "$TEST_DIR/clipboard" "$TEST_DIR/replay"; then return 1; fi
+    bash "$APR_SCRIPT" robot run 1 --resume --compact | jq -e '.data.status=="completed"'
+}
+
+@test "redaction: unsupported policy or binary text fails before provider access" {
+    export APR_REDACT=1
+    trim_template <<< 'Review the attached documents.'
+    printf 'before\0after\n' > SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" != 0 && ! -e "$APR_TRIM_CAPTURE/invocations" ]]
+    printf 'Useful specification.\n' > SPECIFICATION.md
+    capture_streams env APR_REDACT=typo bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" != 0 && ! -e "$APR_TRIM_CAPTURE/invocations" ]]
+}
+
+@test "redaction: trim and excerpt count sanitized bytes and refuse altered credentials" {
+    export APR_REDACT=1 APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=16000
+    local token='ghp_0123456789abcdef0123456789abcdef'
+    printf '%s\n' "$token" > README.md
+    printf 'Text %s\n' {1..5000} > SPECIFICATION.md
+    trim_template <<< 'Review [[APR:FILE README.md]] and the attached specification.'
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview"
+    jq -e '.data.manifest.files|any(.role=="spec" and .trim!=null and .redaction.policy=="credentials-v1")' "$TEST_DIR/preview"
+    bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ $(cat "$APR_TRIM_CAPTURE/run/README.md") == '[REDACTED:github_token]' ]]
+    printf 'ghp_2223456789abcdef0123456789abcdef\n' > README.md
+    export APR_TRIM_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" != 0 && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+}
 
 @test "composer verification: checks numbered source sections and reuses verified evidence offline" {
     export APR_VERIFY_COMPOSER=1

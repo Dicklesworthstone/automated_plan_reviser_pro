@@ -1097,6 +1097,11 @@ The original attempt retains its busy outcome and `deferred_queue_entry_id`
 identifies its queued successor. Use `apr robot queue status` to inspect it
 and `apr robot queue run` to drain it.
 
+Setting `APR_REDACT=1` at enqueue time preserves redaction for that request,
+including a later drain with the variable unset. This applies to explicit
+busy handoffs and manual queue additions. A worker can also enable redaction
+for entries that were added without an explicit setting.
+
 If a handoff receipt is lost, repeat `apr robot run N --enqueue-if-busy`.
 For a matching queued or running handoff, APR returns the existing queue ID
 with `data.reused=true`. It checks the resolved documents, prompt, execution
@@ -1901,7 +1906,17 @@ retained prefix. A finding warns by default and blocks submission with
 `APR_SECRET_SCAN_ALLOW_SHA256` to its outgoing SHA-256 from the manifest
 (one digest per line). Approval expires when the input changes. Review the
 outgoing material before approving it. The check recognizes specific patterns
-and leaves submitted bytes intact.
+and leaves submitted bytes intact by default.
+
+Set `APR_REDACT=1` to replace recognized credentials before rendering,
+copying, or running a review. APR masks matches in selected documents,
+prompt templates, and directive text before applying excerpt or auto-trim
+limits. A private-key opening marker masks through the closing marker
+or the end of the document. Each included manifest row records the original
+SHA-256, original byte count, and per-family match counts in `redaction`.
+Its top-level SHA-256 and byte count describe the bytes prepared for review.
+The run retains those prepared bytes for replay. Files in the project remain
+untouched. Review the rendered bundle for credentials outside these patterns.
 
 Models outside `5.2 Thinking`/`gpt-5.2-pro` and missing or lighter thinking time
 produce concrete policy warnings. Setup's strong/heavy defaults remain quiet.

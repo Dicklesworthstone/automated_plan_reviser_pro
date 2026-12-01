@@ -387,6 +387,7 @@ count=0
 count=$((count+1)); printf '%s\n' "$count" > "$APR_QUEUE_COUNT"
 printf '%s\n' "$slug" >> "$APR_QUEUE_STARTS"
 if [[ -n "${APR_QUEUE_VERIFY_LOG:-}" ]]; then printf '%s\n' "${APR_VERIFY_COMPOSER:-0}" >> "$APR_QUEUE_VERIFY_LOG"; fi
+if [[ -n "${APR_QUEUE_REDACT_LOG:-}" ]]; then printf '%s\n' "${APR_REDACT:-0}" >> "$APR_QUEUE_REDACT_LOG"; fi
 if [[ "$APR_QUEUE_MODE" == late_busy ]]; then
     for ((i=0; i<300; i++)); do [[ ! -f "$APR_QUEUE_RELEASE_FILE" ]] || break; sleep 0.1; done
     printf 'ERROR: queue_full\n' >&2; exit 7
@@ -844,6 +845,32 @@ EOF
     jq -e '.trust.composer_preview.status=="matched"' .apr/rounds/default/round_1.meta.json
     jq -e '.trust.composer_preview==null' .apr/rounds/default/round_2.meta.json
     [[ $(cat "$APR_QUEUE_VERIFY_LOG") == $'1\n1\n0' ]]
+}
+
+@test "queue privacy: deferred and manually queued reviews preserve explicitly enabled redaction" {
+    queue_test_producer always_busy
+    export APR_REDACT=1 APR_QUEUE_REDACT_LOG="$TEST_DIR/redaction-policy"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue add 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    unset APR_REDACT
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.code=="busy"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot queue add 3 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --until-empty --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.counts.done==3 and ([.data.entries[]|.redact]==[true,true,null])' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$APR_QUEUE_REDACT_LOG") == $'1\n1\n1\n0' ]]
+    capture_streams bash "$APR_SCRIPT" robot queue add 4 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_REDACT=1
+    capture_streams bash "$APR_SCRIPT" robot queue run --until-empty --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    [[ $(tail -n 1 "$APR_QUEUE_REDACT_LOG") == 1 ]]
 }
 
 @test "busy handoff: a detached refusal preserves strict lint when another process drains the queue" {
