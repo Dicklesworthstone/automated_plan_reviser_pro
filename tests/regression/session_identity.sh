@@ -11,7 +11,7 @@ command -v jq >/dev/null || { echo 'jq is required' >&2; exit 1; }
 
 # Isolate the real functions, rather than mock/reimplement the resolver or run
 # APR's CLI entry point. Top-level closing braces delimit these shell functions.
-for name in oracle_session_snapshot resolve_oracle_session_id oracle_session_for_run oracle_hold_running_session iso_timestamp; do
+for name in oracle_session_snapshot resolve_oracle_session_id oracle_session_for_run oracle_hold_submitted_session recovery_session_evidence iso_timestamp; do
     definition=$(awk -v name="$name" '
         $0 == name "() {" { inside=1 }
         inside { print }
@@ -71,7 +71,7 @@ case_running_retry_guard() {
     reset_case running-retry
     oracle_session_snapshot "$MARKER"
     session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
-    oracle_hold_running_session
+    oracle_hold_submitted_session
     [[ "$ORACLE_FAILURE_KIND" == session_running ]]
     jq -e --arg created "$CREATED" '.session_id=="apr-running-review" and .status=="running" and
         .created_at==$created and (.observed_at|type=="string")' <<< "$ORACLE_RETRY_SESSION" >/dev/null
@@ -86,18 +86,18 @@ case_running_retry_guard_untrusted() {
         session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
         jq "$change" "$ORACLE_HOME_DIR/sessions/apr-running-review/meta.json" > "$CASE/changed.json"
         cp "$CASE/changed.json" "$ORACLE_HOME_DIR/sessions/apr-running-review/meta.json"
-        if oracle_hold_running_session; then printf 'Unexpected hold for %s\n' "$change" >&2; return 1; fi
+        if oracle_hold_submitted_session; then printf 'Unexpected hold for %s\n' "$change" >&2; return 1; fi
         [[ "$ORACLE_FAILURE_KIND" == oracle_error && -z "$ORACLE_RETRY_SESSION" ]]
     done
     reset_case running-guard-preexisting
     session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
     oracle_session_snapshot "$MARKER"
-    if oracle_hold_running_session; then return 1; fi
+    if oracle_hold_submitted_session; then return 1; fi
     reset_case running-guard-ambiguous
     oracle_session_snapshot "$MARKER"
     session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
     session apr-running-review-2 "$APR_RUN_OUTPUT" "$CREATED" running
-    if oracle_hold_running_session; then return 1; fi
+    if oracle_hold_submitted_session; then return 1; fi
     [[ "$ORACLE_FAILURE_KIND" == oracle_error && -z "$ORACLE_RETRY_SESSION" ]]
 }
 

@@ -238,7 +238,7 @@ orphan_fixture() {
     orphan_fixture
     local held_session="$APR_ORPHAN_SESSION" recreated_at
     ORACLE_RETRY_SESSION=$(jq -c '{session_id:.id,status:"running",created_at:.createdAt,observed_at:.createdAt}' "$APR_ORPHAN_METADATA")
-    ledger_hold_running_session 7
+    ledger_hold_submitted_session 7
     cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/held-started.json"
     mv "${APR_ORPHAN_METADATA%/*}" "$ORACLE_HOME_DIR/original-session-retained"
 
@@ -479,7 +479,8 @@ EOF
         .execution.retry_reasons==["oracle_error"] and .outcome.oracle_exit_code==null' "$TEST_DIR/observed-launch-2.json"
 }
 
-@test "orphan recovery: a disconnected client stays held and its observed native exit survives recovery" {
+check_disconnected_review_recovery() {
+    export APR_DISCONNECTED_STATE="$1"
     cat > "$TEST_DIR/provider-bin/oracle" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -503,7 +504,7 @@ done
 printf 'producer\n' >> "$TEST_DIR/disconnected-producers"
 mkdir -p "$ORACLE_HOME_DIR/sessions/$APR_ORPHAN_SESSION"
 jq -nc --arg id "$APR_ORPHAN_SESSION" --arg destination "$output" --arg stamp "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
-    {id:$id,createdAt:$stamp,mode:"browser",status:"running",options:{writeOutputPath:$destination},
+    {id:$id,createdAt:$stamp,mode:"browser",status:env.APR_DISCONNECTED_STATE,options:{writeOutputPath:$destination},
      browser:{runtime:{conversationId:"bound-disconnected-conversation",submittedPromptHash:"bound-disconnected-prompt"}}}
 ' > "$ORACLE_HOME_DIR/sessions/$APR_ORPHAN_SESSION/meta.json"
 printf 'A review remains in progress' > "$output"
@@ -516,13 +517,21 @@ EOF
     capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight
     [[ "$CAPTURED_STATUS" -eq 12 && $(wc -l < "$TEST_DIR/disconnected-producers") -eq 1 ]]
     jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1 and
-        .execution.retries_count==0 and .retry_guard.status=="running" and
+        .execution.retries_count==0 and .retry_guard.status==env.APR_DISCONNECTED_STATE and
+        .oracle_failure_kind==("session_"+env.APR_DISCONNECTED_STATE) and
         .execution_checkpoint.phase=="before_producer"' .apr/rounds/default/round_1.meta.json
     cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/disconnected-started.json"
     local reference metadata
     reference=$(jq -r '"run:"+.workflow+":"+.run_id' .apr/rounds/default/round_1.meta.json)
     metadata="$ORACLE_HOME_DIR/sessions/$APR_ORPHAN_SESSION/meta.json"
     jq '.status="completed"' "$metadata" > "$TEST_DIR/disconnected-completed-session.json"
+    if [[ "$APR_DISCONNECTED_STATE" == completed ]]; then
+        [[ ! -e .apr/rounds/default/round_1.md && ! -e "$APR_ORPHAN_CALLS" ]]
+        jq '.browser.runtime.conversationId="another-conversation"' "$TEST_DIR/disconnected-completed-session.json" > "$metadata"
+        capture_streams bash "$APR_SCRIPT" robot recover "$reference" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_ORPHAN_CALLS" && ! -e .apr/rounds/default/round_1.md ]]
+        cmp "$TEST_DIR/disconnected-started.json" .apr/rounds/default/round_1.meta.json
+    fi
     cp "$TEST_DIR/disconnected-completed-session.json" "$metadata"
     capture_streams bash "$APR_SCRIPT" robot recover "$reference" --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$TEST_DIR/disconnected-producers") -eq 1 &&
@@ -536,4 +545,12 @@ EOF
     capture_streams bash "$APR_SCRIPT" robot recover "$reference" --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
     jq -e '.ok and .data.reused and (.data.recovery.producer_exit_unobserved|not)' <<< "$CAPTURED_STDOUT"
+}
+
+@test "orphan recovery: a disconnected client stays held and its observed native exit survives recovery" {
+    check_disconnected_review_recovery running
+}
+
+@test "orphan recovery: completed submitted conversation survives a nonzero client exit without resubmission" {
+    check_disconnected_review_recovery completed
 }

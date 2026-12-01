@@ -970,6 +970,14 @@ and keeps the run ledger nonterminal with the original client exit, execution
 counters, and `retry_guard` session observation. Use the reported
 `apr attach run:<workflow>:<run-id>` target to inspect that same review.
 
+If the client fails after Oracle has marked the review `completed`, APR also
+holds the round when the session identifies one specific browser conversation.
+Use `apr recover run:<workflow>:<run-id>` to retrieve the answer. Recovery checks
+the pinned conversation and submitted prompt hash, requires a successful
+identity-matched harvest, and validates the answer before publishing it. The
+ledger retains the original client exit. The corresponding robot reason is
+`oracle_session_completed`.
+
 This hold applies to foreground, detached, robot, and queued execution,
 including `--no-retry`. Subsequent direct runs, `--resume`, `--force`, and queue
 restarts retain the unresolved run instead of launching another review for that
