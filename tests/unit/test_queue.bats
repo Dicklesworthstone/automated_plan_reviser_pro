@@ -771,6 +771,63 @@ interrupt_queue_after_claim() {
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
 }
 
+@test "busy handoff: draining an edited approved plan cannot submit different inputs" {
+    queue_test_producer always_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local id; id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    printf 'A requirement introduced after the original review request.\n' >> SPECIFICATION.md
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e --arg id "$id" '.code=="attachment_mismatch" and .data.counts.failed==1 and
+        .data.entries[0].entry_id==$id and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: a changed Oracle route cannot receive an approved review" {
+    queue_test_producer always_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_QUEUE_MODE=success ORACLE_REMOTE_HOST=localhost:9443 ORACLE_REMOTE_TOKEN=queue-fixture-token
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.code=="attachment_mismatch" and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: a completed answer to a different plan cannot settle the queue" {
+    queue_test_producer always_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    printf '\nA different revision request for the separately submitted review.\n' >> SPECIFICATION.md
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e '.data.counts.failed==1 and .data.counts.done==0 and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: a worker may redact identical approved sources but cannot send an edited directive" {
+    queue_test_producer always_busy
+    printf '\nA synthetic credential ghp_%036d for the review fixture.\n' 17 >> SPECIFICATION.md
+    printf 'A directive source present at handoff.\n' > policy.md
+    sed -i '/^template: |/a\  [[APR:FILE policy.md]]' .apr/workflows/default.yaml
+    printf '\ntemplate_directives: true\n' >> .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot run 2 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_REDACT=1 APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 3 ]]
+    jq -e 'any(.inputs.manifest.files[];.role=="spec" and .redaction.original_sha256!=.sha256)' .apr/rounds/default/round_1.meta.json
+    printf 'An instruction changed after enqueueing.\n' > policy.md
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") == 3 ]]
+    jq -e '.code=="attachment_mismatch" and .data.counts.done==1 and .data.counts.failed==1' <<< "$CAPTURED_STDOUT"
+}
+
 @test "busy handoff: a concurrent handoff during provider discovery wins final admission" {
     queue_test_producer always_busy
     local bin

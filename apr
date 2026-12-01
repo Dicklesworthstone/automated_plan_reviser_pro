@@ -4297,6 +4297,7 @@ cmd_workflow() {
 queue_validate_events() {
     jq -se '
         def natural: type=="number" and .>=0 and .==floor;
+        def digest: type=="string" and test("^[a-f0-9]{64}\\z");
         def stamp: type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and
             (try(strptime("%Y-%m-%dT%H:%M:%SZ")|strftime("%Y-%m-%dT%H:%M:%SZ")) catch "")==.;
         def code: IN("ok","usage_error","not_configured","config_error","validation_failed","dependency_missing","busy","network_error","update_error","attachment_mismatch","not_implemented","internal_error");
@@ -4308,7 +4309,9 @@ queue_validate_events() {
             (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
                 ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
                 ((has("redact")|not) or (.redact|type=="boolean")) and
-                ((has("request_sha256")|not) or (.request_sha256|type=="string" and test("^[a-f0-9]{64}\\z"))) and
+                ((has("request_sha256")|not) or (.request_sha256|digest)) and
+                ((has("accepted_inputs")|not) or (.accepted_inputs |
+                    (.sources_sha256|digest) and (.prompt_sha256|digest) and (.redacted|type=="boolean"))) and
                 ((has("deferred_policy")|not) or (.deferred_policy |
                     (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
                     (.mode|IN("strict","warn-only","auto-trim")) and
@@ -4451,7 +4454,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_sha256,redact}
+        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_sha256,redact,accepted_inputs}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -4517,15 +4520,48 @@ queue_defer_refused_run() {
 }
 
 queue_enqueue_accepted_run() {
-    local id="entry-$APR_LEDGER_RUN_ID" payload
+    local id="entry-$APR_LEDGER_RUN_ID" payload proof
+    proof=$(queue_input_proof "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
-        --arg hash "$deferred_hash" --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" --arg redact "${APR_REDACT:-0}" '
-        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),request_sha256:$hash,
+        --argjson proof "$proof" --arg hash "$deferred_hash" --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" --arg redact "${APR_REDACT:-0}" '
+        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),request_sha256:$hash,accepted_inputs:$proof,
             deferred_policy:{verify_composer:($verify=="1"),require_ack:($ack=="1"),mode,max_prompt_bytes,max_bundle_bytes}} +
             (if $redact=="1" then {redact:true} else {} end)
     ' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
     queue_mutate "$APR_RUN_WORKFLOW" enqueue "$id" "$payload" >/dev/null || return $?
     APR_DEFERRED_QUEUE_ENTRY="$id"
+}
+
+# Compare retained source observations across optional redaction and trimming.
+# A configured pool remains the requested route after a host has been selected.
+queue_input_proof() {
+    local record="$1" pool sources
+    pool=$(jq -er '.invocation.remote_pool.hosts // empty | @json' "$record") ||
+        pool=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
+    sources=$(jq -ceS --argjson pool "$pool" --arg host "${ORACLE_REMOTE_HOST:-}" '
+        select(.inputs.status=="complete") |
+        {workflow,round,route:(if ($pool|length)>0 then $pool else $host end),config:.config.sha256,
+         ack:.inputs.ack_requested,size:(.inputs.size_policy|{mode,max_prompt_bytes,max_bundle_bytes}),
+         files:[.inputs.manifest.files[] | {role,path,included,reason,skip_reason,
+            source:(.redaction.original_sha256 // .trim.original_sha256 // .sha256)}],
+         directives:[.inputs.template_expansion.directives[]? | {path,directive,source_sha256}]}' "$record" |
+        document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    jq -ce --arg hash "$sources" 'select(.inputs.prompt_hash|type=="string") |
+        {sources_sha256:$hash,prompt_sha256:.inputs.prompt_hash,redacted:any(.inputs.manifest.files[];.redaction!=null)}' "$record"
+}
+
+# Apply the proof to already-captured immutable inputs. A worker can add
+# redaction to identical sources, which legitimately changes the final prompt.
+queue_match_input_proof() {
+    local proof
+    [[ -n "${queue_expected_proof:-}" ]] || return 0
+    proof=$(queue_input_proof "$1") || return "$EXIT_CONFIG_ERROR"
+    if ! jq -e --argjson accepted "$queue_expected_proof" '.sources_sha256==$accepted.sources_sha256 and
+        (if .redacted==$accepted.redacted then .prompt_sha256==$accepted.prompt_sha256
+         else .redacted and ($accepted.redacted|not) end)' <<< "$proof" >/dev/null; then
+        print_error "Captured review inputs or Oracle route changed after the busy handoff"
+        return "$EXIT_CONFIG_ERROR"
+    fi
 }
 
 # Hash the accepted local plan before Oracle can select an individual pool
@@ -4942,14 +4978,16 @@ queue_try_reuse() (
     acquire_lock "$workflow" "$round" || return $?
     validation=$(APR_NO_LINT=0 validate_workflow_local "$workflow" "$round" "$include") || return $?
     payload=$(apr_completed_run_data "$workflow" "$round" "$validation") || return $?
+    queue_match_input_proof "$(jq -er .run_record_path <<< "$payload")" || return 1
     queue_mutate "$workflow" reuse "$id" "$payload" >/dev/null
 )
 
 # Apply one request's accepted policy to both resume proof and new execution.
 # A subshell isolates the following FIFO entry from these scoped overrides.
 queue_with_request_policy() (
-    local entry="$1" policy verify
+    local entry="$1" policy verify queue_expected_proof
     shift
+    queue_expected_proof=$(jq -c '.accepted_inputs // empty' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
     if jq -e '.strict_lint==true' <<< "$entry" >/dev/null; then export APR_FAIL_ON_WARN=1; fi
     if jq -e '.redact==true' <<< "$entry" >/dev/null; then export APR_REDACT=1; fi
     if jq -e 'has("deferred_policy")' <<< "$entry" >/dev/null; then
@@ -5799,6 +5837,7 @@ apr_capture_replay_bundle() {
     # A rejected preview or unavailable remote still has a complete local
     # snapshot. Bind it before either check, independently of producer intent.
     ledger_bind_inputs "$manifest" "$prompt" "$resolved" || return $?
+    queue_match_input_proof "$APR_LEDGER_RECORD" || return $?
     if [[ "${APR_VERIFY_COMPOSER:-0}" == 1 ]]; then
         apr_verify_composer "$prompt" "$(jq -r .model <<< "$resolved")" || return $?
     fi

@@ -1102,6 +1102,13 @@ including a later drain with the variable unset. This applies to explicit
 busy handoffs and manual queue additions. A worker can also enable redaction
 for entries that were added without an explicit setting.
 
+A busy handoff records the approved review inputs and Oracle route. On drain,
+APR checks the captured workflow, documents, template directive sources and
+prompt before sending them to Oracle or reusing a completed answer. An edit
+after the handoff produces `attachment_mismatch` on a fresh execution. Submit
+a fresh request to review the edited inputs. Workers can apply redaction to
+the originally approved sources.
+
 If a handoff receipt is lost, repeat `apr robot run N --enqueue-if-busy`.
 For a matching queued or running handoff, APR returns the existing queue ID
 with `data.reused=true`. It checks the resolved documents, prompt, execution
