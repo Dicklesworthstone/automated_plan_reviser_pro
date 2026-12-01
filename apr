@@ -6709,49 +6709,23 @@ metrics_merge_round_locked() {
     verbose "metrics_write_round: wrote round $round_num for workflow '$workflow'"
 }
 
-metrics_write_convergence() {
-    local workflow="$1"
-    local convergence_json="$2"
-    local metrics_path
-    metrics_path=$(metrics_file_path "$workflow")
-
-    verbose "metrics_write_convergence: workflow=$workflow"
-
-    if ! command -v jq &>/dev/null; then
-        print_error "jq is required for analytics metrics"
-        return 1
-    fi
-
+metrics_write_convergence() (
+    local workflow="$1" convergence_json="${2-}" current_json merged
     metrics_lock "$workflow" || return 1
-
-    if ! metrics_init "$workflow"; then
-        metrics_unlock "$workflow"
-        return 1
-    fi
-
-    if ! echo "$convergence_json" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    trap 'metrics_unlock "$workflow"' EXIT
+    current_json=$(metrics_read "$workflow") || return 1
+    if [[ "$#" -eq 1 ]]; then
+        # A completing rerun may have updated the rounds while we waited
+        # for ownership. Calculate from the snapshot we will actually write.
+        convergence_json=$(calculate_convergence_from_metrics "$current_json") || return 1
+    elif ! jq -e 'type=="object"' <<< "$convergence_json" >/dev/null; then
         print_error "Convergence JSON must be an object"
-        metrics_unlock "$workflow"
         return 1
     fi
-
-    local ts merged current_json
-    ts=$(iso_timestamp)
-    current_json=$(cat "$metrics_path")
-
-    if ! merged=$(echo "$current_json" | jq -c --argjson convergence "$convergence_json" --arg ts "$ts" '.convergence = $convergence | .updated_at = $ts'); then
-        print_error "Failed to merge convergence metrics"
-        metrics_unlock "$workflow"
-        return 1
-    fi
-
-    if ! metrics_write_file "$workflow" "$merged"; then
-        metrics_unlock "$workflow"
-        return 1
-    fi
-    metrics_unlock "$workflow"
-    verbose "metrics_write_convergence: updated convergence for workflow '$workflow'"
-}
+    merged=$(jq -c --argjson convergence "$convergence_json" --arg ts "$(iso_timestamp)" \
+        '.convergence=$convergence | .updated_at=$ts' <<< "$current_json") || return 1
+    metrics_write_file "$workflow" "$merged"
+)
 
 # Internal: Write JSON to metrics file (atomic via rename)
 
@@ -6848,96 +6822,46 @@ METRICS_LOCK_FD=""
 
 
 metrics_lock() {
-    local workflow="$1"
-    local metrics_dir_path
-    metrics_dir_path=$(metrics_dir "$workflow")
+    local workflow="$1" directory path owner="${BASHPID:-$$}" attempt
+    directory=$(metrics_dir "$workflow") || return 1
+    mkdir -p "$directory" || return 1
+    path="$directory/.metrics.lock"
 
-    mkdir -p "$metrics_dir_path"
-
-
-
-    local lock_file="${metrics_dir_path}/.metrics.lock"
-
-
-
-    if command -v flock &>/dev/null; then
-
-        exec {METRICS_LOCK_FD}>"$lock_file"
-
-        if ! flock -x "$METRICS_LOCK_FD"; then
-
-            return 1
-
+    if command -v flock >/dev/null 2>&1 || command -v lockf >/dev/null 2>&1; then
+        exec {METRICS_LOCK_FD}<>"$path" || return 1
+        if command -v flock >/dev/null 2>&1; then
+            flock -x "$METRICS_LOCK_FD" && return 0
+        else
+            lockf -s "$METRICS_LOCK_FD" && return 0
         fi
-
-    else
-
-        # Fallback: simplistic spin lock (less robust but works for basic concurrency)
-
-        local retries=0
-
-        while ! (set -C; echo "$" > "$lock_file") 2>/dev/null; do
-
-            # Check for stale lock
-
-            local pid
-
-            pid=$(cat "$lock_file" 2>/dev/null || echo "")
-
-            if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
-
-                rm -f "$lock_file" 2>/dev/null
-
-            fi
-
-            
-
-            sleep 0.1
-
-            ((retries++))
-
-            if (( retries > 50 )); then # 5 seconds
-
-                print_error "Failed to acquire metrics lock for $workflow"
-
-                return 1
-
-            fi
-
-        done
-
+        exec {METRICS_LOCK_FD}>&-
+        METRICS_LOCK_FD=""
+        return 1
     fi
 
-    return 0
-
+    # Portable legacy backfill path. Keep a contended inode in place: even
+    # a dead PID observation can go stale before an unlink and remove a
+    # different writer's lock. Only the acquiring owner removes its file.
+    for ((attempt=0; attempt<50; attempt++)); do
+        (set -C; printf '%s\n' "$owner" > "$path") 2>/dev/null && return 0
+        sleep 0.1
+    done
+    print_error "Cannot acquire analytics lock: $path. Inspect the owner before clearing an abandoned portable lock."
+    return 1
 }
 
-
-
 metrics_unlock() {
-
-    local workflow="$1"
-
-    local metrics_dir_path
-
-    metrics_dir_path=$(metrics_dir "$workflow")
-
-    local lock_file="${metrics_dir_path}/.metrics.lock"
-
-
-
+    local workflow="$1" path owner
     if [[ -n "$METRICS_LOCK_FD" ]]; then
-
         exec {METRICS_LOCK_FD}>&-
-
         METRICS_LOCK_FD=""
-
     else
-
-        rm -f "$lock_file" 2>/dev/null
-
+        path="$(metrics_dir "$workflow")/.metrics.lock"
+        IFS= read -r owner < "$path" || return 1
+        if [[ "$owner" == "${BASHPID:-$$}" ]]; then
+            rm -f -- "$path"
+        fi
     fi
-
 }
 
 # -----------------------------------------------------------------------------
@@ -7544,15 +7468,7 @@ calculate_convergence_from_metrics() {
 }
 
 update_convergence_metrics() {
-    local workflow="$1"
-
-    verbose "Updating convergence metrics for workflow: $workflow"
-
-    local convergence_data
-    convergence_data=$(calculate_convergence "$workflow") || return 1
-
-    metrics_write_convergence "$workflow" "$convergence_data"
-    verbose "Convergence metrics updated"
+    metrics_write_convergence "$1"
 }
 
 # -----------------------------------------------------------------------------

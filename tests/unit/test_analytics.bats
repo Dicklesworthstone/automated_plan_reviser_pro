@@ -783,6 +783,51 @@ OUTER
     echo "$convergence" | jq -e '.confidence' >/dev/null
 }
 
+@test "concurrent metrics: waiting convergence writer observes a newly published rerun" {
+    local wf=concurrent-score worker i
+    metrics_write_round "$wf" 1 '{"output":{"char_count":1000}}'
+    metrics_write_round "$wf" 2 '{"output":{"char_count":500},"changes_from_previous":{"diff_ratio":0,"similarity_score":1}}'
+    metrics_write_round "$wf" 3 '{"output":{"char_count":400},"changes_from_previous":{"diff_ratio":0,"similarity_score":1}}'
+    # A writer already owns the lock when another process asks to calculate
+    # convergence. Signal its lock request so the ordering is deterministic.
+    command -v flock >/dev/null || skip "Linux descriptor lock test"
+    metrics_lock "$wf"
+    (
+        exec {METRICS_LOCK_FD}>&-
+        METRICS_LOCK_FD=''
+        flock() { : > "$TEST_DIR/waiting"; command flock "$@"; }
+        update_convergence_metrics "$wf"
+    ) &
+    worker=$!
+    for ((i=0;i<100;i++)); do [[ ! -e "$TEST_DIR/waiting" ]] || break; sleep 0.05; done
+    if [[ ! -e "$TEST_DIR/waiting" ]]; then metrics_unlock "$wf"; wait "$worker"; return 1; fi
+    metrics_merge_round_locked "$wf" 3 '{"output":{"char_count":400},"trust":{"ack_requested":true},
+        "changes_from_previous":{"diff_ratio":0,"similarity_score":1}}'
+    metrics_unlock "$wf"
+    wait "$worker"
+    jq -e '.rounds[2].trust.ack_requested and .convergence.reason=="unverified_document_ack"
+        and (.convergence.detected|not)' "$(metrics_file_path "$wf")"
+}
+
+@test "concurrent metrics: portable fallback retains live ownership during a bounded wait" {
+    command() {
+        if [[ "$1" == -v && ( "$2" == flock || "$2" == lockf ) ]]; then return 1; fi
+        builtin command "$@"
+    }
+    metrics_lock portable
+    local path="$CONFIG_DIR/analytics/portable/.metrics.lock"
+    [[ "$(cat "$path")" == "${BASHPID:-$$}" ]]
+    (
+        # Exercise timeout without five seconds of wall clock.
+        sleep() { :; }
+        ! metrics_lock portable
+    )
+    [[ "$(cat "$path")" == "${BASHPID:-$$}" ]]
+    metrics_unlock portable
+    metrics_lock portable
+    metrics_unlock portable
+}
+
 # =============================================================================
 # Schema Validation and Migration
 # =============================================================================
