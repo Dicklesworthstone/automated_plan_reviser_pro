@@ -774,6 +774,10 @@ between zero and one. Change ratios count a final line without a newline and
 remain nonzero when a review is deleted down to an empty file. Failed reads or
 comparisons remain unavailable evidence; missing or invalid observations cannot
 contribute a positive convergence signal. At least three rounds are required.
+Changing the recorded specification path starts a new sequence. Editing the
+contents at the same path is part of normal revision and keeps that sequence
+intact. A filtered export also respects intervening specification changes and
+failed document acknowledgements, even if those rounds are outside the filter.
 
 Reports derive convergence from their captured round observations instead of
 trusting an older cached conclusion. Reading human/robot statistics, dashboard

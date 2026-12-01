@@ -177,6 +177,36 @@ EOF
     cmp "$path" "$TEST_DIR/full-metrics.json"
 }
 
+@test "convergence: retargeted workflows need three reviews of the current specification" {
+    setup_test_metrics default
+    local path=.apr/analytics/default/metrics.json
+    # Simulate live rows and a rebuilt row whose document path is retained
+    # only in its recorded manifest. Content hashes change with every edit.
+    jq '.rounds=[range(1;7)|. as $n|
+        (if $n<=2 or $n>=4 then "SPEC.md" else "OTHER.md" end) as $spec |
+        {round:$n,documents:(if $n==4 then null else {spec:{path:$spec}} end),
+         trust:{files:[{role:"spec",path:$spec,sha256:($n|tostring)}]},
+         output:{char_count:(2000/$n|floor)},changes_from_previous:{diff_ratio:0.05,similarity_score:0.95}}]' \
+        "$path" > "$TEST_DIR/target-series.json"
+    jq '.rounds|=.[0:4]' "$TEST_DIR/target-series.json" > "$path"
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.convergence | .detected==false and .confidence==0 and
+        .reason=="specification_changed" and .eligible_rounds==1' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --detailed
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *'specification changed'* ]]
+    cp "$TEST_DIR/target-series.json" "$path"
+    # Removing the intervening review from an export cannot join the two
+    # independent sequences on either side of a workflow reconfiguration.
+    capture_streams "$APR_SCRIPT" stats --export json --rounds 1,2,4,5
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.convergence | .detected==false and .reason=="specification_changed" and .eligible_rounds==2' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.convergence.detected' <<< "$CAPTURED_STDOUT"
+    cmp "$path" "$TEST_DIR/target-series.json"
+}
+
 @test "apr stats: unreadable convergence observations cannot return empty successful JSON" {
     setup_test_metrics "default"
     local metrics_path="$TEST_PROJECT/.apr/analytics/default/metrics.json"

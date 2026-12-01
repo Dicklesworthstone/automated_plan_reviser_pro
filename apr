@@ -7095,7 +7095,7 @@ collect_round_document_metrics() {
 metrics_run_provenance() {
     jq -c '{run_id,execution,outcome,duration_ms,remote_pool:(.invocation.remote_pool // null),size_policy:(.inputs.size_policy // .validation.size_policy // null),trust:((.trust // {}) + {ledger_schema_version:.schema_version,
         prompt_sha256:.inputs.prompt_hash,ack_requested:.inputs.ack_requested,
-        files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes,trim}]})} +
+        files:[.inputs.manifest.files[] | select(.included) | {role,path,sha256,bytes,trim}]})} +
         (if .launch_confirmation==null then {} else {launch_confirmation} end)' "$1"
 }
 
@@ -7488,26 +7488,33 @@ calculate_convergence() {
 # without trusting an older cached score or reopening the metrics file.
 calculate_convergence_from_metrics() {
     local metrics_json="$1"
-    # A requested acknowledgement is a per-review trust check. A failed
-    # check breaks the chain: the next comparison still uses that review as
-    # its predecessor. Start a fresh series with the next confirmed answer.
-    # Five comparisons require at most six observations, including the base.
-    metrics_json=$(jq -c '
-        (.rounds | sort_by(.round) | .[-6:]) as $window |
-        ([range($window|length) | select($window[.] |
-            .trust.ack.ack_matches_manifest==false or
-            (.trust.ack_requested==true and .trust.ack.ack_matches_manifest!=true))]
-            | last // -1) as $broken |
-        {rounds:($window[$broken+1:] | map({output,changes_from_previous})),
-         unverified_round:(if $broken>=0 then $window[$broken].round else null end)}
-    ' <<< "$metrics_json") || return 1
+    # Score only selected observations. A filter can hide a switch to a
+    # different specification or a failed ACK between two selected reviews.
+    # Use the full history up to the last selected round to locate that break.
+    metrics_json=$({
+        printf '%s\n' "$metrics_json"
+        if [[ $# -gt 1 ]]; then printf '%s\n' "$2"; fi
+    } | jq -sc '
+        def target: ([.trust.files[]? | objects | select(.role=="spec") | .path][0] // .documents.spec.path);
+        def failed_ack: .trust.ack.ack_matches_manifest==false or
+            (.trust.ack_requested==true and .trust.ack.ack_matches_manifest!=true);
+        (.[0].rounds | sort_by(.round) | .[-6:]) as $window |
+        ($window[-1]|target) as $target |
+        ((.[1] // .[0]).rounds | map(select(.round <= $window[-1].round)) | sort_by(.round)) as $history |
+        ([$history[] | select(target != $target) | .round] | last) as $prior_target |
+        ([$history[] | select(($prior_target==null or .round > $prior_target) and failed_ack) | .round] | last) as $failed |
+        {rounds:[$window[] | select(($prior_target==null or .round > $prior_target) and
+                                    ($failed==null or .round > $failed)) | {output,changes_from_previous}],
+         prior_target_round:$prior_target, unverified_round:$failed}
+    ') || return 1
     local round_count
     round_count=$(printf '%s' "$metrics_json" | jq -er '.rounds | length') || return 1
 
     if [[ "$round_count" -lt 3 ]]; then
         verbose "Insufficient rounds for convergence analysis (need >= 3)"
         jq -c '{
-            reason: (if .unverified_round!=null then "unverified_document_ack" else "insufficient_rounds" end),
+            reason: (if .unverified_round!=null then "unverified_document_ack"
+                     elif .prior_target_round!=null then "specification_changed" else "insufficient_rounds" end),
             detected: false,
             confidence: 0.0,
             estimated_rounds_remaining: null,
@@ -7516,7 +7523,9 @@ calculate_convergence_from_metrics() {
                 change_velocity: 0.0,
                 similarity_trend: 0.0
             }
-        } + (if .unverified_round!=null then {unverified_round,eligible_rounds:(.rounds|length)} else {} end)' <<< "$metrics_json"
+        } + (if .unverified_round!=null then {unverified_round,eligible_rounds:(.rounds|length)}
+             elif .prior_target_round!=null then {prior_target_round,eligible_rounds:(.rounds|length)}
+             else {} end)' <<< "$metrics_json"
         return 0
     fi
 
@@ -9808,6 +9817,7 @@ show_stats_full() {
     esac
     case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
         unverified_document_ack) confidence_msg="Convergence unavailable. Check the document acknowledgement and collect three subsequent eligible reviews." ;;
+        specification_changed) confidence_msg="The reviewed specification changed. Convergence needs three reviews of the current specification." ;;
         insufficient_rounds) confidence_msg="Convergence unavailable until three review rounds have been recorded." ;;
     esac
     print_info "$confidence_msg"
@@ -9876,7 +9886,7 @@ metrics_filter_for_export() {
             then .changes_from_previous=null else . end)
     ') || return 1
     local convergence
-    convergence=$(calculate_convergence_from_metrics "$filtered") || return 1
+    convergence=$(calculate_convergence_from_metrics "$filtered" "$metrics") || return 1
     filtered=$(jq -c --argjson convergence "$convergence" '.convergence=$convergence' <<< "$filtered") || return 1
     if jq -e '.execution!=null' <<< "$filtered" >/dev/null; then
         {
@@ -10374,6 +10384,7 @@ dashboard_render_convergence() {
     fi
     case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
         unverified_document_ack) status="Insufficient reviews after an unverified document acknowledgement" ;;
+        specification_changed) status="Insufficient reviews since the specification changed" ;;
         insufficient_rounds) status="Insufficient review history" ;;
     esac
 
