@@ -3064,6 +3064,10 @@ round_review_path() {
             if [[ "$view" == record ]]; then
                 jq -nc --arg path "$output" --arg record "$record" --arg id "$run_id" '{path:$path,record:$record,run_id:$id}'
             elif [[ "$view" == integration ]]; then
+                if jq -e '.trust.composer_transcript.status=="mismatch"' <<< "$content" >/dev/null; then
+                    round_review_error "$workflow" "$round" "Oracle recorded a different prompt for this review. Inspect its answer with apr show."
+                    return $?
+                fi
                 jq -ce '(.inputs.files[]|select(.role=="spec" and .included)) as $spec |
                     {path:.outcome.output_path,review_sha256:.output_observation.sha256,run_id,
                      spec_path:$spec.path,spec_sha256:($spec.redaction.original_sha256 // $spec.trim.original_sha256 // $spec.sha256),
@@ -4846,6 +4850,7 @@ apr_completed_run_data() {
     pool=$(oracle_remote_pool_hosts) || return 1
     jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" --arg verify "${APR_VERIFY_COMPOSER:-0}" \
         --arg config "$hash" --arg remote "$remote" --argjson pool "$pool" --argjson metadata "$metadata" '
+        .trust.composer_transcript.status!="mismatch" and
         ($verify!="1" or (.trust.composer_preview.status=="matched" and
             (.trust.composer_preview.composer_bytes|type=="number") and
             .trust.composer_preview.composer_bytes<=$current.bundle_budget.max_bytes)) and
@@ -5171,7 +5176,8 @@ ledger_validate() {
                else
                  (.composer_bytes|natural) and (.max_bundle_bytes|natural and .>0) and
                  (if .status=="matched" then
-                    .reason==null and .role==null and .composer_bytes>0 and .composer_bytes<=.max_bundle_bytes and
+                    .reason==null and .role==null and (.composer_sha256==null or (.composer_sha256|digest)) and
+                    .composer_bytes>0 and .composer_bytes<=.max_bundle_bytes and
                     (.inline_file_count|IN(2,3)) and ($inputs.status!="complete" or
                        .inline_file_count==([$inputs.files[]|select(.included)]|length))
                   else .status=="mismatch" and (.inline_file_count|type=="number") and
@@ -5254,6 +5260,16 @@ ledger_validate() {
         (.inputs | type=="object" and has("status") and has("files") and has("manifest") and has("prompt_hash")) and
         (.inputs.status | IN("pending","complete","failed")) and
         (.inputs as $inputs | .trust.composer_preview | composer($inputs)) and
+        (if .trust.composer_transcript!=null then
+            (.trust.composer_preview.composer_sha256|digest) and
+            (.trust.composer_transcript | if (.status|IN("matched","mismatch")) then
+               (keys==["artifact_sha256","observed_composer_sha256","status"]) and (.artifact_sha256|digest) and (.observed_composer_sha256|digest)
+             else (keys==["status"]) and (.status|IN("unavailable","unverifiable")) end) and
+            (if (.trust.composer_transcript.status|IN("matched","mismatch")) then
+               ((.trust.composer_transcript.status=="matched") ==
+                (.trust.composer_transcript.observed_composer_sha256==.trust.composer_preview.composer_sha256))
+             else true end)
+         else true end) and
         ((.inputs | has("ack_requested") | not) or (.inputs.ack_requested | type=="boolean")) and
         (if .trust.ack != null then
             .inputs.ack_requested==true and
@@ -5659,7 +5675,7 @@ apr_compare_composer() {
 }
 
 apr_verify_composer() {
-    local prompt="$1" model="$2" limit="${APR_MAX_BUNDLE_BYTES-200000}" preview='' help='' candidate
+    local prompt="$1" model="$2" limit="${APR_MAX_BUNDLE_BYTES-200000}" preview='' help='' candidate hash
     [[ "$limit" =~ ^[0-9]{1,9}$ ]] && ((10#$limit>0)) || return "$EXIT_CONFIG_ERROR"
     limit=$((10#$limit))
     APR_COMPOSER_REPORT='{"status":"unverifiable","reason":"preview_unavailable"}'
@@ -5672,6 +5688,10 @@ apr_verify_composer() {
             APR_COMPOSER_REPORT=$(printf '%s' "$preview" | apr_compare_composer "$APR_LEDGER_DIR/inputs/prompt.txt" "$limit" 2>/dev/null) ||
                 APR_COMPOSER_REPORT='{"status":"unverifiable","reason":"preview_format"}'
         fi
+    fi
+    if jq -e '.status=="matched"' <<< "$APR_COMPOSER_REPORT" >/dev/null; then
+        hash=$(printf '%s' "$preview" | jq -ej '.composerText | rtrimstr("\n")' | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+        APR_COMPOSER_REPORT=$(jq -c --arg hash "$hash" '.composer_sha256=$hash' <<< "$APR_COMPOSER_REPORT") || return "$EXIT_CONFIG_ERROR"
     fi
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-composer.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -c --argjson report "$APR_COMPOSER_REPORT" '.trust.composer_preview=$report' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
@@ -6266,6 +6286,72 @@ ledger_write_finish() {
     apr_run_event run_terminal "$candidate"
 }
 
+# Oracle's browser transcript records its composed request. The session must
+# name our private output sink and the artifact must match its descriptor.
+# --files-report supplies token accounting and cannot establish this fact.
+apr_transcript_observation() {
+    local output="$1" expected="$2" output_metadata="$3" id dir metadata artifact filename path observed actual hash bytes
+    local answer answer_bytes answer_hash
+    id=$(oracle_session_for_run) || return 1
+    if [[ -z "$id" ]]; then printf '%s\n' '{"status":"unavailable"}'; return; fi
+    dir="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$id"
+    metrics_execution_path_safe "$dir/meta.json" || return 1
+    dir=$(cd "$dir" && pwd -P) || return 1
+    metadata=$(jq -sce --arg id "$id" --arg sink "$APR_RUN_OUTPUT" '
+        select(length==1) | .[0] | select(.status=="completed" and .id==$id and .options.writeOutputPath==$sink
+            and (.mode // .options.mode)=="browser") | (.artifacts // [])
+    ' "$dir/meta.json") || return 1
+    if ! jq -e 'any(.[];.kind=="transcript")' <<< "$metadata" >/dev/null; then
+        printf '%s\n' '{"status":"unavailable"}'; return
+    fi
+    # Oracle lists the artifacts collected before writing its transcript, then
+    # appends the transcript descriptor. Build the exact envelope from those
+    # descriptors so headings inside documents cannot masquerade as boundaries.
+    artifact=$(jq -ce '
+        def line:
+            "- "+(.label // .kind)+": "+.path+
+            (if (.sha256 // "")!="" then " sha256="+.sha256 else "" end)+
+            (if (.transfer.status // "")!="" then " transfer="+.transfer.status else "" end)+
+            (if .validation!=null then " validation="+(if .validation.ok then "ok" else (.validation.error // "failed") end) else "" end);
+        . as $all | [to_entries[]|select(.value.kind=="transcript")] | select(length==1) | .[0] as $entry |
+        $entry.value | select(.mimeType=="text/markdown" and .validation.ok==true and
+          (.sha256|type=="string" and test("^[a-f0-9]{64}$")) and
+          (.sizeBytes|type=="number" and .==floor and .>0 and .<=16777216)) |
+        ($all[:$entry.key]|map(line)) as $assets |
+        .+{header:("# Oracle Browser Transcript\n\n"+
+             (if (.sourceUrl // "")!="" then "Conversation: "+.sourceUrl+"\n" else "" end)+"\n## Prompt\n\n"),
+           footer:((if ($assets|length)>0 then "\n\n## Artifacts\n\n"+($assets|join("\n")) else "" end)+"\n")}
+    ' <<< "$metadata") || return 1
+    path=$(jq -er '.path' <<< "$artifact") || return 1
+    filename=${path##*/}
+    [[ "$filename" =~ ^transcript(-[0-9]+)?\.md$ && "$path" == "$dir/artifacts/$filename" &&
+       -f "$path" && -r "$path" ]] && metrics_execution_path_safe "$path" || return 1
+    bytes=$(jq -r .sizeBytes <<< "$artifact")
+    observed=$(head -c "$((bytes+1))" < "$path" | apr_observe_stream /dev/stdin true) || return 1
+    hash=$(jq -r .sha256 <<< "$artifact")
+    jq -e --arg expected "$hash" --argjson bytes "$bytes" '.sha256==$expected and .bytes==$bytes' <<< "$observed" >/dev/null || return 1
+    # Reject malformed UTF-8 before jq could replace bytes while decoding.
+    # Hash and parse the same bounded snapshot even if Oracle rewrites the file.
+    actual=$(jq -r .base64 <<< "$observed" | base64 --decode | jq -Rsj . | document_sha256_stdin) || return 1
+    [[ "$actual" == "$hash" ]] || return 1
+    answer_bytes=$(jq -er '.bytes | select(.>0 and .<=16777216)' <<< "$output_metadata") || return 1
+    answer_hash=$(jq -er .sha256 <<< "$output_metadata") || return 1
+    answer=$(head -c "$((answer_bytes+1))" < "$output" | apr_observe_stream /dev/stdin true) || return 1
+    jq -e --arg hash "$answer_hash" --argjson bytes "$answer_bytes" '.sha256==$hash and .bytes==$bytes' <<< "$answer" >/dev/null || return 1
+    actual=$(jq -r .base64 <<< "$answer" | base64 --decode | jq -Rsj . | document_sha256_stdin) || return 1
+    [[ "$actual" == "$answer_hash" ]] || return 1
+    actual=$(jq -r .base64 <<< "$observed" | base64 --decode |
+        jq -eRsj --slurpfile artifact <(printf '%s' "$artifact") --rawfile answer <(jq -r .base64 <<< "$answer" | base64 --decode) '
+        $artifact[0] as $a |
+        ($answer|sub("^[\\s\uFEFF]+";"")|sub("[\\s\uFEFF]+\\z";"")) as $text |
+        ("\n\n## Answer\n\n"+$text+$a.footer) as $tail |
+        select($text!="" and startswith($a.header)) | ltrimstr($a.header) |
+        select(endswith($tail)) | rtrimstr($tail)
+    ' | document_sha256_stdin) || return 1
+    jq -nc --arg hash "$hash" --arg observed "$actual" --arg expected "$expected" \
+        '{status:(if $observed==$expected then "matched" else "mismatch" end),artifact_sha256:$hash,observed_composer_sha256:$observed}'
+}
+
 ledger_write_finish_success() {
     local output="$1" metadata ack=null
     validate_output_file "$output" || return "$EXIT_CONFIG_ERROR"
@@ -6280,8 +6366,18 @@ ledger_write_finish_success() {
             print_warning "Review acknowledgement is missing or does not match the input manifest. Inspect the answer before integrating it."
         fi
     fi
-    jq -c --argjson metadata "$metadata" --argjson ack "$ack" '
+    local expected transcript=null
+    expected=$(jq -r '.trust.composer_preview.composer_sha256 // empty' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
+    transcript=$(jq -c '.trust.composer_transcript // null' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
+    if [[ -n "$expected" && "$transcript" == null ]]; then
+        transcript=$(apr_transcript_observation "$output" "$expected" "$metadata" 2>/dev/null) || transcript='{"status":"unverifiable"}'
+        if jq -e '.status=="mismatch"' <<< "$transcript" >/dev/null; then
+            print_warning "The Oracle transcript contains a different prompt than the verified preview. Inspect the review before using it."
+        fi
+    fi
+    jq -c --argjson metadata "$metadata" --argjson ack "$ack" --argjson transcript "$transcript" '
         .output_observation={sha256:$metadata.sha256,bytes:$metadata.bytes} |
+        (if $transcript!=null then .trust.composer_transcript=$transcript else . end) |
         .trust.ack=$ack' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || return $?
     APR_LEDGER_RECORD="$candidate"
@@ -7746,10 +7842,13 @@ calculate_convergence_from_metrics() {
         ($window[-1]|target) as $target |
         ((.[1] // .[0]).rounds | map(select(.round <= $window[-1].round)) | sort_by(.round)) as $history |
         ([$history[] | select(target != $target) | .round] | last) as $prior_target |
-        ([$history[] | select(($prior_target==null or .round > $prior_target) and failed_ack) | .round] | last) as $failed |
+        ([$history[] | select(($prior_target==null or .round > $prior_target) and
+            (failed_ack or .trust.composer_transcript.status=="mismatch"))] | last) as $broken |
+        ($broken.round) as $failed |
         {rounds:[$window[] | select(($prior_target==null or .round > $prior_target) and
                                     ($failed==null or .round > $failed)) | {output,changes_from_previous}],
-         prior_target_round:$prior_target, unverified_round:$failed}
+         prior_target_round:$prior_target, unverified_round:$failed,
+         transcript_mismatch:($broken.trust.composer_transcript.status=="mismatch")}
     ') || return 1
     local round_count
     round_count=$(printf '%s' "$metrics_json" | jq -er '.rounds | length') || return 1
@@ -7757,7 +7856,8 @@ calculate_convergence_from_metrics() {
     if [[ "$round_count" -lt 3 ]]; then
         verbose "Insufficient rounds for convergence analysis (need >= 3)"
         jq -c '{
-            reason: (if .unverified_round!=null then "unverified_document_ack"
+            reason: (if .transcript_mismatch then "composer_transcript_mismatch"
+                     elif .unverified_round!=null then "unverified_document_ack"
                      elif .prior_target_round!=null then "specification_changed" else "insufficient_rounds" end),
             detected: false,
             confidence: 0.0,
@@ -9168,6 +9268,7 @@ apr_run_status_data() {
          owner_identity_status:(if $owner_state=="" then null else $owner_state end),remote_liveness:"unknown",
          queue_entry_id:(.queue_entry_id // null),deferred_queue_entry_id:(.deferred_queue_entry_id // null),input_status:.inputs.status,
          composer_preview:(.trust.composer_preview // null),
+         composer_transcript:(.trust.composer_transcript // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
          + (if $answer==null then {} else {answer:$answer} end)
@@ -10141,6 +10242,7 @@ show_stats_full() {
     esac
     case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
         unverified_document_ack) confidence_msg="Convergence unavailable. Check the document acknowledgement and collect three subsequent eligible reviews." ;;
+        composer_transcript_mismatch) confidence_msg="Convergence unavailable after a confirmed Oracle transcript mismatch. Inspect the affected review." ;;
         specification_changed) confidence_msg="The reviewed specification changed. Convergence needs three reviews of the current specification." ;;
         insufficient_rounds) confidence_msg="Convergence unavailable until three review rounds have been recorded." ;;
     esac
@@ -10708,6 +10810,7 @@ dashboard_render_convergence() {
     fi
     case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
         unverified_document_ack) status="Insufficient reviews after an unverified document acknowledgement" ;;
+        composer_transcript_mismatch) status="Insufficient reviews after a mismatched Oracle transcript" ;;
         specification_changed) status="Insufficient reviews since the specification changed" ;;
         insufficient_rounds) status="Insufficient review history" ;;
     esac

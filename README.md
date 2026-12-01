@@ -1911,6 +1911,15 @@ and files. Use `apr replay` to inspect those inputs or `apr bundle` to collect
 them with the failure details, even after editing the working documents. Its
 execution counter stays at zero until a producer actually starts.
 
+When Oracle retains a browser transcript, APR compares its prepared prompt with
+the verified preview. The check binds the transcript to the run’s private output
+path, the recorded artifact digest and the complete published answer. The
+`composer_transcript` field in `robot run-status` records `matched`, `mismatch`,
+`unavailable` or `unverifiable`. A confirmed mismatch blocks round reuse and
+integration, and resets the sequence used to recommend stopping. The review
+remains available through `apr show`. This evidence covers the prompt Oracle
+prepared. The provider’s receipt of the prompt is a separate observation.
+
 Lint scans the assembled prompt and selected outgoing documents for common
 credential formats, including private-key headers, AWS access key IDs, API and
 GitHub tokens, Slack tokens, and bearer authorization headers. Each warning

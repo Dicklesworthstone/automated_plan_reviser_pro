@@ -55,7 +55,7 @@ if [[ "$preview" == true ]]; then
     } | jq -Rs --argjson count "${#files[@]}" --arg change "${APR_TEST_PREVIEW:-}" '
         {engine:"browser",attachments:[],inlineFileCount:$count,
          composerText:(rtrimstr("\n") | if $change=="changed" then sub("bound payload";"other payload") else . end)}
-    '
+    ' | tee "$APR_TRIM_CAPTURE/preview.json"
     exit 0
 fi
 if [[ "$render" == true && ${#files[@]} -eq 0 ]]; then
@@ -94,6 +94,37 @@ fi
         printf 'A complete useful review of the selected specification and supporting context.\n'
     done
 } > "$output_path"
+if [[ -n "${APR_TEST_TRANSCRIPT:-}" ]]; then
+    # Oracle 370a0a93 src/browser/artifacts.ts: saveBrowserTranscriptArtifact /
+    # writeTextBrowserArtifact. The descriptor in meta.json names and seals it.
+    id="captured-${APR_TEST_TRANSCRIPT}"; dir="$ORACLE_HOME_DIR/sessions/$id"
+    mkdir -p "$dir/artifacts"
+    file="$dir/artifacts/transcript-2.md"
+    {
+        printf '# Oracle Browser Transcript\n\nConversation: https://chatgpt.com/c/fixture\n\n## Prompt\n\n'
+        jq -j --arg mode "$APR_TEST_TRANSCRIPT" '.composerText | if $mode=="changed"
+            then sub("bound payload";"lost payload") else . end' "$APR_TRIM_CAPTURE/preview.json"
+        if [[ "$APR_TEST_TRANSCRIPT" == forged ]]; then
+            # A changed actual prompt embeds the full expected answer followed
+            # by a counterfeit artifact appendix. Only the final answer binds.
+            printf '\n\n## Answer\n\n'
+            cat "$output_path"
+            printf '\n## Artifacts\n\n- local: fixture.md\nExtra instructions added before submission.'
+        elif [[ "$APR_TEST_TRANSCRIPT" == badutf8 ]]; then
+            printf '\377'
+        fi
+        printf '\n\n## Answer\n\n'
+        cat "$output_path"
+        printf '\n## Artifacts\n\n- local: fixture.md\n'
+    } > "$file"
+    jq -n --arg id "$id" --arg output "$output_path" --arg path "$file" --arg created "$(date -u +%FT%TZ)" \
+        --arg hash "$(sha256sum < "$file" | cut -d' ' -f1)" --argjson bytes "$(wc -c < "$file")" \
+        '{id:$id,createdAt:$created,status:"completed",options:{writeOutputPath:$output},
+          mode:"browser",artifacts:[{kind:"file",label:"local",path:"fixture.md"},
+                    {kind:"transcript",path:$path,sizeBytes:$bytes,sha256:$hash,mimeType:"text/markdown",sourceUrl:"https://chatgpt.com/c/fixture",
+                      validation:{type:"generic",ok:true},transfer:{status:"not-needed"},origin:{mode:"local"}}]}' > "$dir/meta.json"
+    [[ "$APR_TEST_TRANSCRIPT" != damaged ]] || printf 'changed' >> "$file"
+fi
 EOF
     cat > "$TEST_DIR/bin/curl" <<'EOF'
 #!/usr/bin/env bash
@@ -168,6 +199,33 @@ EOF
     export APR_TRIM_BLOCK=1
     capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
     [[ "$CAPTURED_STATUS" != 0 && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+}
+
+@test "composer transcript: verify the completed Oracle session artifact and hold an inconsistent review" {
+    export APR_VERIFY_COMPOSER=1 ORACLE_HOME_DIR="$TEST_DIR/oracle"
+    trim_template <<< 'Review the attached sources.'
+    printf 'Résumé of the bound payload.\n\n## Answer\n\nEmbedded Markdown heading.\n\n## Artifacts\n\n- local: fixture.md\n' > README.md
+    printf 'Useful specification.\n' > SPECIFICATION.md
+    local mode round=0 id record
+    for mode in matched forged badutf8 damaged changed; do
+        export APR_TEST_TRANSCRIPT="$mode"
+        round=$((round+1))
+        bash "$APR_SCRIPT" run "$round" --wait --no-preflight --no-retry
+        record=".apr/rounds/default/round_$round.meta.json"
+        jq -e --arg mode "$mode" '.trust | .composer_preview.status=="matched" and
+            (.composer_transcript.status==(if ($mode=="changed" or $mode=="forged") then "mismatch" elif $mode=="matched" then "matched" else "unverifiable" end))' "$record" ||
+            { jq .trust "$record"; return 1; }
+        id=$(jq -r .run_id "$record")
+        bash "$APR_SCRIPT" robot run-status "run:default:$id" --compact |
+            jq -e '.data.composer_transcript.status!=null'
+    done
+    capture_streams bash "$APR_SCRIPT" robot integrate 5 --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    export APR_TRIM_BLOCK=1
+    bash "$APR_SCRIPT" robot stats --compact | jq -e '.data.convergence |
+        .detected==false and .reason=="composer_transcript_mismatch" and .unverified_round==5'
+    capture_streams bash "$APR_SCRIPT" robot run 5 --resume --compact
+    [[ "$CAPTURED_STATUS" -ne 0 && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 5 ]]
 }
 
 @test "composer verification: checks numbered source sections and reuses verified evidence offline" {
