@@ -425,6 +425,29 @@ YAML
     jq -e '[.rounds[].round]==[1,2]' <<< "$CAPTURED_STDOUT"
 }
 
+@test "integration redaction: clipboard, file and robot exports mask retained reviewer text" {
+    export APR_REDACT=1
+    local token=ghp_0123456789abcdef0123456789abcdef
+    printf 'Keep the status endpoint.\nExample: %s\n' "$token" > .apr/rounds/default/round_1.md
+    mkdir -p "$TEST_DIR/clipboard-bin"
+    printf '%s\n' '#!/usr/bin/env bash' 'cat > "$APR_TEST_CLIPBOARD"' > "$TEST_DIR/clipboard-bin/pbcopy"
+    chmod +x "$TEST_DIR/clipboard-bin/pbcopy"
+    export APR_TEST_CLIPBOARD="$TEST_DIR/clipboard" PATH="$TEST_DIR/clipboard-bin:$PATH"
+    "$APR_SCRIPT" integrate 1 --copy
+    "$APR_SCRIPT" integrate 1 --output "$TEST_DIR/export"
+    "$APR_SCRIPT" robot integrate 1 --compact > "$TEST_DIR/robot"
+    jq -er .data.prompt "$TEST_DIR/robot" > "$TEST_DIR/robot-prompt"
+    cmp "$TEST_DIR/clipboard" "$TEST_DIR/export"
+    cmp "$TEST_DIR/export" "$TEST_DIR/robot-prompt"
+    grep -qF '[REDACTED:github_token]' "$TEST_DIR/export"
+    if grep -F "$token" "$TEST_DIR/export" "$TEST_DIR/robot"; then return 1; fi
+    grep -qF "$token" .apr/rounds/default/round_1.md
+    printf 'broken\0review' > .apr/rounds/default/round_1.md
+    capture_streams "$APR_SCRIPT" integrate 1 --copy
+    [[ "$CAPTURED_STATUS" != 0 ]]
+    cmp "$TEST_DIR/clipboard" "$TEST_DIR/export"
+}
+
 @test "legacy archive: history and show resolve the original default when output_dir is absent" {
     printf 'description: archived workflow\n' > .apr/workflows/default.yaml
     create_mock_round 2

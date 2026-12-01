@@ -1947,8 +1947,11 @@ limits. A private-key opening marker masks through the closing marker
 or the end of the document. Each included manifest row records the original
 SHA-256, original byte count, and per-family match counts in `redaction`.
 Its top-level SHA-256 and byte count describe the bytes prepared for review.
-The run retains those prepared bytes for replay. Files in the project remain
-untouched. Review the rendered bundle for credentials outside these patterns.
+The run retains those prepared bytes for replay. With the same setting,
+`apr integrate` and `apr robot integrate` mask credentials in the selected
+review before exporting the coding-agent prompt, including reviews archived
+before redaction was enabled. Project files and archived answers remain untouched.
+Review the rendered bundle for credentials outside these patterns.
 
 Models outside `5.2 Thinking`/`gpt-5.2-pro` and missing or lighter thinking time
 produce concrete policy warnings. Setup's strong/heavy defaults remain quiet.

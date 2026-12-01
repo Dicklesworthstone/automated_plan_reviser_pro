@@ -482,10 +482,7 @@ build_document_manifest() {
         return "$EXIT_DEPENDENCY_ERROR"
     fi
     local readme_row spec_row impl_row skip_reason
-    case "${APR_REDACT:-0}" in
-        0|1) ;;
-        *) print_error "APR_REDACT must be 0 or 1"; return "$EXIT_CONFIG_ERROR" ;;
-    esac
+    apr_validate_redaction_policy || return $?
     document_manifest_path_valid "$impl" || return $?
     readme_row=$(document_file_metadata "$readme" readme required) || return $?
     spec_row=$(document_file_metadata "$spec" spec required) || return $?
@@ -1414,6 +1411,13 @@ apr_credential_hits() {
     LC_ALL=C awk "$APR_CREDENTIAL_AWK"'
         { family=credential_family($0); if (family!="" && ++count<=8) print NR, family }
     '
+}
+
+apr_validate_redaction_policy() {
+    case "${APR_REDACT:-0}" in
+        0|1) ;;
+        *) print_error "APR_REDACT must be 0 or 1"; return "$EXIT_CONFIG_ERROR" ;;
+    esac
 }
 
 # Produce one UTF-8 observation, retaining trailing newlines and rejecting
@@ -9759,6 +9763,7 @@ prepare_integration() {
     local workflow="$1" round_num="$2" config="$CONFIG_DIR/workflows/$1.yaml"
     local rounds_dir selection run_id model reviewer readme=README.md expected actual digest sealed review warning=''
     integration_problem=workflow_config
+    apr_validate_redaction_policy || return $?
     rounds_dir=$(workflow_output_dir "$workflow") || return "$EXIT_CONFIG_ERROR"
     integration_problem=review_evidence
     selection=$(round_review_path "$workflow" "$round_num" "$rounds_dir" false integration) || return "$EXIT_CONFIG_ERROR"
@@ -9770,23 +9775,40 @@ prepare_integration() {
     if [[ ! -f "$round_file" ]]; then
         integration_problem=round_missing; print_error "Round $round_num not found for workflow '$workflow'"; return "$EXIT_CONFIG_ERROR"
     fi
-    sealed=$(cat < "$round_file" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        # The ledger authenticates the original answer. Only its protected
+        # text may enter an integration prompt, including for legacy rounds.
+        if [[ -n "$run_id" ]]; then digest=$(jq -er .review_sha256 <<< "$selection") || return "$EXIT_CONFIG_ERROR"
+        else digest=$(document_sha256_stdin < "$round_file") || return "$EXIT_CONFIG_ERROR"; fi
+        sealed=$(apr_redact_source "$round_file" "$digest" | jq -ej .text && printf '.') || return "$EXIT_CONFIG_ERROR"
+    else
+        sealed=$(cat < "$round_file" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    fi
     sealed=${sealed%.}
     if [[ -n "$run_id" ]]; then
-        digest=$(printf '%s' "$sealed" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
-        if [[ "$digest" != "$(jq -r .review_sha256 <<< "$selection")" ]]; then
-            print_error "The selected review changed while preparing its integration prompt"
-            return "$EXIT_CONFIG_ERROR"
+        if [[ "${APR_REDACT:-0}" != 1 ]]; then
+            digest=$(printf '%s' "$sealed" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+            if [[ "$digest" != "$(jq -r .review_sha256 <<< "$selection")" ]]; then
+                print_error "The selected review changed while preparing its integration prompt"
+                return "$EXIT_CONFIG_ERROR"
+            fi
         fi
         spec_path=$(jq -r '.spec_path+"."' <<< "$selection"); spec_path=${spec_path%.}
         readme=$(jq -r '.readme_path+"."' <<< "$selection"); readme=${readme%.}
         model=$(jq -r '.model // empty' <<< "$selection")
+        if [[ "${APR_REDACT:-0}" == 1 ]]; then
+            model=$(printf '%s' "$model" | apr_redact_text) || return "$EXIT_CONFIG_ERROR"
+        fi
         reviewer="the APR reviewer model${model:+ ($model)}"
     else
         integration_problem=workflow_config
         spec_path=$(get_config_value spec "$config") || return "$EXIT_CONFIG_ERROR"
         spec_path=$(yaml_unquote "$spec_path")
         reviewer=$(integration_reviewer_label "$config")
+    fi
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        document_manifest_path_valid "$spec_path" || return $?
+        document_manifest_path_valid "$readme" || return $?
     fi
     if [[ -z "$spec_path" || ( ! -f "$spec_path" && ( -n "$run_id" || "$ROBOT_MODE" != true ) ) ]]; then
         integration_problem=spec_unavailable
@@ -9825,6 +9847,9 @@ Be meticulous and use ultrathink.
 ---
 
 $review"
+    if [[ "${APR_REDACT:-0}" == 1 ]]; then
+        prompt=$(printf '%s' "$prompt" | apr_redact_text) || return "$EXIT_CONFIG_ERROR"
+    fi
 }
 
 generate_integration() {
