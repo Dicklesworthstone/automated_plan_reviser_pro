@@ -2960,7 +2960,7 @@ round_review_path() {
         retained=true
         if [[ $(jq -r .state <<< "$content") == finished ]]; then
             output=$(jq -r .outcome.output_path <<< "$content") || return "$EXIT_CONFIG_ERROR"
-            if [[ "$view" == integration && "$output" != "$base" && "$output" != "${base%.md}.${run_id}.md" ]]; then
+            if [[ "$output" != "$base" && "$output" != "${base%.md}.${run_id}.md" ]]; then
                 # A workflow's output directory can change after publication.
                 # Confirm the old directory from the same retained generation.
                 local replay saved_dir
@@ -9028,12 +9028,6 @@ show_history() {
 
     local rounds_dir
     rounds_dir=$(workflow_output_dir "$workflow") || return $?
-    if [[ ! -d "$rounds_dir" ]]; then
-        print_warning "No rounds recorded yet for workflow '$workflow'"
-        print_info "Run 'apr run 1' to start your first revision round"
-        exit $EXIT_SUCCESS
-    fi
-
     # Collect all round files and find the latest
     local round_entries=()
     local latest_round=0
@@ -11599,11 +11593,6 @@ robot_history() {
         return $?
     fi
 
-    if [[ ! -d "$rounds_dir" ]]; then
-        robot_fail "validation_failed" "$(jq -nc --arg wf "$workflow" '{resource: "rounds", workflow: $wf}')" "No rounds found for workflow"
-        return $?
-    fi
-
     local round_entries=()
     local round_num round_file
     while IFS= read -r round_num; do
@@ -11615,6 +11604,11 @@ robot_history() {
         [[ -f "$round_file" ]] || continue
         round_entries+=("${round_num}|${round_file}")
     done < <(workflow_review_rounds "$workflow" "$rounds_dir")
+
+    if [[ ${#round_entries[@]} -eq 0 && ! -d "$rounds_dir" ]]; then
+        robot_fail "validation_failed" "$(jq -nc --arg wf "$workflow" '{resource: "rounds", workflow: $wf}')" "No rounds found for workflow"
+        return $?
+    fi
 
     local sorted_entries=()
     if [[ ${#round_entries[@]} -gt 0 ]]; then

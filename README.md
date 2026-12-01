@@ -636,6 +636,11 @@ APR automatically enables desktop notifications (via Oracle's `--notify` flag) s
 
 Once you've accumulated rounds of feedback, APR provides powerful tools to navigate, compare, and integrate the outputs. These commands transform raw GPT Pro output into actionable insights.
 
+Changing a workflow's `output_dir` applies to future reviews. History, show,
+diff, and inter-round metrics can still locate a recorded answer through that
+run's saved configuration and verify its digest, even if the new directory
+has no reviews yet. Keep the original answer and its retained run directory.
+
 ### View Round Output (`apr show`)
 
 View any round's output with intelligent paging:

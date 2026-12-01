@@ -152,6 +152,35 @@ assert_latest_review_readers() {
     [[ ! -e "$APR_RESUME_NETWORK" ]]
 }
 
+@test "review readers: output directory changes preserve verified generations and comparisons" {
+    resume_forced_reader_fixture "old reviews"
+    local config
+    config=$(cat .apr/workflows/default.yaml)
+    printf '%s\n' "${config//old reviews/new reviews}" > .apr/workflows/default.yaml
+    # The new directory does not exist until a review is actually published there.
+    assert_latest_review_readers
+    export APR_RESUME_BLOCK=0 APR_RESUME_REVIEW_TEXT='Second round from the new output directory.'
+    capture_streams bash "$APR_SCRIPT" run 2 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_RESUME_BLOCK=1
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/calls-after-move"
+    cp "new reviews/round_2.md" "new reviews/round_1.md"
+    capture_streams bash "$APR_SCRIPT" robot history --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg old "$RESUME_READER_OUTPUT" '.data.rounds|map(.file)==[$old,"new reviews/round_2.md"]' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot diff 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.diff | contains("Revised-generation") and contains("Second round")' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.data.rounds[] | select(.round==2) | .changes_from_previous.total_changes>0' <<< "$CAPTURED_STDOUT"
+    printf 'Edited historical answer\n' >> "$RESUME_READER_OUTPUT"
+    capture_streams bash "$APR_SCRIPT" robot show 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .data.kind=="review_evidence"' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/calls-after-move"
+}
+
 @test "resume: human and robot reuse identical completed work offline without replacing provenance" {
     resume_completed_fixture
     export APR_CHECK_UPDATES=1
