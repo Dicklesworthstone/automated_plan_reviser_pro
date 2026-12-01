@@ -42,7 +42,7 @@ EOF
 }
 
 resume_completed_fixture() {
-    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight "$@"
     if [[ "$CAPTURED_STATUS" -ne 0 ]]; then
         printf 'Initial review failed (exit %s):\n%s\n' "$CAPTURED_STATUS" "$CAPTURED_STDERR" >&2
         return 1
@@ -51,6 +51,37 @@ resume_completed_fixture() {
     cp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
     cp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
     export APR_RESUME_BLOCK=1
+}
+
+@test "backfill provenance: reconstruct the reviewed documents and completion time after current inputs change" {
+    local line
+    for ((line=0;line<700;line++)); do printf 'Implementation detail %d for the reviewed specification.\n' "$line"; done > IMPLEMENTATION.md
+    export APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=22000
+    resume_completed_fixture --include-impl
+    local metrics=.apr/analytics/default/metrics.json
+    jq '.rounds[0] | {documents,timestamp,run_id}' "$metrics" > "$TEST_DIR/live-metrics"
+    jq -e --argjson original "$(wc -c < IMPLEMENTATION.md)" '.documents |
+        .readme.word_count>0 and .spec.word_count>0 and .implementation.char_count>0 and
+        .implementation.char_count<$original' "$TEST_DIR/live-metrics"
+    printf 'Unrelated new specification\n' > SPECIFICATION.md
+    mv README.md "$TEST_DIR/old-readme"
+    touch -t 202002020202 .apr/rounds/default/round_1.md
+    mv "$metrics" "$TEST_DIR/original-metrics"
+    capture_streams bash "$APR_SCRIPT" backfill
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --slurpfile live "$TEST_DIR/live-metrics" '.rounds[0] |
+        .backfilled and ({documents,timestamp,run_id}==$live[0])' "$metrics"
+    # An existing integrity claim cannot be replaced with new workspace bytes.
+    cp "$metrics" "$TEST_DIR/rebuilt-metrics"
+    local snapshot
+    snapshot=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    snapshot=".apr/runs/default/$snapshot/inputs/spec/SPECIFICATION.md"
+    chmod u+w "$snapshot"
+    printf 'Modified retained input\n' > "$snapshot"
+    capture_streams bash "$APR_SCRIPT" backfill --force
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    cmp "$metrics" "$TEST_DIR/rebuilt-metrics"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
 }
 
 @test "integration provenance: retargeting a workflow preserves the reviewed spec, model and generation" {

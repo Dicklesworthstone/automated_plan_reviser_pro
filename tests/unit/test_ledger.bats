@@ -1059,7 +1059,7 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *"Document acknowledgement: missing"* ]]
 }
 
-@test "manifest ACK: robot metrics survive backfill only while the answer matches the finished run" {
+@test "manifest ACK: backfill reconstructs confirmed metrics and preserves them if the bound answer changes" {
     runtime_cli_fixture ack
     export APR_REQUIRE_ACK=1
     capture_streams bash "$APR_SCRIPT" robot run 1 --compact
@@ -1076,10 +1076,11 @@ EOF
     capture_streams bash "$APR_SCRIPT" backfill --force
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     jq -e --arg id "$id" '.rounds[0] | .run_id==$id and .trust.ack.ack_matches_manifest and .backfilled' "$metrics"
+    cp "$metrics" "$TEST_DIR/verified-backfill.json"
     printf 'Changed canonical output.\n' >> .apr/rounds/default/round_1.md
     capture_streams bash "$APR_SCRIPT" backfill --force
-    [[ "$CAPTURED_STATUS" -eq 0 ]]
-    jq -e '.rounds[0] | .backfilled and .trust==null and .run_id==null' "$metrics"
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    cmp "$metrics" "$TEST_DIR/verified-backfill.json"
 }
 
 @test "Oracle files report: a parser without optional token accounting can run human and robot reviews" {

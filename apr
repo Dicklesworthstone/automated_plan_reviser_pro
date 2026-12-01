@@ -2980,7 +2980,9 @@ round_review_path() {
                 round_review_error "$workflow" "$round" "latest successful answer is missing, unsafe, or changed: $output"
                 return $?
             fi
-            if [[ "$view" == integration ]]; then
+            if [[ "$view" == record ]]; then
+                jq -nc --arg path "$output" --arg record "$record" --arg id "$run_id" '{path:$path,record:$record,run_id:$id}'
+            elif [[ "$view" == integration ]]; then
                 jq -ce '(.inputs.files[]|select(.role=="spec" and .included)) as $spec |
                     {path:.outcome.output_path,review_sha256:.output_observation.sha256,run_id,
                      spec_path:$spec.path,spec_sha256:($spec.trim.original_sha256 // $spec.sha256),
@@ -2999,7 +3001,8 @@ round_review_path() {
         return $?
     fi
     # Archives created before run ledgers retain the original round path.
-    if [[ "$view" == integration ]]; then jq -nc --arg path "$base" '{path:$path,run_id:null}'
+    if [[ "$view" == record ]]; then jq -nc --arg path "$base" '{path:$path,record:null,run_id:null}'
+    elif [[ "$view" == integration ]]; then jq -nc --arg path "$base" '{path:$path,run_id:null}'
     else printf '%s' "$base"; fi
 }
 
@@ -10722,24 +10725,46 @@ cmd_backfill() {
     fi
 }
 
-# A later attempt can own the current ledger while the original canonical
-# answer is preserved. Bind historical trust only to the matching output.
+# Verify document observations against the same retained bytes as replay.
+# Use the recorded source names for display even when working files moved.
+backfill_input_metrics() {
+    local record="$1" expected_id="$2" replay row snapshot metrics digest
+    local documents='{"readme":null,"spec":null,"implementation":null}'
+    replay=$(apr_replay_data "$record") || return 1
+    [[ "$(jq -r .run_id <<< "$replay")" == "$expected_id" ]] || return 1
+    while IFS= read -r row; do
+        snapshot=$(jq -r '.snapshot_path+"."' <<< "$row") || return 1
+        snapshot=${snapshot%.}
+        metrics=$(collect_document_metrics "$snapshot" "$(jq -r .role <<< "$row")") || return 1
+        digest=$(document_sha256_stdin < "$snapshot") || return 1
+        documents=$(jq -ce --argjson metrics "$metrics" --argjson file "$row" --arg digest "$digest" '
+            select(($metrics|type)=="object" and $metrics.char_count==$file.bytes and $digest==$file.sha256) |
+            .[$file.role] = ($metrics + {path:$file.source_path})' <<< "$documents") || return 1
+    done < <(jq -c '.files[]' <<< "$replay")
+    printf '%s\n' "$documents"
+}
+
+# The round selector already followed any failed reruns to the correct
+# terminal record. Bind both the model's output and input metrics to that run.
 backfill_output_provenance() {
-    local workflow="$1" round="$2" output="$3" record bound_output digest=''
-    for record in "$CONFIG_DIR/rounds/$workflow/round_$round.meta.json" \
-        "$CONFIG_DIR/runs/$workflow/round_$round".*/terminal.meta.json; do
-        [[ -f "$record" && ! -L "$record" ]] || continue
-        bound_output=$(jq -er --arg wf "$workflow" --argjson round "$round" '
-            select(.workflow==$wf and .round==$round and .state=="finished" and .output_observation.sha256) |
-            .outcome.output_path' "$record" 2>/dev/null) || continue
-        [[ "$bound_output" -ef "$output" ]] || continue
-        [[ -n "$digest" ]] || digest=$(document_sha256_stdin < "$output") || return 1
-        jq -e --arg digest "$digest" '.output_observation.sha256==$digest' "$record" >/dev/null || continue
-        ledger_validate < "$record" || continue
-        metrics_run_provenance "$record"
-        return $?
-    done
-    printf '{}\n'
+    local selection="$1" digest="$2" record id terminal documents=null
+    record=$(jq -r '.record // empty' <<< "$selection") || return 1
+    if [[ -z "$record" ]]; then printf '{}\n'; return 0; fi
+    id=$(jq -er .run_id <<< "$selection") || return 1
+    terminal=$(cat "$record") || return 1
+    ledger_validate <<< "$terminal" || return 1
+    jq -e --argjson selected "$selection" --arg digest "$digest" '
+        .state=="finished" and .run_id==$selected.run_id and .outcome.output_path==$selected.path and
+        .output_observation.sha256==$digest' <<< "$terminal" >/dev/null || return 1
+    if jq -e '.replay!=null' <<< "$terminal" >/dev/null; then
+        documents=$(backfill_input_metrics "$record" "$id") || {
+            print_error "Cannot verify the reviewed input bundle for $id"
+            return 1
+        }
+    fi
+    metrics_run_provenance /dev/stdin <<< "$terminal" |
+        jq -c --argjson docs "$documents" --arg timestamp "$(jq -r '.finished_at // empty' <<< "$terminal")" \
+        '. + {documents:$docs} + (if $timestamp=="" then {} else {timestamp:$timestamp} end)'
 }
 
 backfill_workflow() (
@@ -10779,14 +10804,17 @@ backfill_workflow() (
 
     # Stage each row in memory. No reader sees any part of this rebuild
     # until its source observations and convergence have all been verified.
-    local roster round_num round_file count=0 prev_output=""
+    local roster round_num round_file selection count=0 prev_output=""
     local -a records=()
     local -A selected=() hashes=()
     roster=$(workflow_review_rounds "$workflow" "$rounds_dir") || return 1
     while IFS= read -r round_num; do
         [[ -n "$round_num" ]] || continue
-        round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true) || return $?
-        selected[$round_num]="$round_file"
+        selection=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true record) || return $?
+        selected[$round_num]="$selection"
+        [[ -n "$selection" ]] || continue
+        round_file=$(jq -r '.path+"."' <<< "$selection") || return 1
+        round_file=${round_file%.}
         [[ -f "$round_file" ]] || continue
 
         print_dim "  Analyzing round $round_num..."
@@ -10813,21 +10841,21 @@ backfill_workflow() (
         fi
 
         local round_record provenance
-        provenance=$(backfill_output_provenance "$workflow" "$round_num" "$round_file") || return 1
+        provenance=$(backfill_output_provenance "$selection" "${hashes[$round_num]}") || return 1
         round_record=$(jq -nc \
             --argjson round "$round_num" \
             --arg timestamp "$timestamp" \
             --argjson output "$output_metrics" \
             --argjson changes "$change_metrics" \
             --argjson provenance "$provenance" \
-            '$provenance + {
+            '{
                 round: $round,
                 timestamp: $timestamp,
                 documents: null,
                 output: $output,
                 changes_from_previous: $changes,
                 backfilled: true
-            }') || return 1
+            } + $provenance') || return 1
         records+=("$round_record")
         prev_output="$round_file"
     done <<< "$roster"
@@ -10855,10 +10883,13 @@ backfill_workflow() (
         return 1
     fi
     while IFS= read -r round_num; do
-        round_file=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true) || return $?
+        selection=$(round_review_path "$workflow" "$round_num" "$rounds_dir" true record) || return $?
         digest=''
-        if [[ -n "$round_file" ]]; then digest=$(document_sha256_stdin < "$round_file") || return 1; fi
-        if [[ "$round_file" != "${selected[$round_num]}" || "$digest" != "${hashes[$round_num]:-}" ]]; then
+        if [[ -n "$selection" ]]; then
+            round_file=$(jq -r '.path+"."' <<< "$selection") || return 1
+            digest=$(document_sha256_stdin < "${round_file%.}") || return 1
+        fi
+        if [[ "$selection" != "${selected[$round_num]}" || "$digest" != "${hashes[$round_num]:-}" ]]; then
             print_error "Round $round_num changed during the backfill; retry the rebuild"
             return 1
         fi

@@ -823,6 +823,11 @@ Use `apr backfill --force` to regenerate existing historical change metrics
 with the corrected distinct-line calculation. Reports discount invalid legacy
 similarity values until their underlying comparisons are regenerated.
 
+For a review with a retained input bundle, backfill verifies the bundle and
+recreates the original document statistics using the reviewed snapshots.
+It uses the completion time from the ledger. Earlier rounds with only a
+Markdown answer use the answer's file timestamp and output statistics.
+
 Backfill publishes the complete round history and its convergence score
 together. Stats readers can continue using the previous report during a
 rebuild. If collection fails or a selected answer changes during the scan,
