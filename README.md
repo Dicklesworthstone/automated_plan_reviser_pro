@@ -840,6 +840,15 @@ state, cancellation, and reuse. Canonical and private copies of the same run
 count once. Reusing an answer increases the request count without adding
 another producer attempt.
 
+Each execution's `composer_preview` records the local Oracle preview check,
+including its status, rejection reason, affected document role, and measured
+byte and file counts when available. `execution.summary.composer_previews`
+counts matched, mismatched, unverifiable, and unrecorded previews in the
+selected history. A rerun keeps its predecessor's outcome. An older run or
+a run without this check has a null preview. These figures describe inputs
+prepared before submission. The document acknowledgement is a separate
+observation from the returned review.
+
 Human reports show failures and contention prominently. Malformed, conflicting,
 symlinked, or incomplete evidence produces warnings and marks execution totals
 as incomplete. The report describes available local records, not remote service

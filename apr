@@ -4947,6 +4947,22 @@ ledger_validate() {
     jq -se '
         def natural: type=="number" and .>=0 and .==floor;
         def digest: type=="string" and test("^[a-f0-9]{64}$");
+        def composer($inputs):
+            .==null or (type=="object" and
+              (if .status=="unverifiable" then
+                 (.reason|IN("preview_unavailable","preview_format","source_encoding")) and
+                 .role==null and .composer_bytes==null and .inline_file_count==null and .max_bundle_bytes==null
+               else
+                 (.composer_bytes|natural) and (.max_bundle_bytes|natural and .>0) and
+                 (if .status=="matched" then
+                    .reason==null and .role==null and .composer_bytes>0 and .composer_bytes<=.max_bundle_bytes and
+                    (.inline_file_count|IN(2,3)) and ($inputs.status!="complete" or
+                       .inline_file_count==([$inputs.files[]|select(.included)]|length))
+                  else .status=="mismatch" and (.inline_file_count|type=="number") and
+                    (.reason|IN("file_selection","instructions","file_section","extra_content","composer_budget")) and
+                    (if .reason=="file_section" then (.role|IN("readme","implementation","spec")) else .role==null end)
+                  end)
+               end));
         def trim_row:
             .trim==null or (.included==true and
                 (.trim|type=="object" and .policy=="auto-trim" and
@@ -5009,6 +5025,7 @@ ledger_validate() {
         (.config.sha256 | .==null or digest) and
         (.inputs | type=="object" and has("status") and has("files") and has("manifest") and has("prompt_hash")) and
         (.inputs.status | IN("pending","complete","failed")) and
+        (.inputs as $inputs | .trust.composer_preview | composer($inputs)) and
         ((.inputs | has("ack_requested") | not) or (.inputs.ack_requested | type=="boolean")) and
         (if .trust.ack != null then
             .inputs.ack_requested==true and
@@ -6517,6 +6534,8 @@ metrics_execution_records() {
              oracle_failure_kind:(if (.oracle_failure_kind|IN("ok","busy","oracle_error","capture_error"))
                 then .oracle_failure_kind else null end),
              queue_entry_id:(.queue_entry_id // null),remote_pool:(.invocation.remote_pool // null),
+             composer_preview:(.trust.composer_preview | if .==null then null else
+                with_entries(select(.key|IN("status","reason","role","composer_bytes","inline_file_count","max_bundle_bytes"))) end),
              size_policy:(.inputs.size_policy // .validation.size_policy // null)}}' <<< "$record" || return 1
     done
 }
@@ -6593,6 +6612,8 @@ metrics_execution_summarize() {
             busy_wait_total_ms:([.runs[].execution.busy_wait_total_ms]|add // 0),
             duration_ms:([.runs[].duration_ms]|add // 0),
             outcomes:(reduce .runs[] as $run ({};.[$run.outcome.code]+=1)),
+            composer_previews:(reduce .runs[] as $run ({matched:0,mismatch:0,unverifiable:0,unrecorded:0};
+                .[$run.composer_preview.status // "unrecorded"]+=1)),
             queue_requests:($queue|length),reused_requests:([$queue[]|select(.reused)]|length),
             queue_waiting:([$queue[]|select(.status=="running" and .waiting_code=="busy")]|length),
             queue_counts:(reduce $queue[] as $entry ({queued:0,running:0,done:0,failed:0,canceled:0};.[$entry.status]+=1))}
@@ -9582,6 +9603,9 @@ show_execution_summary() {
     retries=$(jq -r '.retries_count // 0' <<< "$summary")
     busy_ms=$(jq -r '.busy_wait_total_ms // 0' <<< "$summary")
     requests=$(jq -r '.queue_requests // 0' <<< "$summary")
+    jq -r '.composer_previews | select(.matched+.mismatch+.unverifiable>0) |
+        "  Composer previews: \(.matched) matched, \(.mismatch) mismatched, \(.unverifiable) unverifiable, \(.unrecorded) unrecorded"' \
+        <<< "$summary" >&2 || return 1
     if (( requests > 0 )); then
         jq -r '"  Queue: \(.queue_counts.queued) queued, \(.queue_counts.running) running, \(.queue_counts.failed) failed, \(.queue_counts.canceled) canceled, \(.reused_requests) reused",
             (if .queue_waiting>0 then "  Waiting for Oracle: \(.queue_waiting) request(s); inspect apr queue status" else empty end)' <<< "$summary" >&2 || return 1
@@ -9590,7 +9614,9 @@ show_execution_summary() {
         print_warning "$failures execution(s) failed or were canceled; inspect their retained run records before retrying"
         jq -r --argjson limit "$([[ "$compact" == true ]] && echo 2 || echo 5)" '
             [.execution.runs[]|select(.outcome.ok==false)]|sort_by(.finished_at)|reverse|.[:$limit][]|
-            "  Round \(.round): \(.outcome.code) (exit \(.outcome.exit_code), run \(.run_id))"' <<< "$metrics" >&2 || return 1
+            "  Round \(.round): \(.outcome.code) (exit \(.outcome.exit_code), run \(.run_id))" +
+            (if .composer_preview.reason then " — composer " + .composer_preview.reason +
+               (if .composer_preview.role then " ("+.composer_preview.role+")" else "" end) else "" end)' <<< "$metrics" >&2 || return 1
     elif (( retries > 0 || busy_ms > 0 )); then
         print_warning "Reviews completed after retries or Oracle contention; execution counters are retained above"
     fi
@@ -9889,14 +9915,17 @@ export_csv() {
             $run.execution.busy_wait_count,$run.execution.busy_wait_total_ms,$run.duration_ms,
             (($run.execution.retry_reasons // [])|join(";")),
             ($queue.entry_id // $run.queue_entry_id),$queue.queue_run_id,$queue.queued_at,
-            $queue.started_at,$queue.finished_at,$queue.reused,$queue.waiting_code];
+            $queue.started_at,$queue.finished_at,$queue.reused,$queue.waiting_code,
+            $run.composer_preview.status,$run.composer_preview.reason,$run.composer_preview.role,
+            $run.composer_preview.composer_bytes,$run.composer_preview.inline_file_count,$run.composer_preview.max_bundle_bytes];
         (.execution.runs // []) as $runs |
         (reduce $runs[] as $run ({};.[$run.run_id]=true)) as $known |
         (reduce .rounds[] as $round ({};if $round.run_id!=null then .[$round.run_id]=$round else . end)) as $rounds |
         (["round","timestamp","output_chars","output_words","output_lines","lines_added","lines_deleted","similarity","convergence_score","ack_present","ack_complete","ack_matches_manifest",
           "record_type","run_id","state","code","exit_code","oracle_exit_code","attempts_count","retries_count",
           "busy_wait_count","busy_wait_total_ms","duration_ms","retry_reasons","queue_entry_id","queue_run_id",
-          "queued_at","started_at","finished_at","reused","waiting_code"]|@csv),
+          "queued_at","started_at","finished_at","reused","waiting_code","composer_status","composer_reason","composer_role",
+          "composer_bytes","composer_inline_file_count","composer_max_bundle_bytes"]|@csv),
         (.rounds[]|select(.run_id==null or $known[.run_id]!=true)|row(.;{};{};"round")|@csv),
         ($runs[]|. as $run|([.queue[]|select(.entry_id==$run.queue_entry_id)][0] // {}) as $queue|
             row(($rounds[.run_id] // {});.;$queue;"execution")|@csv),
@@ -9957,8 +9986,10 @@ export_markdown() {
         "Observed executions: \($summary.runs); successful: \($summary.successful_runs); failed: \($summary.failed_runs); canceled: \($summary.canceled_runs).\n\n" +
         "Producer attempts: \($summary.attempts_count); retries: \($summary.retries_count); busy waits: \($summary.busy_wait_count) (\($summary.busy_wait_total_ms) ms).\n\n" +
         (if ($execution.warnings|length)>0 then "Execution history is incomplete; inspect execution.warnings in the JSON export.\n\n" else "" end) +
-        "| Round | Run | Outcome | Exit | Attempts | Retries | Busy waits | Wait ms | Duration ms |\n|---|---|---|---|---|---|---|---|---|\n" +
-        ([$execution.runs[]|"| \(.round) | \(.run_id) | \(.outcome.code) | \(.outcome.exit_code) | \(.execution.attempts_count) | \(.execution.retries_count) | \(.execution.busy_wait_count) | \(.execution.busy_wait_total_ms) | \(.duration_ms) |"]|join("\n")) +
+        "| Round | Run | Outcome | Exit | Attempts | Retries | Busy waits | Wait ms | Duration ms | Composer preview |\n|---|---|---|---|---|---|---|---|---|---|\n" +
+        ([$execution.runs[]|(.composer_preview | (.status // "unrecorded") +
+          (if .reason then ": "+.reason else "" end) + (if .role then " ("+.role+")" else "" end)) as $preview |
+          "| \(.round) | \(.run_id) | \(.outcome.code) | \(.outcome.exit_code) | \(.execution.attempts_count) | \(.execution.retries_count) | \(.execution.busy_wait_count) | \(.execution.busy_wait_total_ms) | \(.duration_ms) | \($preview) |"]|join("\n")) +
         "\n\n## Queue Requests\n\n" +
         "Requests: \($summary.queue_requests); reused: \($summary.reused_requests); waiting for Oracle: \($summary.queue_waiting). Reuse does not add producer attempts.\n\n" +
         "| Entry | Round | State | Run | Reused | Queued | Started | Finished |\n|---|---|---|---|---|---|---|---|\n" +

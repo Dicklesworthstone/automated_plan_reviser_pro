@@ -149,6 +149,43 @@ teardown() { teardown_test_environment; }
     jq -e '.data.composer_preview | .reason=="composer_budget" and .composer_bytes>30000' <<< "$CAPTURED_STDOUT"
 }
 
+@test "composer evidence: retained failures, successful reruns and unchecked runs stay distinct in reports" {
+    export APR_VERIFY_COMPOSER=1 APR_TEST_PREVIEW=changed
+    trim_template <<< 'Review the attached sources.'
+    printf 'Résumé of the bound payload.\n' > README.md
+    printf 'Useful specification.\n' > SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" == 4 ]]
+    local refused
+    refused=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
+
+    unset APR_TEST_PREVIEW
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    export APR_TEST_PREVIEW=malformed
+    capture_streams bash "$APR_SCRIPT" robot run 2 --compact
+    [[ "$CAPTURED_STATUS" == 4 ]]
+    unset APR_VERIFY_COMPOSER
+    bash "$APR_SCRIPT" run 3 --wait --no-preflight --no-retry
+    export APR_TRIM_BLOCK=1
+
+    bash "$APR_SCRIPT" stats --json > "$TEST_DIR/report"
+    jq -e --arg refused "$refused" '
+      .execution.summary.composer_previews=={matched:1,mismatch:1,unverifiable:1,unrecorded:1} and
+      any(.execution.runs[];.run_id==$refused and .execution.attempts_count==0 and
+          .composer_preview.reason=="file_section" and .composer_preview.role=="readme") and
+      any(.execution.runs[];.round==1 and .outcome.ok and .composer_preview.composer_bytes>0) and
+      any(.execution.runs[];.round==2 and .composer_preview.reason=="preview_format") and
+      any(.execution.runs[];.round==3 and .composer_preview==null)
+    ' "$TEST_DIR/report"
+    ! grep -Fq 'bound payload' "$TEST_DIR/report"
+    bash "$APR_SCRIPT" stats --export json --rounds 1-1 |
+        jq -e '.execution.summary.composer_previews=={matched:1,mismatch:1,unverifiable:0,unrecorded:0}'
+    capture_streams bash "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" == 0 && "$CAPTURED_STDERR" == *"file_section (readme)"* ]]
+    bash "$APR_SCRIPT" stats --export csv | grep -F '"mismatch","file_section","readme"'
+    bash "$APR_SCRIPT" stats --export md | grep -F 'mismatch: file_section (readme)'
+}
+
 @test "composer verification: an ordinary completed round cannot satisfy a verified resume" {
     trim_template <<< 'Review the attached sources.'
     printf 'Complete project README.\n' > README.md
