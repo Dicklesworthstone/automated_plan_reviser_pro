@@ -50,6 +50,9 @@
 #   APR_CACHE          Cache directory (default: ~/.cache/apr)
 #   APR_CHECK_UPDATES  Enable daily update check (set to 1)
 #   APR_NO_GUM         Disable gum even if available
+#   APR_SIZE_POLICY    strict (default), warn-only, or deterministic auto-trim
+#   APR_MAX_PROMPT_BYTES  Exact -p byte limit (default: 120000)
+#   APR_MAX_BUNDLE_BYTES  Prompt + selected files + framing reserve (default: 200000)
 #   NO_COLOR           Disable colors (accessibility)
 #
 #   APR_RECOVERY_WAIT_SECS       Wait before reattaching to recover a truncated answer (default: 30)
@@ -2627,7 +2630,7 @@ template_directive_path() {
 # local APR_TEMPLATE_* variables receive the result through Bash dynamic scope.
 template_directive_read() {
     local directive="$1" path="$2" limit="$3" config="$4" label="$5" line="$6"
-    local resolved encoded text emitted LC_ALL=C
+    local resolved encoded text emitted row source sent_bytes sent_sha LC_ALL=C
     resolved=$(template_directive_path "$path" "$config" "$label" "$line") || return $?
     if ! encoded=$(base64 < "$resolved" | tr -d '\r\n'); then
         template_directive_error "$config" "$label" "$line" "Cannot read directive file: $path" \
@@ -2650,10 +2653,33 @@ template_directive_read() {
     text=${text%.}
     APR_TEMPLATE_SOURCE_BYTES=${#text}
     APR_TEMPLATE_SOURCE_SHA=$(printf '%s' "$text" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    # An explicit EXCERPT remains a cap on the original source. The other
+    # directives describe the same transformed bytes as the selected attachment.
+    # Compare file identity, so a harmless relative spelling/symlink cannot
+    # accidentally reinsert the complete document after an accepted trim.
+    if [[ "$directive" != EXCERPT && -n "${APR_SIZE_MANIFEST:-}" ]]; then
+        while IFS= read -r row; do
+            source=$(jq -r '.path+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"
+            source=${source%.}
+            if [[ "$resolved" -ef "$source" ]]; then
+                text=$(apr_size_document "$resolved" "$row" && printf '.') || return "$EXIT_CONFIG_ERROR"
+                text=${text%.}
+                # The transformed bytes came from the helper's verified full
+                # observation, which may follow a concurrent source write.
+                # Bind the trace to that observation rather than the earlier
+                # untransformed read performed above.
+                APR_TEMPLATE_SOURCE_BYTES=$(jq -r .trim.original_bytes <<< "$row") || return "$EXIT_CONFIG_ERROR"
+                APR_TEMPLATE_SOURCE_SHA=$(jq -r .trim.original_sha256 <<< "$row") || return "$EXIT_CONFIG_ERROR"
+                break
+            fi
+        done < <(jq -c '.files[]|select(.included and .trim!=null)' <<< "$APR_SIZE_MANIFEST")
+    fi
+    sent_bytes=${#text}
+    sent_sha=$(printf '%s' "$text" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
     case "$directive" in
         FILE) emitted="$text" ;;
-        SHA) emitted="$APR_TEMPLATE_SOURCE_SHA" ;;
-        SIZE) emitted="$APR_TEMPLATE_SOURCE_BYTES" ;;
+        SHA) emitted="$sent_sha" ;;
+        SIZE) emitted="$sent_bytes" ;;
         EXCERPT)
             emitted=${text:0:limit}
             encoded=$(printf '%s' "$emitted" | base64 | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
@@ -3005,6 +3031,7 @@ with the git-diff style change versus $spec_ref."
 # cannot masquerade as template placeholders; keep template QC strict.
 build_revision_prompt() {
     local include_impl="$1" config_file="$2" manifest="$3"
+    local APR_SIZE_MANIFEST="$3"
     local template metadata
     # Command substitution normally discards trailing newlines, including
     # bytes inserted by a FILE directive at the end of a custom template.
@@ -3019,7 +3046,9 @@ build_revision_prompt() {
         "Observed local input metadata (not a sent attachment receipt):",
         (.files | sort_by(.role,.path)[] |
             if .included then
-                "\(.role): path=\(.path | quoted); basename=\(.basename | quoted); bytes=\(.bytes); sha256=\(.sha256); reason=\(.reason)"
+                "\(.role): path=\(.path | quoted); basename=\(.basename | quoted); bytes=\(.bytes); sha256=\(.sha256); reason=\(.reason)" +
+                (if .trim==null then "" else
+                    "; TRUNCATED: kept=\(.trim.kept_bytes) original_bytes=\(.trim.original_bytes) original_sha256=\(.trim.original_sha256)" end)
             else
                 "\(.role): path=\(.path | quoted); basename=\(.basename | quoted); skipped=\(.skip_reason); reason=\(.reason)"
             end)
@@ -3138,6 +3167,266 @@ validate_workflow_keys() {
     done <<< "$findings"
 }
 
+# The size policy works on independent outgoing representations. Full source
+# hashes remain part of the accepted plan even when only a prefix is sent.
+# Results use caller-local APR_SIZE_* variables through Bash dynamic scope.
+apr_size_trim_text() {
+    local size_source="$1" size_original="$2" size_requested="$3" LC_ALL=C
+    local size_encoded size_text size_bytes size_hash size_expected_bytes size_expected_hash
+    local size_prefix size_kept size_path size_quoted size_marker=''
+    if ! [[ "$size_requested" =~ ^[0-9]{1,9}$ ]]; then
+        print_error "Invalid retained-prefix byte count in the size plan"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    size_expected_bytes=$(jq -er '.bytes | select(type=="number" and .>=0 and .==floor)' <<< "$size_original") || return "$EXIT_CONFIG_ERROR"
+    size_expected_hash=$(jq -er '.sha256 | select(type=="string" and test("^[a-f0-9]{64}$"))' <<< "$size_original") || return "$EXIT_CONFIG_ERROR"
+    [[ -f "$size_source" && -r "$size_source" ]] || {
+        print_error "Cannot read a selected document while preparing its size policy"
+        return "$EXIT_CONFIG_ERROR"
+    }
+    size_encoded=$(base64 < "$size_source" | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
+    # Reject lossy UTF-8 decoding and binary/NUL data before entering a Bash
+    # string. Hash and count this same full observation, including its tail.
+    if ! size_text=$(printf '%s' "$size_encoded" | jq -jRse '
+        @base64d as $text |
+        if (($text | @base64) == .) and
+           ($text | test("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]") | not)
+        then $text + "." else error("auto-trim source must be UTF-8 text") end
+    ' 2>/dev/null); then
+        print_error "Auto-trim requires valid UTF-8 text without NUL or binary control bytes"
+        print_info "Repair the selected document, or use the strict size policy"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    size_text=${size_text%.}
+    size_bytes=${#size_text}
+    size_hash=$(printf '%s' "$size_text" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    if [[ "$size_bytes" != "$size_expected_bytes" || "$size_hash" != "$size_expected_hash" ]]; then
+        print_error "Selected document changed while preparing its size policy; refusing different source bytes"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    size_kept=$((10#$size_requested))
+    ((size_kept <= size_bytes)) || size_kept="$size_bytes"
+    size_prefix=${size_text:0:size_kept}
+    # A UTF-8 code point is at most four bytes. Back off only the incomplete
+    # final code point; the complete original has already passed validation.
+    while :; do
+        size_encoded=$(printf '%s' "$size_prefix" | base64 | tr -d '\r\n') || return "$EXIT_CONFIG_ERROR"
+        if printf '%s' "$size_encoded" | jq -eRs '. == (@base64d | @base64)' > /dev/null; then
+            break
+        fi
+        ((size_kept > 0)) || return "$EXIT_CONFIG_ERROR"
+        size_kept=$((size_kept - 1))
+        size_prefix=${size_text:0:size_kept}
+    done
+    if ((size_kept < size_bytes)); then
+        size_path=$(jq -r '.path+"."' <<< "$size_original") || return "$EXIT_CONFIG_ERROR"
+        size_path=${size_path%.}
+        size_quoted=$(jq -nr --arg path "$size_path" "$APR_PROMPT_QUOTED_JQ"'$path | quoted') || return "$EXIT_CONFIG_ERROR"
+        printf -v size_marker '\n\n--- TRUNCATED: %s (kept first %s bytes of %s) ---\n' \
+            "$size_quoted" "$size_kept" "$size_bytes"
+    fi
+    APR_SIZE_TEXT="$size_prefix$size_marker"
+    APR_SIZE_KEPT="$size_kept"
+    APR_SIZE_MARKER_BYTES=${#size_marker}
+}
+
+# Emit only the accepted outgoing bytes. A trimmed file is regenerated from
+# the complete source observation and checked against its sent hash and size.
+apr_size_document() {
+    local size_source="$1" size_sent="$2" size_original size_requested size_hash size_bytes LC_ALL=C
+    local APR_SIZE_TEXT='' APR_SIZE_KEPT=0 APR_SIZE_MARKER_BYTES=0
+    if jq -e '.trim != null' <<< "$size_sent" > /dev/null; then
+        jq -e '.trim | .policy=="auto-trim" and
+            (.original_bytes|type=="number" and .>=0 and .==floor) and
+            (.original_sha256|type=="string" and test("^[a-f0-9]{64}$")) and
+            (.kept_bytes|type=="number" and .>=0 and .==floor and .<1000000000) and
+            (.marker_bytes|type=="number" and .>0 and .==floor) and .kept_bytes<.original_bytes' \
+            <<< "$size_sent" > /dev/null || return "$EXIT_CONFIG_ERROR"
+        size_original=$(jq -c '.bytes=.trim.original_bytes | .sha256=.trim.original_sha256 | del(.trim)' <<< "$size_sent") || return "$EXIT_CONFIG_ERROR"
+        size_requested=$(jq -r '.trim.kept_bytes' <<< "$size_sent") || return "$EXIT_CONFIG_ERROR"
+        apr_size_trim_text "$size_source" "$size_original" "$size_requested" || return $?
+        size_bytes=${#APR_SIZE_TEXT}
+        size_hash=$(printf '%s' "$APR_SIZE_TEXT" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+        if ! jq -ne --argjson sent "$size_sent" --argjson bytes "$size_bytes" --arg hash "$size_hash" \
+            --argjson kept "$APR_SIZE_KEPT" --argjson marker "$APR_SIZE_MARKER_BYTES" '
+            $sent.bytes==$bytes and $sent.sha256==$hash and
+            $sent.trim.kept_bytes==$kept and $sent.trim.marker_bytes==$marker
+        ' > /dev/null; then
+            print_error "Prepared document does not match the accepted auto-trim plan"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        printf '%s' "$APR_SIZE_TEXT"
+    else
+        cat < "$size_source"
+    fi
+}
+
+# Count the same prompt and file framing allowance as the strict validator.
+# build_revision_prompt binds this manifest for selected-file directives.
+apr_size_measure_review() {
+    local size_effective="$1" size_config="$2" size_manifest="$3" size_limit="$4" size_prompt_bytes
+    APR_SIZE_PROMPT=$(build_revision_prompt "$size_effective" "$size_config" "$size_manifest" && printf '.') || return "$EXIT_CONFIG_ERROR"
+    APR_SIZE_PROMPT=${APR_SIZE_PROMPT%.}
+    size_prompt_bytes=$(printf '%s' "$APR_SIZE_PROMPT" | LC_ALL=C wc -c) || return "$EXIT_CONFIG_ERROR"
+    size_prompt_bytes="${size_prompt_bytes//[[:space:]]/}"
+    APR_SIZE_BUDGET=$(jq -nc --argjson prompt "$size_prompt_bytes" --argjson manifest "$size_manifest" --argjson limit "$size_limit" '
+        ($manifest.files | map(select(.included) | {role,path,bytes}) |
+            sort_by(if .role=="readme" then 0 elif .role=="implementation" then 1 else 2 end)) as $files |
+        ($files | map(.bytes) | add // 0) as $attachments |
+        (($files | length) * 4096) as $reserve |
+        {accounting:"content_plus_framing_reserve",prompt_bytes:$prompt,attachment_bytes:$attachments,
+         content_bytes:($prompt+$attachments),framing_reserve_bytes:$reserve,per_file_framing_reserve_bytes:4096,
+         total_bytes:($prompt+$attachments+$reserve),max_bytes:$limit,per_file_bytes:$files}
+    ') || return "$EXIT_CONFIG_ERROR"
+}
+
+apr_size_candidate_manifest() {
+    local size_base="$1" size_original="$2" size_keep="$3" size_path size_hash size_bytes size_row LC_ALL=C
+    size_path=$(jq -r '.path+"."' <<< "$size_original") || return "$EXIT_CONFIG_ERROR"
+    size_path=${size_path%.}
+    apr_size_trim_text "$size_path" "$size_original" "$size_keep" || return $?
+    size_hash=$(printf '%s' "$APR_SIZE_TEXT" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    size_bytes=${#APR_SIZE_TEXT}
+    size_row=$(jq -c --argjson kept "$APR_SIZE_KEPT" --argjson marker "$APR_SIZE_MARKER_BYTES" \
+        --argjson bytes "$size_bytes" --arg hash "$size_hash" '
+        .trim={policy:"auto-trim",original_bytes:.bytes,original_sha256:.sha256,kept_bytes:$kept,marker_bytes:$marker} |
+        .bytes=$bytes | .sha256=$hash
+    ' <<< "$size_original") || return "$EXIT_CONFIG_ERROR"
+    APR_SIZE_MANIFEST=$(jq -nc --argjson base "$size_base" --argjson row "$size_row" \
+        '$base | .files |= map(if .role==$row.role then $row else . end)') || return "$EXIT_CONFIG_ERROR"
+}
+
+apr_size_record_plan() {
+    local size_source="$1" size_sent="$2" size_prompt_limit="$3" size_bundle_limit="$4" size_mode="$5"
+    APR_SIZE_PLAN=$(jq -nc --arg mode "$size_mode" --argjson source "$size_source" --argjson sent "$size_sent" \
+        --argjson prompt_limit "$size_prompt_limit" --argjson bundle_limit "$size_bundle_limit" '
+        {schema_version:"1.0.0",mode:$mode,max_prompt_bytes:$prompt_limit,max_bundle_bytes:$bundle_limit,
+         source_manifest:$source,
+         files:[$sent.files[] | select(.included) |
+            {role,path,trimmed:(.trim!=null),original_bytes:(.trim.original_bytes // .bytes),
+             original_sha256:(.trim.original_sha256 // .sha256),kept_bytes:(.trim.kept_bytes // .bytes),
+             marker_bytes:(.trim.marker_bytes // 0),sent_bytes:.bytes,sent_sha256:.sha256}]}
+    ') || return "$EXIT_CONFIG_ERROR"
+}
+
+# Greedily preserve README, then SPEC, then optional implementation context.
+# Strict/warn-only return the unmodified observations for the caller to apply
+# its severity policy. Auto-trim never shortens instructions or the manifest.
+apr_size_fit_review() {
+    local size_effective="$1" size_config="$2" size_source="$3" size_prompt_limit="$4" size_bundle_limit="$5" size_mode="$6"
+    local size_row size_role size_path size_index size_other size_original_bytes size_base
+    local size_low size_high size_middle size_best size_previous_budget
+    local APR_SIZE_TEXT='' APR_SIZE_KEPT=0 APR_SIZE_MARKER_BYTES=0
+    local -a size_paths=() size_roles=()
+    case "$size_mode" in strict|warn-only|auto-trim) ;; *)
+        print_error "APR_SIZE_POLICY must be strict, warn-only or auto-trim"
+        return "$EXIT_CONFIG_ERROR" ;;
+    esac
+    if [[ ! "$size_prompt_limit" =~ ^[0-9]{1,9}$ || ! "$size_bundle_limit" =~ ^[0-9]{1,9}$ ]] ||
+        ((10#$size_prompt_limit == 0 || 10#$size_bundle_limit == 0)); then
+        print_error "Size policies require positive prompt and bundle byte limits"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    size_prompt_limit=$((10#$size_prompt_limit)); size_bundle_limit=$((10#$size_bundle_limit))
+    APR_SIZE_MANIFEST="$size_source"
+    apr_size_measure_review "$size_effective" "$size_config" "$APR_SIZE_MANIFEST" "$size_bundle_limit" || return $?
+    apr_size_record_plan "$size_source" "$APR_SIZE_MANIFEST" "$size_prompt_limit" "$size_bundle_limit" "$size_mode" || return $?
+    if [[ "$size_mode" != auto-trim ]] || jq -e --argjson limit "$size_prompt_limit" \
+        '.prompt_bytes<=$limit and .total_bytes<=.max_bytes' <<< "$APR_SIZE_BUDGET" > /dev/null; then
+        return 0
+    fi
+
+    # A single source in two roles makes the directive-to-role association
+    # ambiguous. Ordinary reviews keep working; only a needed trim rejects it.
+    while IFS= read -r size_row; do
+        size_path=$(jq -r '.path+"."' <<< "$size_row") || return "$EXIT_CONFIG_ERROR"
+        size_path=${size_path%.}
+        size_role=$(jq -r .role <<< "$size_row") || return "$EXIT_CONFIG_ERROR"
+        for ((size_index=0;size_index<${#size_paths[@]};size_index++)); do
+            size_other="${size_paths[size_index]}"
+            if [[ "$size_path" -ef "$size_other" ]]; then
+                print_error "Auto-trim cannot assign one source file to both ${size_roles[size_index]} and $size_role"
+                print_info "Use distinct selected documents, reduce their size explicitly, or choose a larger strict budget"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+        done
+        size_paths+=("$size_path"); size_roles+=("$size_role")
+    done < <(jq -c '.files[] | select(.included)' <<< "$size_source")
+
+    for size_role in implementation spec readme; do
+        size_row=$(jq -c --arg role "$size_role" '.files[] | select(.role==$role and .included)' <<< "$size_source") || return "$EXIT_CONFIG_ERROR"
+        [[ -n "$size_row" ]] || continue
+        size_original_bytes=$(jq -r .bytes <<< "$size_row") || return "$EXIT_CONFIG_ERROR"
+        ((size_original_bytes > 0)) || continue
+        size_base="$APR_SIZE_MANIFEST"; size_previous_budget="$APR_SIZE_BUDGET"
+        apr_size_candidate_manifest "$size_base" "$size_row" 0 || return $?
+        apr_size_measure_review "$size_effective" "$size_config" "$APR_SIZE_MANIFEST" "$size_bundle_limit" || return $?
+        if jq -e --argjson limit "$size_prompt_limit" \
+            '.prompt_bytes<=$limit and .total_bytes<=.max_bytes' <<< "$APR_SIZE_BUDGET" > /dev/null; then
+            size_best="$APR_SIZE_MANIFEST"
+            size_low=1; size_high=$((size_original_bytes - 1))
+            while ((size_low <= size_high)); do
+                size_middle=$((size_low + (size_high - size_low) / 2))
+                apr_size_candidate_manifest "$size_base" "$size_row" "$size_middle" || return $?
+                apr_size_measure_review "$size_effective" "$size_config" "$APR_SIZE_MANIFEST" "$size_bundle_limit" || return $?
+                if jq -e --argjson limit "$size_prompt_limit" \
+                    '.prompt_bytes<=$limit and .total_bytes<=.max_bytes' <<< "$APR_SIZE_BUDGET" > /dev/null; then
+                    size_best="$APR_SIZE_MANIFEST"; size_low=$((size_middle + 1))
+                else
+                    size_high=$((size_middle - 1))
+                fi
+            done
+            APR_SIZE_MANIFEST="$size_best"
+            apr_size_measure_review "$size_effective" "$size_config" "$APR_SIZE_MANIFEST" "$size_bundle_limit" || return $?
+            apr_size_record_plan "$size_source" "$APR_SIZE_MANIFEST" "$size_prompt_limit" "$size_bundle_limit" "$size_mode" || return $?
+            return 0
+        fi
+        # A marker can outweigh a tiny file. Do not discard content when that
+        # cannot improve either independent budget.
+        if jq -e --argjson previous "$size_previous_budget" \
+            '.prompt_bytes >= $previous.prompt_bytes and .total_bytes >= $previous.total_bytes' \
+            <<< "$APR_SIZE_BUDGET" > /dev/null; then
+            APR_SIZE_MANIFEST="$size_base"
+            apr_size_measure_review "$size_effective" "$size_config" "$APR_SIZE_MANIFEST" "$size_bundle_limit" || return $?
+        fi
+    done
+    apr_size_record_plan "$size_source" "$APR_SIZE_MANIFEST" "$size_prompt_limit" "$size_bundle_limit" "$size_mode" || return $?
+    print_error "Auto-trim cannot fit the preserved instructions, manifest, explicit excerpts and required document markers within the configured budgets"
+    print_info "Shorten the template or explicit includes/excerpts, or intentionally increase APR_MAX_PROMPT_BYTES and APR_MAX_BUNDLE_BYTES"
+    return "$EXIT_CONFIG_ERROR"
+}
+
+# Preview tools must receive the same transformed files as a real run. Keep
+# a private inspectable snapshot; a dry-run command must never name originals
+# while advertising hashes of reduced content.
+apr_size_preview_files() {
+    local manifest="$1" plan="$2" prompt="$3" root row role source basename target metadata
+    APR_SIZE_PREVIEW_ARGS=()
+    [[ ! -L "$CONFIG_DIR" && ! -L "$CONFIG_DIR/previews" ]] || return "$EXIT_CONFIG_ERROR"
+    mkdir -p "$CONFIG_DIR/previews" || return "$EXIT_CONFIG_ERROR"
+    root=$(umask 077; mktemp -d "$CONFIG_DIR/previews/review.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    for role in readme implementation spec; do
+        row=$(jq -c --arg role "$role" '.files[]|select(.role==$role and .included)' <<< "$manifest") || return "$EXIT_CONFIG_ERROR"
+        [[ -n "$row" ]] || continue
+        source=$(jq -r '.path+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"; source=${source%.}
+        basename=$(jq -r '.basename+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"; basename=${basename%.}
+        [[ -n "$basename" && "$basename" != . && "$basename" != .. && "$basename" != */* ]] || return "$EXIT_CONFIG_ERROR"
+        mkdir "$root/$role" || return "$EXIT_CONFIG_ERROR"
+        target="$root/$role/$basename"
+        apr_size_document "$source" "$row" > "$target" || return "$EXIT_CONFIG_ERROR"
+        metadata=$(document_file_metadata "$target" "$role" required) || return "$EXIT_CONFIG_ERROR"
+        jq -ne --argjson sent "$row" --argjson observed "$metadata" \
+            '$sent.bytes==$observed.bytes and $sent.sha256==$observed.sha256' >/dev/null || return "$EXIT_CONFIG_ERROR"
+        chmod 400 "$target" || return "$EXIT_CONFIG_ERROR"
+        APR_SIZE_PREVIEW_ARGS+=(--file "$target")
+    done
+    printf '%s\n' "$manifest" > "$root/manifest.json" || return "$EXIT_CONFIG_ERROR"
+    printf '%s\n' "$plan" > "$root/size-policy.json" || return "$EXIT_CONFIG_ERROR"
+    printf '%s' "$prompt" > "$root/prompt.txt" || return "$EXIT_CONFIG_ERROR"
+    chmod 400 "$root/manifest.json" "$root/size-policy.json" "$root/prompt.txt" || return "$EXIT_CONFIG_ERROR"
+    print_info "Retained exact preview inputs in $root"
+}
+
 validate_workflow_local() {
     if ! command -v jq >/dev/null 2>&1;then
         print_error "Local validation requires jq";apr_emit_error_code_tag dependency_missing;return "$EXIT_DEPENDENCY_ERROR"
@@ -3147,6 +3436,12 @@ validate_workflow_local() {
     local config="$CONFIG_DIR/workflows/$workflow.yaml" code=ok
     local max_prompt_bytes="${APR_MAX_PROMPT_BYTES-120000}" prompt_bytes=null
     local max_bundle_bytes="${APR_MAX_BUNDLE_BYTES-200000}" bundle_budget=null
+    local size_mode="${APR_SIZE_POLICY-strict}" size_policy=null budget_severity=error
+    case "$size_mode" in
+        strict|auto-trim) ;;
+        warn-only) budget_severity=warning ;;
+        *) validation_add_finding error config_error "APR_SIZE_POLICY must be strict, warn-only or auto-trim" "Choose an explicit supported size policy; strict is the default" "" APR_SIZE_POLICY ;;
+    esac
     if ! is_valid_workflow_name "$workflow"; then
         validation_add_finding error usage_error "Invalid workflow name" "Use letters, digits, dots, hyphens and underscores" "" workflow
     fi
@@ -3298,10 +3593,12 @@ validate_workflow_local() {
                         fi
                     done < <(jq -c '.files[]' <<< "$manifest")
                     template_result=0
-                    prompt=$(build_revision_prompt "$effective" "$config" "$manifest" && printf '.') || template_result=$?
-                    [[ "$template_result" -ne 0 ]] || prompt="${prompt%.}"
+                    local APR_SIZE_MANIFEST="$manifest" APR_SIZE_PROMPT='' APR_SIZE_PLAN=null APR_SIZE_BUDGET=null
+                    apr_size_fit_review "$effective" "$config" "$manifest" "$max_prompt_bytes" "$max_bundle_bytes" "$size_mode" || template_result=$?
+                    manifest="$APR_SIZE_MANIFEST"; prompt="$APR_SIZE_PROMPT"
+                    size_policy="$APR_SIZE_PLAN"; bundle_budget="$APR_SIZE_BUDGET"
                     if [[ "$template_result" -ne 0 || -z "$prompt" ]]; then
-                        validation_add_finding error validation_failed "Cannot assemble selected prompt" "Check document metadata and workflow template" "$config" prompt
+                        validation_add_finding error validation_failed "Cannot assemble selected prompt within the size policy" "Check the template and selected sources; auto-trim preserves instructions and explicit EXCERPT limits" "$config" prompt '{"kind":"size_policy"}'
                     elif ! prompt_quality_check "$prompt" "$config" "assembled prompt"; then
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON (assembled prompt)" "Remove unexpanded placeholders" "$config" prompt
                     fi
@@ -3311,7 +3608,7 @@ validate_workflow_local() {
                         prompt_bytes=$(printf '%s' "$prompt" | LC_ALL=C wc -c) || return "$EXIT_CONFIG_ERROR"
                         prompt_bytes="${prompt_bytes//[[:space:]]/}"
                         if ((prompt_bytes > max_prompt_bytes)); then
-                            validation_add_finding error validation_failed "Assembled prompt is ${prompt_bytes} bytes, exceeding the ${max_prompt_bytes}-byte APR prompt budget" "Shorten the template or use EXCERPT for large FILE includes; intentionally override with APR_MAX_PROMPT_BYTES" "$config" prompt \
+                            validation_add_finding "$budget_severity" validation_failed "Assembled prompt is ${prompt_bytes} bytes, exceeding the ${max_prompt_bytes}-byte APR prompt budget" "Shorten the template or use EXCERPT for large FILE includes; intentionally override with APR_MAX_PROMPT_BYTES" "$config" prompt \
                                 "$(jq -nc --argjson bytes "$prompt_bytes" --argjson limit "$max_prompt_bytes" '{kind:"prompt_budget",prompt_bytes:$bytes,max_prompt_bytes:$limit}')"
                         fi
                         # Oracle appends every selected --file after -p. Count all
@@ -3319,20 +3616,11 @@ validate_workflow_local() {
                         # expansions, plus an explicit per-file framing reserve.
                         # Oracle controls that framing; this is not a measured
                         # browser payload or a guarantee of provider acceptance.
-                        bundle_budget=$(jq -nc --argjson prompt "$prompt_bytes" --argjson manifest "$manifest" --argjson limit "$max_bundle_bytes" '
-                            ($manifest.files | map(select(.included) | {role,path,bytes}) |
-                                sort_by(if .role=="readme" then 0 elif .role=="implementation" then 1 else 2 end)) as $files |
-                            ($files | map(.bytes) | add // 0) as $attachments |
-                            (($files | length) * 4096) as $reserve |
-                            {accounting:"content_plus_framing_reserve",prompt_bytes:$prompt,attachment_bytes:$attachments,
-                             content_bytes:($prompt+$attachments),framing_reserve_bytes:$reserve,per_file_framing_reserve_bytes:4096,
-                             total_bytes:($prompt+$attachments+$reserve),max_bytes:$limit,per_file_bytes:$files}
-                        ') || return "$EXIT_CONFIG_ERROR"
                         local bundle_bytes bundle_details
                         bundle_bytes=$(jq -r .total_bytes <<< "$bundle_budget") || return "$EXIT_CONFIG_ERROR"
                         if ((bundle_bytes > max_bundle_bytes)); then
                             bundle_details=$(jq -c '.+{kind:"bundle_budget"}' <<< "$bundle_budget") || return "$EXIT_CONFIG_ERROR"
-                            validation_add_finding error validation_failed "Review bundle is budgeted at ${bundle_bytes} bytes, exceeding the ${max_bundle_bytes}-byte APR bundle budget (prompt, selected documents and framing reserve)" "Shorten the selected documents or omit optional implementation context; intentionally override with APR_MAX_BUNDLE_BYTES" "$config" documents \
+                            validation_add_finding "$budget_severity" validation_failed "Review bundle is budgeted at ${bundle_bytes} bytes, exceeding the ${max_bundle_bytes}-byte APR bundle budget (prompt, selected documents and framing reserve)" "Shorten the selected documents or omit optional implementation context; intentionally override with APR_MAX_BUNDLE_BYTES" "$config" documents \
                                 "$bundle_details" || return "$EXIT_CONFIG_ERROR"
                         fi
                     fi
@@ -3346,11 +3634,11 @@ validate_workflow_local() {
                     --arg readme "$readme" --arg spec "$spec" --arg impl "$impl" --arg model "$model" --arg thinking "$thinking" --arg output "$output" \
                     --arg template "$template_source" --arg slug "$slug" --arg output_path "$output_path" --arg directives "$directives" \
                     --argjson requested "$requested" --argjson effective "$effective" --arg reason "$reason" --argjson manifest "$manifest" --arg hash "$prompt_hash" --arg cadence "$raw_cadence" \
-                    --argjson prompt_bytes "$prompt_bytes" --argjson max_prompt_bytes "$max_prompt_bytes" --argjson bundle_budget "$bundle_budget" \
+                    --argjson prompt_bytes "$prompt_bytes" --argjson max_prompt_bytes "$max_prompt_bytes" --argjson bundle_budget "$bundle_budget" --argjson size_policy "$size_policy" \
                     '{workflow:$workflow,round:$round,config_path:$config,readme_path:$readme,spec_path:$spec,implementation_path:$impl,model:$model,thinking_time:$thinking,
                       engine:"browser",template_source:$template,template_directives:($directives=="true"),slug:$slug,output_path:$output_path,
                       output_dir:$output,impl_every_n:$cadence,include_impl_requested:$requested,include_impl_effective:$effective,impl_reason:$reason,manifest:$manifest,
-                      prompt_hash:(if $hash=="" then null else $hash end),prompt_bytes:$prompt_bytes,max_prompt_bytes:$max_prompt_bytes,bundle_budget:$bundle_budget}') || return "$EXIT_CONFIG_ERROR"
+                      prompt_hash:(if $hash=="" then null else $hash end),prompt_bytes:$prompt_bytes,max_prompt_bytes:$max_prompt_bytes,bundle_budget:$bundle_budget,size_policy:$size_policy}') || return "$EXIT_CONFIG_ERROR"
                 if ((10#$round > 1)) && [[ -n "$output" ]]; then
                     local previous=$((10#$round-1)) previous_file
                     previous_file=$(round_output_path "$output" "$previous")
@@ -3385,6 +3673,10 @@ render_local_validation() {
     local result="$1" message
     while IFS= read -r message; do print_error "$message"; done < <(jq -r '.errors[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"+([(.details.hits // [])[]|" Prompt line \(.line): \(.text)"]|join(""))' <<< "$result")
     while IFS= read -r message; do print_warning "$message"; done < <(jq -r '.warnings[]|"\(.source.file // .source.label):\(.source.line // "?"): \(.message) Hint: \(.hint)"' <<< "$result")
+    while IFS= read -r message; do print_warning "$message"; done < <(jq -r '
+        .resolved.size_policy.files[]? | select(.trimmed) |
+        "Auto-trim: \(.path|@json) keeps \(.kept_bytes) of \(.original_bytes) source bytes; sends \(.sent_bytes) bytes including its truncation marker"
+    ' <<< "$result")
     if [[ "$QUIET_MODE" != true ]]; then
         while IFS= read -r message; do print_info "$message"; done < <(jq -r '
             .resolved.bundle_budget | select(type=="object") |
@@ -4135,6 +4427,8 @@ apr_completed_run_data() {
     jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" \
         --arg config "$hash" --arg remote "$remote" --argjson pool "$pool" --argjson metadata "$metadata" '
         .inputs.manifest==$current.manifest and .inputs.prompt_hash==$current.prompt_hash and
+        (if .inputs.size_policy==null then ($current.size_policy.mode // "strict")=="strict"
+         else .inputs.size_policy==$current.size_policy end) and
         .config.sha256==$config and .invocation.model==$current.model and
         (.invocation.thinking_time // "")==$current.thinking_time and
         (if ($pool|length)>0 then .invocation.remote_pool.hosts==$pool
@@ -4145,7 +4439,8 @@ apr_completed_run_data() {
         {ok:true,code:"ok",exit_code:0,output_path:.outcome.output_path,output_file:.outcome.output_path,slug,
          requested_slug:.slug,finished_at:$stamp,run_id,workflow,round,status:"completed",reused:true,
          include_impl:(any(.inputs.files[];.role=="implementation" and .included)),
-         run_record_path:$private,ledger_path:$ledger,remote_pool:(.invocation.remote_pool // null),
+         run_record_path:$private,ledger_path:$ledger,remote_pool:(.invocation.remote_pool // null),size_policy:(.inputs.size_policy // null),
+         bundle_budget:(.validation.bundle_budget // null),warnings:(.validation.warnings // []),
          execution:{attempts_count:0,retries_count:0,busy_wait_count:0,busy_wait_total_ms:0,retry_reasons:[]}}
     ' "$private"
 }
@@ -4380,6 +4675,24 @@ ledger_validate() {
     jq -se '
         def natural: type=="number" and .>=0 and .==floor;
         def digest: type=="string" and test("^[a-f0-9]{64}$");
+        def trim_row:
+            .trim==null or (.included==true and
+                (.trim|type=="object" and .policy=="auto-trim" and
+                    (.original_bytes|natural) and (.original_sha256|digest) and
+                    (.kept_bytes|natural) and (.marker_bytes|natural and .>0) and
+                    .kept_bytes<.original_bytes) and .bytes==(.trim.kept_bytes+.trim.marker_bytes));
+        def size_plan($manifest):
+            . as $plan | type=="object" and .schema_version=="1.0.0" and
+            (.mode|IN("strict","warn-only","auto-trim")) and
+            (.max_prompt_bytes|natural and .>0 and .<1000000000) and
+            (.max_bundle_bytes|natural and .>0 and .<1000000000) and
+            (.mode=="auto-trim" or all($manifest.files[];.trim==null)) and
+            .source_manifest==($manifest | .files|=map(
+                if .trim==null then . else .bytes=.trim.original_bytes | .sha256=.trim.original_sha256 | del(.trim) end)) and
+            .files==[$manifest.files[]|select(.included)|
+                {role,path,trimmed:(.trim!=null),original_bytes:(.trim.original_bytes // .bytes),
+                 original_sha256:(.trim.original_sha256 // .sha256),kept_bytes:(.trim.kept_bytes // .bytes),
+                 marker_bytes:(.trim.marker_bytes // 0),sent_bytes:.bytes,sent_sha256:.sha256}];
         def timestamp: type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and
             (try (strptime("%Y-%m-%dT%H:%M:%SZ") | strftime("%Y-%m-%dT%H:%M:%SZ")) catch "")==.;
         def code: IN("ok","usage_error","not_configured","config_error","validation_failed",
@@ -4434,11 +4747,15 @@ ledger_validate() {
             (.role | IN("readme","spec","implementation")) and
             (.path | type=="string") and (.basename | type=="string") and
             ((has("display_path") | not) or (.display_path | type=="string")) and
-            (.included | type=="boolean") and
+            (.included | type=="boolean") and trim_row and
             (.inclusion_reason | IN("required","optional","impl_every_n")) and
             (if .included then (.bytes | natural) and (.sha256 | digest) and .skip_reason==null
              else .bytes==null and .sha256==null and (.skip_reason | IN("not_requested","not_configured","missing_optional")) end))) and
         (.inputs.prompt_hash | .==null or digest) and
+        (if .inputs.size_policy!=null then
+            (.inputs.manifest as $manifest | .inputs.size_policy | size_plan($manifest)) and
+            .inputs.size_policy==.validation.size_policy
+         else all(.inputs.files[];.trim==null) end) and
         (if .inputs.template_expansion != null then
             (.inputs.template_expansion | type=="object" and
                 (.enabled|type=="boolean") and (.count|natural) and
@@ -4460,8 +4777,8 @@ ledger_validate() {
                 all(.files[]; type=="object" and has("role") and has("path") and has("basename") and
                     has("bytes") and has("sha256") and has("included") and has("reason") and has("skip_reason"))) and
             ((.inputs.files | map({role,path:(.display_path // .path),basename,bytes,sha256,included,
-                reason:.inclusion_reason,skip_reason}) | sort_by(.role)) ==
-             (.inputs.manifest.files | map({role,path,basename,bytes,sha256,included,reason,skip_reason}) | sort_by(.role)))
+                reason:.inclusion_reason,skip_reason,trim}) | sort_by(.role)) ==
+             (.inputs.manifest.files | map({role,path,basename,bytes,sha256,included,reason,skip_reason,trim}) | sort_by(.role)))
          else .inputs.prompt_hash==null end) and
         (.invocation | type=="object" and has("engine") and has("model") and has("thinking_time") and
             has("remote_host") and has("oracle_flags_used") and has("oracle_args")) and
@@ -4743,7 +5060,13 @@ apr_capture_replay_bundle() {
         target="$root/$role/$basename"
         copy_source="$source"
         [[ "$copy_source" == /* ]] || copy_source="./$copy_source"
-        cp "$copy_source" "$target" || return "$EXIT_CONFIG_ERROR"
+        if jq -e '.trim!=null' <<< "$row" >/dev/null; then
+            # Regenerate from the entire accepted source observation. The
+            # helper checks its discarded tail too, then checks sent bytes.
+            apr_size_document "$copy_source" "$row" > "$target" || return "$EXIT_CONFIG_ERROR"
+        else
+            cp "$copy_source" "$target" || return "$EXIT_CONFIG_ERROR"
+        fi
         metadata=$(document_file_metadata "$target" "$role" required) || return $?
         if ! jq -ne --argjson row "$row" --argjson copy "$metadata" '$row.bytes==$copy.bytes and $row.sha256==$copy.sha256' >/dev/null; then
             print_error "Selected $role bytes changed before capture; refusing a different bundle"
@@ -4754,7 +5077,8 @@ apr_capture_replay_bundle() {
         APR_REPLAY_FILE_ARGS+=(--file "$target")
         chmod 400 "$target" || return "$EXIT_CONFIG_ERROR"
     done
-    local effective captured_prompt expansion enabled
+    local effective captured_prompt expansion enabled size_policy
+    size_policy=$(jq -c '.resolved.size_policy // null' <<< "${APR_RUN_VALIDATION:-null}") || return "$EXIT_CONFIG_ERROR"
     local APR_TEMPLATE_TRACE_FILE="$root/template-expansion.jsonl"
     : > "$APR_TEMPLATE_TRACE_FILE" || return "$EXIT_CONFIG_ERROR"
     effective=$(jq -r '.files[]|select(.role=="implementation")|.included' <<< "$manifest")
@@ -4773,9 +5097,9 @@ apr_capture_replay_bundle() {
     config_metadata=$(document_file_metadata "$captured" readme required) || return $?
     bundle=$(jq -nc --arg id "$APR_LEDGER_RUN_ID" --arg workflow "$APR_RUN_WORKFLOW" --arg round "$APR_RUN_ROUND" \
         --argjson manifest "$manifest" --argjson documents "$documents" --argjson config "$config_metadata" \
-        --argjson resolved "$resolved" --argjson prompt "$prompt_metadata" --arg source_hash "$APR_REPLAY_SOURCE_CONFIG_HASH" --argjson expansion "$expansion" \
+        --argjson resolved "$resolved" --argjson prompt "$prompt_metadata" --arg source_hash "$APR_REPLAY_SOURCE_CONFIG_HASH" --argjson expansion "$expansion" --argjson size_policy "$size_policy" \
         '{schema_version:"1.0.0",run_id:$id,workflow:$workflow,round:($round|tonumber),manifest:$manifest,files:$documents,
-          template_expansion:$expansion,
+          template_expansion:$expansion,size_policy:$size_policy,
           config:{snapshot_path:"inputs/config.yaml",bytes:$config.bytes,sha256:$config.sha256,source_sha256:$source_hash,resolved:$resolved},
           prompt:{snapshot_path:"inputs/prompt.txt",bytes:$prompt.bytes,sha256:$prompt.sha256}}') || return "$EXIT_CONFIG_ERROR"
     printf '%s\n' "$bundle" > "$root/bundle.json" || return "$EXIT_CONFIG_ERROR"
@@ -4821,6 +5145,7 @@ apr_replay_data() {
         .schema_version=="1.0.0" and .workflow==$wf and .run_id==$id and .round==$round and
         .manifest==$record.inputs.manifest and .prompt.snapshot_path=="inputs/prompt.txt" and
         .template_expansion==$record.inputs.template_expansion and
+        .size_policy==$record.inputs.size_policy and
         .prompt.sha256==$record.inputs.prompt_hash and .config.snapshot_path=="inputs/config.yaml" and
         .config.source_sha256==$record.config.sha256 and (.files|type=="array") and
         ([.files[].role]|unique|length)==(.files|length) and
@@ -4847,8 +5172,8 @@ apr_replay_data() {
     printf '%s\n%s\n' "$files" "$prompt" | jq -sc --arg wf "$workflow" --arg id "$id" --argjson round "$(jq .round <<< "$record")" \
         --argjson expansion "$(jq -c '.template_expansion // null' <<< "$bundle")" \
         --argjson config "$config" --argjson manifest "$(jq -c .manifest <<< "$bundle")" \
-        --argjson routing "$(jq -c '.invocation.remote_pool // null' <<< "$record")" \
-        '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0],remote_pool:$routing}+
+        --argjson routing "$(jq -c '.invocation.remote_pool // null' <<< "$record")" --argjson size_policy "$(jq -c '.size_policy // null' <<< "$bundle")" \
+        '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0],remote_pool:$routing,size_policy:$size_policy}+
           (if $expansion==null then {} else {template_expansion:$expansion} end)'
 }
 
@@ -5201,7 +5526,7 @@ apr_prepare_remote_pool() {
 ledger_bind_inputs() {
     local manifest="$1" prompt="$2" readme="$3" spec="$4" implementation="$5" model="$6" thinking="$7"
     shift 7
-    local config_path config_hash prompt_hash invocation candidate result=0 authority expansion=null
+    local config_path config_hash prompt_hash invocation candidate result=0 authority expansion=null size_policy=null
     [[ -n "$APR_LEDGER_RECORD" ]] || return "$EXIT_CONFIG_ERROR"
     config_path=$(jq -r '.config.path // empty' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
     [[ -z "$APR_REPLAY_CONFIG_FILE" ]] || config_path="$APR_REPLAY_CONFIG_FILE"
@@ -5213,14 +5538,15 @@ ledger_bind_inputs() {
     authority=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
     if [[ "$APR_REPLAY_BUNDLE" != null ]]; then
         expansion=$(jq -ce '.template_expansion' "$APR_LEDGER_DIR/inputs/bundle.json") || return "$EXIT_CONFIG_ERROR"
+        size_policy=$(jq -c '.size_policy // null' "$APR_LEDGER_DIR/inputs/bundle.json") || return "$EXIT_CONFIG_ERROR"
     fi
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-update.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -c --arg config_hash "$config_hash" --arg prompt_hash "$prompt_hash" --argjson manifest "$manifest" \
         --arg ack "${APR_REQUIRE_ACK:-0}" \
         --arg readme "$readme" --arg spec "$spec" --arg impl "$implementation" --arg model "$model" \
         --arg thinking "$thinking" --arg authority "$authority" --argjson invocation "$invocation" --argjson expansion "$expansion" \
-        --argjson routing "$APR_REMOTE_ROUTING" \
-        '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,ack_requested:($ack=="1"),
+        --argjson routing "$APR_REMOTE_ROUTING" --argjson size_policy "$size_policy" \
+        '.config.sha256=$config_hash | .inputs={status:"complete",prompt_hash:$prompt_hash,manifest:$manifest,ack_requested:($ack=="1"),size_policy:$size_policy,
           files:($manifest.files | map(.display_path=.path | .path=(if .role=="readme" then $readme elif .role=="spec" then $spec else $impl end) |
             .inclusion_reason=.reason | del(.reason)))} |
          (if $expansion==null then . else .inputs.template_expansion=$expansion end) |
@@ -5336,8 +5662,8 @@ apr_bind_validation() {
         local candidate validation
         validation=$(jq -c --argjson strict "$([[ "${APR_FAIL_ON_WARN:-0}" == 1 ]] && echo true || echo false)" \
             --argjson bypass "$([[ "${APR_NO_LINT:-0}" == 1 ]] && echo true || echo false)" \
-            '{strict:$strict,bypassed:$bypass,policy_warnings:(.policy_warnings // []),policy_overrides:(.policy_overrides // []),
-              bundle_budget:(.resolved.bundle_budget // null)}' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
+            '{strict:$strict,bypassed:$bypass,warnings:(.warnings // []),policy_warnings:(.policy_warnings // []),policy_overrides:(.policy_overrides // []),
+              bundle_budget:(.resolved.bundle_budget // null),size_policy:(.resolved.size_policy // null)}' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
         candidate=$(umask 077;mktemp "${APR_LEDGER_FILE%/*}/.ledger-validation.XXXXXX") || return "$EXIT_CONFIG_ERROR"
         jq -c --argjson validation "$validation" '.validation=$validation' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
         ledger_publish "$candidate" || return $?
@@ -5757,7 +6083,8 @@ metrics_execution_records() {
              outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),
              oracle_failure_kind:(if (.oracle_failure_kind|IN("ok","busy","oracle_error","capture_error"))
                 then .oracle_failure_kind else null end),
-             queue_entry_id:(.queue_entry_id // null),remote_pool:(.invocation.remote_pool // null)}}' <<< "$record" || return 1
+             queue_entry_id:(.queue_entry_id // null),remote_pool:(.invocation.remote_pool // null),
+             size_policy:(.inputs.size_policy // .validation.size_policy // null)}}' <<< "$record" || return 1
     done
 }
 
@@ -6383,9 +6710,9 @@ collect_round_document_metrics() {
 }
 
 metrics_run_provenance() {
-    jq -c '{run_id,execution,outcome,duration_ms,remote_pool:(.invocation.remote_pool // null),trust:((.trust // {}) + {ledger_schema_version:.schema_version,
+    jq -c '{run_id,execution,outcome,duration_ms,remote_pool:(.invocation.remote_pool // null),size_policy:(.inputs.size_policy // .validation.size_policy // null),trust:((.trust // {}) + {ledger_schema_version:.schema_version,
         prompt_sha256:.inputs.prompt_hash,ack_requested:.inputs.ack_requested,
-        files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes}]})}' "$1"
+        files:[.inputs.manifest.files[] | select(.included) | {role,sha256,bytes,trim}]})}' "$1"
 }
 
 # Derive observed input statistics from the same snapshots passed to Oracle.
@@ -7035,6 +7362,12 @@ run_round() (
     local skip_preflight="${SKIP_PREFLIGHT:-false}"
     local enable_retry="${ENABLE_RETRY:-true}"
     local show_manifest="${SHOW_MANIFEST:-false}"
+    local size_mode="${APR_SIZE_POLICY-strict}"
+    if [[ "${APR_NO_LINT:-0}" == 1 && "$size_mode" != strict ]]; then
+        apr_emit_error_code_tag usage_error
+        print_error "APR_SIZE_POLICY=$size_mode requires local lint; remove --no-lint"
+        return "$EXIT_USAGE_ERROR"
+    fi
     local impl_reason=optional
     local resume="${RUN_RESUME:-false}" force="${RUN_FORCE:-false}" rerun_confirmed=false
     if [[ "$resume" == true && ( "$force" == true || "${APR_NO_LINT:-0}" == 1 || "$dry_run" == true || "$render" == true || "$show_manifest" == true ) ]]; then
@@ -7065,7 +7398,7 @@ run_round() (
     local validation_code
     if [[ "${APR_NO_LINT:-0}" == 1 ]]; then
         print_warning "Local lint explicitly bypassed; the run ledger records this choice"
-    elif [[ "$show_manifest" != true ]]; then
+    elif [[ "$show_manifest" != true || "$size_mode" != strict ]]; then
         APR_RUN_VALIDATION=$(validate_workflow_local "$workflow" "$round_num" "$include_impl") || return $?
         render_local_validation "$APR_RUN_VALIDATION"
         validation_code=$(jq -r .code <<< "$APR_RUN_VALIDATION")
@@ -7097,7 +7430,7 @@ run_round() (
 
     # Parse config (simple grep-based for now)
     local readme_path spec_path impl_path model output_dir impl_every_n thinking_time
-    if [[ "${APR_NO_LINT:-0}" != 1 && "$show_manifest" != true ]];then
+    if [[ "${APR_NO_LINT:-0}" != 1 && ( "$show_manifest" != true || "$size_mode" != strict ) ]];then
         validation_apply_resolved "$APR_RUN_VALIDATION" || return $?
     else
     readme_path=$(yaml_unquote "$(get_config_value "readme" "$config_path")")
@@ -7228,7 +7561,7 @@ run_round() (
     # Keep requested inclusion/reason even when the optional file is absent.
     # Use this same observation for final prompt and attachment selection.
     local manifest result=0
-    if [[ "${APR_NO_LINT:-0}" != 1 && "$show_manifest" != true ]];then
+    if [[ "${APR_NO_LINT:-0}" != 1 && ( "$show_manifest" != true || "$size_mode" != strict ) ]];then
         manifest=$(jq -c .resolved.manifest <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
     else manifest=$(build_document_manifest "$readme_path" "$spec_path" "$impl_path" "$include_impl" "$impl_reason") || result=$?;fi
     if [[ "$result" -ne 0 ]]; then
@@ -7356,6 +7689,12 @@ run_round() (
         else
             oracle_detect_features || true
         fi
+    fi
+
+    if [[ "$size_mode" == auto-trim && ( "$dry_run" == true || "$render" == true ) ]]; then
+        local -a APR_SIZE_PREVIEW_ARGS=()
+        apr_size_preview_files "$manifest" "$(jq -c .resolved.size_policy <<< "$APR_RUN_VALIDATION")" "$prompt" || return "$EXIT_CONFIG_ERROR"
+        file_args=("${APR_SIZE_PREVIEW_ARGS[@]}")
     fi
 
     # Dry run mode
@@ -10288,7 +10627,7 @@ robot_render() {
     data=$(jq -c --rawfile prompt <(printf '%s' "$prompt") '
         . as $validation | .resolved |
         {workflow,round,include_impl_requested,include_impl_effective,template_directives,manifest,
-         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,prompt_bytes,max_prompt_bytes,bundle_budget,warnings:$validation.warnings}
+         manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,prompt_bytes,max_prompt_bytes,bundle_budget,size_policy,warnings:$validation.warnings}
     ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
     robot_json true ok "$data"
 }
@@ -10301,6 +10640,10 @@ robot_run() (
         robot_fail usage_error '{"argument":"round"}' "Round must be a non-negative integer of at most nine digits";return $?
     fi
     local workflow="${WORKFLOW:-default}"
+    if [[ "${APR_NO_LINT:-0}" == 1 && "${APR_SIZE_POLICY-strict}" != strict ]]; then
+        robot_fail usage_error '{"kind":"size_policy_options"}' "Non-default size policies require local lint; remove --no-lint"
+        return $?
+    fi
     local include_impl="${INCLUDE_IMPL:-false}"
     local impl_reason=optional
     local resume="${RUN_RESUME:-false}" force="${RUN_FORCE:-false}"
@@ -10658,6 +11001,9 @@ robot_run() (
         --arg busy_policy "$busy_policy" \
         --arg ledger "$APR_LEDGER_FILE" --arg run_id "$APR_LEDGER_RUN_ID" --arg record "$APR_LEDGER_DIR/terminal.meta.json" \
         --argjson routing "$APR_REMOTE_ROUTING" \
+        --argjson size_policy "$(jq -c '.resolved.size_policy // null' <<< "$local_validation")" \
+        --argjson bundle_budget "$(jq -c '.resolved.bundle_budget // null' <<< "$local_validation")" \
+        --argjson warnings "$(jq -c '.warnings // []' <<< "$local_validation")" \
         --argjson include_impl "$include_impl" \
         '{
             slug: (if $slug == "" then null else $slug end),
@@ -10675,7 +11021,10 @@ robot_run() (
             run_id: $run_id,
             run_record_path: $record,
             busy_policy: $busy_policy,
-            remote_pool: $routing
+            remote_pool: $routing,
+            size_policy: $size_policy,
+            bundle_budget: $bundle_budget,
+            warnings: $warnings
         }')
 
     robot_json true "ok" "$data" "$monitoring_hint"
@@ -11096,6 +11445,7 @@ robot_help() {
             "apr robot workflows",
             "apr robot validate 1 -w myspec",
             "apr robot render 1 -w myspec",
+            "APR_SIZE_POLICY=auto-trim apr robot render 1 -w myspec",
             "apr robot run 1",
             "apr robot run 1 --resume",
             "apr robot show 3 -w myspec",

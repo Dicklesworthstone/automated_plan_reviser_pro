@@ -1,0 +1,506 @@
+#!/usr/bin/env bats
+# Public CLI qualification for explicit size policies and transformed input
+# custody. Oracle below is a local recorder, not a live-provider receipt.
+load '../helpers/test_helper'
+
+setup() {
+    setup_test_environment
+    cd "$TEST_PROJECT" || return
+    setup_test_workflow default
+    mkdir -p docs "$TEST_DIR/bin" "$TEST_DIR/capture" "$TEST_DIR/originals"
+    unset APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK APR_NO_LINT
+    unset APR_TRIM_MUTATE_FILE APR_TRIM_BLOCK ORACLE_REMOTE_POOL ORACLE_REMOTE_HOST ORACLE_REMOTE_TOKEN
+    export APR_TRIM_CAPTURE="$TEST_DIR/capture" APR_NO_NPX=1
+    export APR_MAX_RETRIES=1 APR_RECOVERY_WAIT_SECS=0 APR_BUSY_WAIT_SECONDS=0
+    cat > "$TEST_DIR/bin/oracle" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "${1:-}" >> "$APR_TRIM_CAPTURE/invocations"
+[[ "${APR_TRIM_BLOCK:-0}" != 1 ]] || exit 99
+case "${1:-}" in
+    --version) printf 'oracle 1.0.0\n'; exit 0 ;;
+    --help) printf '%s\n' '--notify --browser-attachments --write-output'; exit 0 ;;
+    status) exit 0 ;;
+    session) exit 19 ;;
+esac
+render=false copy=false prompt='' output_path=''
+files=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --render) render=true ;;
+        --copy) copy=true ;;
+        -p) prompt="$2"; shift ;;
+        --file) files+=("$2"); shift ;;
+        --write-output) output_path="$2"; shift ;;
+    esac
+    shift
+done
+if [[ "$render" == true && ${#files[@]} -eq 0 ]]; then
+    # A real capability probe occurs after lint and before retained capture.
+    # Change only a discarded final byte, preserving the source byte count.
+    if [[ -n "${APR_TRIM_MUTATE_FILE:-}" && ! -e "$APR_TRIM_CAPTURE/mutated" ]]; then
+        size=$(LC_ALL=C wc -c < "$APR_TRIM_MUTATE_FILE")
+        printf 'z' | dd of="$APR_TRIM_MUTATE_FILE" bs=1 seek="$((size-1))" conv=notrunc 2>/dev/null
+        : > "$APR_TRIM_CAPTURE/mutated"
+    fi
+    exit 0
+fi
+if [[ "$render" == true ]]; then
+    destination="$APR_TRIM_CAPTURE/render"
+else
+    printf 'producer\n' >> "$APR_TRIM_CAPTURE/producers"
+    destination="$APR_TRIM_CAPTURE/run"
+fi
+mkdir -p "$destination"
+printf '%s' "$prompt" > "$destination/prompt"
+printf '%s\n' "${files[@]}" > "$destination/paths"
+printf '%s\n' "$copy" > "$destination/copy"
+for path in "${files[@]}"; do
+    cat "$path" > "$destination/${path##*/}"
+done
+if [[ "$render" == true ]]; then
+    printf '%s' "$prompt"
+    for path in "${files[@]}"; do cat "$path"; done
+    exit 0
+fi
+[[ -n "$output_path" ]] || exit 19
+{
+    # Echo only the requested ACK block; tests verify its sent-byte hashes.
+    awk '/^ACK$/ {inside=1} inside {print} /^END_ACK$/ {inside=0}' "$destination/prompt"
+    for ((line=0;line<100;line++)); do
+        printf 'A complete useful review of the selected specification and supporting context.\n'
+    done
+} > "$output_path"
+EOF
+    cat > "$TEST_DIR/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf 'unexpected network access\n' >> "$APR_TRIM_CAPTURE/network"
+exit 99
+EOF
+    chmod +x "$TEST_DIR/bin/oracle" "$TEST_DIR/bin/curl"
+    export PATH="$TEST_DIR/bin:$PATH"
+}
+
+teardown() { teardown_test_environment; }
+
+trim_document() {
+    head -c "$2" /dev/zero | LC_ALL=C tr '\000' "$3" > "$1"
+}
+
+trim_template() {
+    cat > .apr/workflows/default.yaml <<'EOF'
+name: default
+documents:
+  readme: README.md
+  spec: SPECIFICATION.md
+  implementation: IMPLEMENTATION.md
+oracle:
+  model: "5.2 Thinking"
+  thinking_time: heavy
+rounds:
+  output_dir: .apr/rounds/default
+template_directives: true
+template: |
+EOF
+    local line
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        printf '  %s\n' "$line" >> .apr/workflows/default.yaml
+    done
+}
+
+trim_attachment_fixture() {
+    trim_document README.md 50000 r
+    trim_document SPECIFICATION.md 6000 s
+    trim_template <<'EOF'
+INSTRUCTION_BEGIN
+Review the selected documents. Preserve these review instructions completely.
+INSTRUCTION_END
+EOF
+    cp README.md SPECIFICATION.md IMPLEMENTATION.md "$TEST_DIR/originals/"
+    cp .apr/workflows/default.yaml "$TEST_DIR/originals/workflow.yaml"
+    export APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=24000
+}
+
+trim_hash() { sha256sum < "$1" | cut -d ' ' -f 1; }
+trim_bytes() { LC_ALL=C wc -c < "$1" | tr -d '[:space:]'; }
+
+trim_assert_sources_unchanged() {
+    cmp README.md "$TEST_DIR/originals/README.md"
+    cmp SPECIFICATION.md "$TEST_DIR/originals/SPECIFICATION.md"
+    cmp IMPLEMENTATION.md "$TEST_DIR/originals/IMPLEMENTATION.md"
+    cmp .apr/workflows/default.yaml "$TEST_DIR/originals/workflow.yaml"
+}
+
+# Independently hash/count every byte read by the fake provider and compare it
+# to the public sent manifest, without using APR's metadata helper functions.
+trim_assert_captured_manifest() {
+    local json="$1" selector="$2" directory="$3" row path
+    while IFS= read -r row; do
+        path="$directory/$(jq -r .basename <<< "$row")"
+        [[ -f "$path" ]]
+        jq -ne --argjson row "$row" --arg digest "$(trim_hash "$path")" --argjson bytes "$(trim_bytes "$path")" \
+            '$row.sha256==$digest and $row.bytes==$bytes'
+    done < <(jq -c "$selector | .files[] | select(.included)" "$json")
+}
+
+trim_wait_for_terminal() {
+    local round="$1" attempt
+    for ((attempt=0;attempt<150;attempt++)); do
+        if [[ -f ".apr/rounds/default/round_$round.meta.json" ]] &&
+            jq -e '.state=="finished" or .state=="failed"' ".apr/rounds/default/round_$round.meta.json" >/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    return 1
+}
+
+@test "size policies: strict refuses, warn-only sends untouched content, and an unknown policy never launches" {
+    trim_attachment_fixture
+    unset APR_SIZE_POLICY
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_TRIM_CAPTURE/invocations" ]]
+    jq -e '.ok==false and .code=="validation_failed"' <<< "$CAPTURED_STDOUT"
+    capture_streams env APR_SIZE_POLICY=automatic bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$APR_TRIM_CAPTURE/invocations" ]]
+    jq -e '.ok==false and .code=="config_error"' <<< "$CAPTURED_STDOUT"
+    export APR_SIZE_POLICY=warn-only
+    capture_streams bash "$APR_SCRIPT" robot render 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.size_policy.mode=="warn-only" and
+        .data.bundle_budget.total_bytes>.data.bundle_budget.max_bytes and
+        (.data.warnings|length)>0 and all(.data.manifest.files[];.trim==null)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+    cmp README.md "$APR_TRIM_CAPTURE/run/README.md"
+    cmp SPECIFICATION.md "$APR_TRIM_CAPTURE/run/SPECIFICATION.md"
+    jq -e '.state=="finished" and .inputs.size_policy.mode=="warn-only" and
+        all(.inputs.manifest.files[];.trim==null)' .apr/rounds/default/round_1.meta.json
+    trim_assert_sources_unchanged
+}
+
+@test "auto trim: fitting documents stay byte-identical and no-lint cannot silently bypass the selected policy" {
+    trim_attachment_fixture
+    export APR_MAX_BUNDLE_BYTES=100000
+    capture_streams bash "$APR_SCRIPT" robot render 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.size_policy.mode=="auto-trim" and
+        .data.manifest==.data.size_policy.source_manifest and
+        all(.data.manifest.files[];.trim==null)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    cmp README.md "$APR_TRIM_CAPTURE/run/README.md"
+    cmp SPECIFICATION.md "$APR_TRIM_CAPTURE/run/SPECIFICATION.md"
+    cp "$APR_TRIM_CAPTURE/invocations" "$TEST_DIR/calls-before-bypass"
+    capture_streams bash "$APR_SCRIPT" run 2 --no-lint --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    cmp "$APR_TRIM_CAPTURE/invocations" "$TEST_DIR/calls-before-bypass"
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+    trim_assert_sources_unchanged
+}
+
+@test "auto trim: previews are deterministic, account for every sent byte, and preserve source files" {
+    trim_attachment_fixture
+    capture_streams bash "$APR_SCRIPT" robot render 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    printf '%s\n' "$CAPTURED_STDOUT" > "$TEST_DIR/first-preview.json"
+    capture_streams bash "$APR_SCRIPT" robot render 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    printf '%s\n' "$CAPTURED_STDOUT" > "$TEST_DIR/second-preview.json"
+    cmp <(jq -S .data "$TEST_DIR/first-preview.json") <(jq -S .data "$TEST_DIR/second-preview.json")
+    local prompt_bytes original_sha
+    prompt_bytes=$(jq -j .data.prompt "$TEST_DIR/first-preview.json" | LC_ALL=C wc -c | tr -d '[:space:]')
+    original_sha=$(trim_hash README.md)
+    jq -e --argjson prompt "$prompt_bytes" --arg original "$original_sha" '
+        .data as $data | .ok and $data.prompt_bytes==$prompt and
+        $data.prompt_bytes<=$data.max_prompt_bytes and
+        $data.bundle_budget.total_bytes<=$data.bundle_budget.max_bytes and
+        $data.bundle_budget.attachment_bytes==([$data.manifest.files[]|select(.included)|.bytes]|add) and
+        $data.bundle_budget.total_bytes==($prompt+$data.bundle_budget.attachment_bytes+$data.bundle_budget.framing_reserve_bytes) and
+        any($data.manifest.files[];.role=="readme" and .trim.policy=="auto-trim" and
+            .trim.original_bytes==50000 and .trim.original_sha256==$original and
+            .bytes==(.trim.kept_bytes+.trim.marker_bytes) and .trim.kept_bytes<50000) and
+        ($data.prompt|contains("INSTRUCTION_BEGIN") and contains("INSTRUCTION_END"))
+    ' "$TEST_DIR/first-preview.json"
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --slurpfile preview "$TEST_DIR/first-preview.json" '
+        .valid and .resolved.manifest==$preview[0].data.manifest and
+        .resolved.size_policy==$preview[0].data.size_policy and
+        .resolved.prompt_hash==$preview[0].data.prompt_hash
+    ' <<< "$CAPTURED_STDOUT"
+    trim_assert_sources_unchanged
+    [[ ! -e "$APR_TRIM_CAPTURE/invocations" && ! -e "$APR_TRIM_CAPTURE/network" ]]
+}
+
+@test "auto trim: optional implementation is reduced before specification and README" {
+    trim_document README.md 12000 r
+    trim_document SPECIFICATION.md 12000 s
+    trim_document IMPLEMENTATION.md 40000 i
+    trim_template <<'EOF'
+Preserve these instructions and review the selected documents in their declared roles.
+EOF
+    export APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=42000
+    capture_streams bash "$APR_SCRIPT" robot render 1 --include-impl --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.include_impl_effective and
+        any(.data.manifest.files[];.role=="implementation" and .trim.kept_bytes>0 and .trim.kept_bytes<40000) and
+        all(.data.manifest.files[]|select(.role=="readme" or .role=="spec");.trim==null and .bytes==12000)
+    ' <<< "$CAPTURED_STDOUT"
+    capture_streams env APR_MAX_BUNDLE_BYTES=20000 bash "$APR_SCRIPT" robot render 1 --include-impl --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.bundle_budget.total_bytes<=20000 and
+        all(.data.manifest.files[]|select(.role=="implementation" or .role=="spec");.trim.kept_bytes==0) and
+        any(.data.manifest.files[];.role=="readme" and .trim.kept_bytes>0 and .trim.kept_bytes<12000)
+    ' <<< "$CAPTURED_STDOUT"
+    [[ $(trim_bytes README.md) -eq 12000 && $(trim_bytes SPECIFICATION.md) -eq 12000 && $(trim_bytes IMPLEMENTATION.md) -eq 40000 ]]
+    [[ ! -e "$APR_TRIM_CAPTURE/invocations" ]]
+}
+
+@test "auto trim: repeated FILE and selected SHA/SIZE directives describe the exact transformed attachment" {
+    trim_document README.md 50000 r
+    trim_template <<'EOF'
+INSTRUCTION_BEGIN
+FIRST-BEGIN
+[[APR:FILE README.md]]
+FIRST-END
+SECOND-BEGIN
+[[APR:FILE README.md]]
+SECOND-END
+Digest: [[APR:SHA README.md]]
+Bytes: [[APR:SIZE README.md]]
+INSTRUCTION_END
+EOF
+    export APR_SIZE_POLICY=auto-trim APR_MAX_PROMPT_BYTES=16000 APR_MAX_BUNDLE_BYTES=40000
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
+    jq -e '.ok and .data.prompt_bytes<=16000 and .data.bundle_budget.total_bytes<=40000' "$TEST_DIR/preview.json"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local sent_sha sent_bytes
+    sent_sha=$(trim_hash "$APR_TRIM_CAPTURE/run/README.md")
+    sent_bytes=$(trim_bytes "$APR_TRIM_CAPTURE/run/README.md")
+    jq -e --rawfile sent "$APR_TRIM_CAPTURE/run/README.md" --arg hash "$sent_sha" --arg bytes "$sent_bytes" '
+        .data.prompt as $prompt |
+        ($prompt|contains("FIRST-BEGIN\n"+$sent+"\nFIRST-END")) and
+        ($prompt|contains("SECOND-BEGIN\n"+$sent+"\nSECOND-END")) and
+        ($prompt|contains("Digest: "+$hash)) and ($prompt|contains("Bytes: "+$bytes)) and
+        ($prompt|contains("INSTRUCTION_BEGIN") and contains("INSTRUCTION_END"))
+    ' "$TEST_DIR/preview.json"
+    cmp <(jq -j .data.prompt "$TEST_DIR/preview.json") "$APR_TRIM_CAPTURE/run/prompt"
+    trim_assert_captured_manifest "$TEST_DIR/preview.json" .data.manifest "$APR_TRIM_CAPTURE/run"
+}
+
+@test "auto trim: UTF-8 prefixes end at complete characters and markers are counted as sent bytes" {
+    local line
+    for ((line=0;line<5000;line++)); do printf 'Caf\303\251 \360\237\214\215\n'; done > README.md
+    trim_template <<'EOF'
+Review the attached multilingual document without changing these instructions.
+EOF
+    export APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=16001
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
+    jq -e '.ok and any(.data.manifest.files[];.role=="readme" and .trim.kept_bytes>0 and .trim.marker_bytes>0)' "$TEST_DIR/preview.json"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local kept
+    kept=$(jq -r '.data.manifest.files[]|select(.role=="readme")|.trim.kept_bytes' "$TEST_DIR/preview.json")
+    cmp <(head -c "$kept" README.md) <(head -c "$kept" "$APR_TRIM_CAPTURE/run/README.md")
+    [[ $(base64 < "$APR_TRIM_CAPTURE/run/README.md" | tr -d '\r\n') == "$(jq -Rrs '@base64' "$APR_TRIM_CAPTURE/run/README.md")" ]]
+    [[ $(cat "$APR_TRIM_CAPTURE/run/README.md") == *TRUNCATED* ]]
+    trim_assert_captured_manifest "$TEST_DIR/preview.json" .data.manifest "$APR_TRIM_CAPTURE/run"
+    jq -e '.validation.bundle_budget.total_bytes<=16001' .apr/rounds/default/round_1.meta.json
+}
+
+@test "auto trim: immutable instructions and unselected FILE content can make a budget impossible before provider discovery" {
+    trim_attachment_fixture
+    capture_streams env APR_MAX_PROMPT_BYTES=100 bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="validation_failed"' <<< "$CAPTURED_STDOUT"
+    trim_document docs/unselected.md 50000 u
+    trim_template <<'EOF'
+Do not silently shorten this unselected supporting file:
+[[APR:FILE docs/unselected.md]]
+EOF
+    capture_streams env APR_MAX_PROMPT_BYTES=20000 bash "$APR_SCRIPT" robot run 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="validation_failed"' <<< "$CAPTURED_STDOUT"
+    [[ $(trim_bytes docs/unselected.md) -eq 50000 && $(trim_bytes README.md) -eq 50000 ]]
+    [[ ! -e "$APR_TRIM_CAPTURE/invocations" && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+}
+
+@test "auto trim: an explicit EXCERPT keeps its authored original-byte selection" {
+    trim_document README.md 50000 r
+    trim_template <<'EOF'
+EXCERPT-BEGIN
+[[APR:EXCERPT README.md 12000]]
+EXCERPT-END
+EOF
+    export APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=24000
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
+    head -c 12000 README.md > "$TEST_DIR/original-excerpt"
+    jq -e --rawfile excerpt "$TEST_DIR/original-excerpt" '
+        .ok and .data.bundle_budget.total_bytes<=24000 and
+        (.data.prompt|contains("EXCERPT-BEGIN\n"+$excerpt+"\nEXCERPT-END")) and
+        any(.data.manifest.files[];.role=="readme" and .trim.kept_bytes<12000)
+    ' "$TEST_DIR/preview.json"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    cmp <(jq -j .data.prompt "$TEST_DIR/preview.json") "$APR_TRIM_CAPTURE/run/prompt"
+    jq -e 'any(.inputs.template_expansion.directives[];.directive=="EXCERPT" and .emitted_bytes==12000 and .source_bytes==50000)' \
+        .apr/rounds/default/round_1.meta.json
+}
+
+@test "auto trim: producer, retained replay, ledger and execution analytics agree on original and sent provenance" {
+    trim_attachment_fixture
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local record=.apr/rounds/default/round_1.meta.json
+    jq -e --slurpfile preview "$TEST_DIR/preview.json" '
+        .state=="finished" and .inputs.manifest==$preview[0].data.manifest and
+        .inputs.size_policy==$preview[0].data.size_policy and
+        .inputs.prompt_hash==$preview[0].data.prompt_hash and
+        .validation.bundle_budget==$preview[0].data.bundle_budget
+    ' "$record"
+    capture_streams bash "$APR_SCRIPT" replay 1 --json --include-bytes
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    printf '%s\n' "$CAPTURED_STDOUT" > "$TEST_DIR/replay.json"
+    jq -e --slurpfile ledger "$record" '.manifest==$ledger[0].inputs.manifest and .size_policy==$ledger[0].inputs.size_policy' "$TEST_DIR/replay.json"
+    jq -r .prompt.base64 "$TEST_DIR/replay.json" | base64 --decode > "$TEST_DIR/replayed-prompt"
+    cmp "$APR_TRIM_CAPTURE/run/prompt" "$TEST_DIR/replayed-prompt"
+    local role basename
+    for role in readme spec; do
+        basename=$(jq -r --arg role "$role" '.files[]|select(.role==$role)|.basename' "$TEST_DIR/replay.json")
+        jq -r --arg role "$role" '.files[]|select(.role==$role)|.base64' "$TEST_DIR/replay.json" | base64 --decode > "$TEST_DIR/replayed-$role"
+        cmp "$APR_TRIM_CAPTURE/run/$basename" "$TEST_DIR/replayed-$role"
+    done
+    trim_assert_captured_manifest "$record" .inputs.manifest "$APR_TRIM_CAPTURE/run"
+    capture_streams bash "$APR_SCRIPT" stats --json
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --slurpfile preview "$TEST_DIR/preview.json" '
+        any(..|objects;.size_policy?==$preview[0].data.size_policy)
+    ' <<< "$CAPTURED_STDOUT"
+    trim_assert_sources_unchanged
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 && ! -e "$APR_TRIM_CAPTURE/network" ]]
+}
+
+@test "auto trim: changing only a discarded source byte before capture refuses the producer" {
+    trim_attachment_fixture
+    export APR_TRIM_MUTATE_FILE="$TEST_PROJECT/README.md"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ -e "$APR_TRIM_CAPTURE/mutated" && "$CAPTURED_STATUS" -eq 4 ]]
+    [[ $(trim_bytes README.md) -eq 50000 && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+    [[ $(trim_hash README.md) != "$(trim_hash "$TEST_DIR/originals/README.md")" ]]
+    jq -e '.state=="failed" and .outcome.code=="attachment_mismatch" and .execution.attempts_count==0' \
+        .apr/rounds/default/round_1.meta.json
+}
+
+@test "auto trim: offline resume reuses exact inputs but rejects a changed discarded tail without another launch" {
+    trim_attachment_fixture
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    cp "$APR_TRIM_CAPTURE/invocations" "$TEST_DIR/original-calls"
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
+    export APR_TRIM_BLOCK=1 APR_CHECK_UPDATES=1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.reused' <<< "$CAPTURED_STDOUT"
+    printf 'z' | dd of=README.md bs=1 seek=49999 conv=notrunc 2>/dev/null
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" replay 1 --json --include-bytes
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -r '.files[]|select(.role=="readme")|.base64' <<< "$CAPTURED_STDOUT" | base64 --decode > "$TEST_DIR/replayed-after-source-change"
+    cmp "$APR_TRIM_CAPTURE/run/README.md" "$TEST_DIR/replayed-after-source-change"
+    cmp "$APR_TRIM_CAPTURE/invocations" "$TEST_DIR/original-calls"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/original-ledger"
+    cmp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 && ! -e "$APR_TRIM_CAPTURE/network" ]]
+}
+
+@test "auto trim: ACK requests bind transformed hashes and byte counts" {
+    trim_attachment_fixture
+    export APR_REQUIRE_ACK=1
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local record=.apr/rounds/default/round_1.meta.json sent_sha sent_bytes original_sha
+    sent_sha=$(trim_hash "$APR_TRIM_CAPTURE/run/README.md")
+    original_sha=$(trim_hash README.md)
+    sent_bytes=$(trim_bytes "$APR_TRIM_CAPTURE/run/README.md")
+    [[ "$sent_sha" != "$original_sha" ]]
+    awk '/^ACK$/ {inside=1} inside {print} /^END_ACK$/ {inside=0}' "$APR_TRIM_CAPTURE/run/prompt" > "$TEST_DIR/requested-ack"
+    grep -F -- "- readme sha256=$sent_sha bytes=$sent_bytes" "$TEST_DIR/requested-ack"
+    run grep -F "$original_sha" "$TEST_DIR/requested-ack"
+    [[ "$status" -eq 1 ]]
+    jq -e '.inputs.ack_requested and .trust.ack.ack_present and .trust.ack.ack_complete and .trust.ack.ack_matches_manifest' "$record"
+}
+
+@test "auto trim: human render and copy consume transformed snapshot paths with the previewed prompt" {
+    trim_attachment_fixture
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
+    capture_streams bash "$APR_SCRIPT" run 1 --render --copy
+    [[ "$CAPTURED_STATUS" -eq 0 && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+    [[ $(cat "$APR_TRIM_CAPTURE/render/copy") == true ]]
+    cmp <(jq -j .data.prompt "$TEST_DIR/preview.json") "$APR_TRIM_CAPTURE/render/prompt"
+    trim_assert_captured_manifest "$TEST_DIR/preview.json" .data.manifest "$APR_TRIM_CAPTURE/render"
+    local path
+    while IFS= read -r path; do
+        [[ "$path" != README.md && "$path" != SPECIFICATION.md &&
+           "$path" != "$TEST_PROJECT/README.md" && "$path" != "$TEST_PROJECT/SPECIFICATION.md" ]]
+    done < "$APR_TRIM_CAPTURE/render/paths"
+    [[ $(cat "$APR_TRIM_CAPTURE/render/README.md") == *TRUNCATED* ]]
+    trim_assert_sources_unchanged
+    [[ ! -e .apr/rounds/default/round_1.meta.json ]]
+}
+
+@test "auto trim: detached robot and queued reviews retain the same transformed input policy" {
+    trim_attachment_fixture
+    bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    trim_wait_for_terminal 1
+    jq -e '.state=="finished" and .inputs.size_policy.mode=="auto-trim" and .execution.attempts_count==1' \
+        .apr/rounds/default/round_1.meta.json
+    trim_assert_captured_manifest "$TEST_DIR/preview.json" .data.manifest "$APR_TRIM_CAPTURE/run"
+    capture_streams bash "$APR_SCRIPT" robot queue add 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    if [[ "$CAPTURED_STATUS" -ne 0 ]]; then
+        printf 'Queue stdout:\n%s\nQueue stderr:\n%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR" >&2
+        if [[ -f .apr/rounds/default/round_2.meta.json ]]; then
+            jq '{state,outcome,validation,execution}' .apr/rounds/default/round_2.meta.json >&2
+        fi
+    fi
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.counts.done==1 and .data.counts.failed==0' <<< "$CAPTURED_STDOUT"
+    jq -e --slurpfile preview "$TEST_DIR/preview.json" '.state=="finished" and
+        .inputs.manifest==$preview[0].data.manifest and .inputs.size_policy==$preview[0].data.size_policy and
+        .execution.attempts_count==1' .apr/rounds/default/round_2.meta.json
+    trim_assert_captured_manifest "$TEST_DIR/preview.json" .data.manifest "$APR_TRIM_CAPTURE/run"
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 2 ]]
+    trim_assert_sources_unchanged
+}
+
+@test "auto trim: aliases can remain untouched but cannot acquire conflicting transformed role content" {
+    trim_document README.md 50000 r
+    ln README.md docs/shared-spec.md
+    cat > .apr/workflows/shared.yaml <<'EOF'
+readme: README.md
+spec: docs/shared-spec.md
+model: "5.2 Thinking"
+thinking_time: heavy
+output_dir: .apr/rounds/shared
+template: |
+  Review the selected source material.
+EOF
+    export APR_SIZE_POLICY=auto-trim
+    capture_streams env APR_MAX_BUNDLE_BYTES=200000 bash "$APR_SCRIPT" robot render 1 -w shared --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and all(.data.manifest.files[];.trim==null)' <<< "$CAPTURED_STDOUT"
+    capture_streams env APR_MAX_BUNDLE_BYTES=24000 bash "$APR_SCRIPT" robot run 1 -w shared --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    [[ README.md -ef docs/shared-spec.md && $(trim_bytes README.md) -eq 50000 ]]
+    [[ ! -e "$APR_TRIM_CAPTURE/invocations" && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+}

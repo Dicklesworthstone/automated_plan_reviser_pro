@@ -1138,12 +1138,13 @@ every provider or operating system. Raising the bundle limit leaves the
 independent `-p` limit in effect.
 
 Set either environment variable to a positive decimal byte count of at most
-nine digits to change its limit. Oversized runs fail locally with an actionable
-finding before any Oracle probe or review starts. Shorten selected documents,
-omit optional implementation context, or use `EXCERPT` for large directive
-inclusions. APR does not silently trim content. The existing explicit
-`--no-lint` policy bypass skips both budgets and records that choice; queue
-workers always enforce them.
+nine digits to change its limit. The default `APR_SIZE_POLICY=strict` refuses
+oversized runs locally with an actionable finding before any Oracle probe or
+review starts. Shorten selected documents, omit optional implementation
+context, use `EXCERPT` for large directive inclusions, or choose one of the
+explicit policies below. The existing `--no-lint` bypass skips both budgets
+and records that choice; it requires the default strict size policy. Queue
+workers always run local validation under their selected size policy.
 
 Lint's `resolved` object and robot render's `data` object report `prompt_bytes`,
 `max_prompt_bytes`, and `bundle_budget`. The latter contains `prompt_bytes`,
@@ -1156,6 +1157,73 @@ observation under `validation.bundle_budget` for accepted and refused runs;
 explicitly bypassed validation records `null`. Retained copies and prompt hashes
 are checked against the accepted observation before a producer can start, so
 files growing after validation cannot silently substitute a larger bundle.
+
+**Oversized review policy.** Set `APR_SIZE_POLICY` explicitly when you want
+another response to an oversized review:
+
+| Policy | Behavior |
+|--------|----------|
+| `strict` (default) | Refuse a prompt or complete bundle above its configured limit. Preserve every source byte. |
+| `warn-only` | Report the same budget findings as warnings and preserve every source byte. `--fail-on-warn` still promotes those warnings to errors. |
+| `auto-trim` | Reduce selected document prefixes deterministically until both limits fit, or refuse if the preserved content cannot fit. |
+
+```bash
+# Inspect the exact prompt and transformation decisions without Oracle.
+APR_SIZE_POLICY=auto-trim apr robot render 1 --compact
+
+# Execute with the same explicit policy and independent byte limits.
+APR_SIZE_POLICY=auto-trim apr run 1 --wait
+APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=180000 apr queue run --until-empty
+
+# Inspect an oversized bundle while retaining all its content.
+APR_SIZE_POLICY=warn-only apr lint 1 --json
+```
+
+Auto-trim reduces the selected implementation document first, then the
+specification, and README last. It preserves the longest UTF-8 prefix that
+fits at the selected step, backing off an incomplete final character. Each
+reduced document includes an explicit marker such as:
+
+```text
+--- TRUNCATED: "SPECIFICATION.md" (kept first 24000 bytes of 180233) ---
+```
+
+The marker's bytes, any repeated inclusions, and the framing reserve count
+toward the budget. The manifest and review instructions are never shortened.
+Original project files remain unchanged: execution sends independent private
+copies. Human `--dry-run`, `--render`, and `--render --copy` under auto-trim
+retain the exact preview files, prompt, manifest, and size plan in a private
+`.apr/previews/review.*/` directory and use those copies for Oracle rendering.
+
+`FILE`, `SHA`, and `SIZE` directives referring to a selected, reduced document
+use its transformed bytes, including when an in-project symlink or alternate
+relative spelling identifies the same file. An explicit `EXCERPT path N`
+continues to mean the first `N` bytes of the **original** file; auto-trim does
+not change that authored cap. Other included files and the instruction text
+remain intact. If these fixed contributions prevent the request from fitting,
+APR refuses before provider discovery and asks you to shorten them or change
+the limits. When trimming is necessary, APR also refuses a single physical
+source assigned to multiple document roles, because the trimming priority
+would be ambiguous; ordinary reviews that already fit retain that support.
+
+Lint and robot render expose `size_policy` alongside the exact byte budgets.
+It records the mode, both limits, the original source manifest, and each
+selected file's original and sent hashes and byte counts, retained prefix
+length, and marker size. Reduced manifest rows carry the same original
+observation in `trim`; their ordinary `bytes` and `sha256` describe the sent
+copy. Run ledgers, replay, and execution analytics retain this policy. An ACK
+requests the sent hashes, and replay verifies the retained sent bytes without
+reading today's source files. Full original hashes also bind discarded tails:
+a source change during capture refuses the run. For records with a retained
+size policy, `--resume` requires the same source observations, policy, and
+limits even when the retained prefix would be unchanged. The metadata
+preserves the original digest; replay does not reconstruct discarded source
+content.
+
+Both `warn-only` and `auto-trim` require local validation and cannot be combined
+with `--no-lint`. Neither policy changes provider limits or guarantees that a
+browser will accept a bundle; `warn-only` can still encounter an operating
+system argument limit or provider rejection.
 
 Expansion is a single pass over authored template text. Included contents are
 never interpreted as more directives. An unknown or malformed directive, a

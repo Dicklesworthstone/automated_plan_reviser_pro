@@ -195,8 +195,14 @@ EOF
     bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry > "$TEST_DIR/first.stdout" 2> "$TEST_DIR/first.stderr"
     local first_id; first_id=$(jq -r .run_id .apr/rounds/default/round_1.meta.json)
     cp .apr/rounds/default/round_1.md "$TEST_DIR/first-answer"
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/first-ledger"
     printf 'Useful incremental later source bytes.\n' >> docs/spec/source.md
-    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry > "$TEST_DIR/second.stdout" 2> "$TEST_DIR/second.stderr"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    cmp "$TEST_DIR/first-answer" .apr/rounds/default/round_1.md
+    cmp "$TEST_DIR/first-ledger" .apr/rounds/default/round_1.meta.json
+    [[ $(cat "$APR_REPLAY_CAPTURE/count") -eq 1 ]]
+    bash "$APR_SCRIPT" run 1 --force --wait --no-preflight --no-retry > "$TEST_DIR/second.stdout" 2> "$TEST_DIR/second.stderr"
     cmp "$TEST_DIR/first-answer" .apr/rounds/default/round_1.md
     capture_streams bash "$APR_SCRIPT" replay ".apr/runs/default/$first_id/terminal.meta.json" --include-bytes --json
     [[ "$CAPTURED_STATUS" -eq 0 ]]
