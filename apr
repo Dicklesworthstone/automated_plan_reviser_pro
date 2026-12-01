@@ -4202,6 +4202,7 @@ queue_validate_events() {
             (.event_id|type=="string" and length>0) and
             (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
                 ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
+                ((has("request_sha256")|not) or (.request_sha256|type=="string" and test("^[a-f0-9]{64}\\z"))) and
                 ((has("deferred_policy")|not) or (.deferred_policy |
                     (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
                     (.mode|IN("strict","warn-only","auto-trim")) and
@@ -4344,7 +4345,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy}
+        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_sha256}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -4412,12 +4413,50 @@ queue_defer_refused_run() {
 queue_enqueue_accepted_run() {
     local id="entry-$APR_LEDGER_RUN_ID" payload
     payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
-        --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" '
-        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),
+        --arg hash "$deferred_hash" --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" '
+        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),request_sha256:$hash,
             deferred_policy:{verify_composer:($verify=="1"),require_ack:($ack=="1"),mode,max_prompt_bytes,max_bundle_bytes}}
     ' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
     queue_mutate "$APR_RUN_WORKFLOW" enqueue "$id" "$payload" >/dev/null || return $?
     APR_DEFERRED_QUEUE_ENTRY="$id"
+}
+
+# Hash the accepted local plan before Oracle can select an individual pool
+# host. Credentials never participate in the identity or the queue event.
+queue_deferred_hash() {
+    local pool
+    pool=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
+    jq -ceS --argjson pool "$pool" --arg host "${ORACLE_REMOTE_HOST:-}" \
+        --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" \
+        --arg ack "${APR_REQUIRE_ACK:-0}" --arg redact "${APR_REDACT:-0}" '
+        select(.valid) | {v:1,resolved,policy_overrides,pool:$pool,host:$host,strict:($strict=="1"),
+            verify:($verify=="1"),ack:($ack=="1"),redact:($redact=="1")}' <<< "$1" | document_sha256_stdin
+}
+
+# Exit 1 allows normal admission. Every other result has emitted the final
+# robot response and must leave the original ledger and queue untouched.
+robot_reuse_deferred() {
+    local workflow="$1" round="$2" hash="$3" request
+    if ! request=$(queue_status_data "$workflow" | jq -ce --argjson round "$round" --arg hash "$hash" '
+        if (.warnings|length)>0 then error("incomplete queue") else . end |
+        [.entries[] | select(.round==$round and (.entry_id|startswith("entry-round_")) and
+            ((.status|IN("queued","running")) or (.status=="canceled" and .started_at!=null and .execution_status==null)))] as $open |
+        if ($open|length)==0 then {} else $open[0] |
+            (.entry_id|ltrimstr("entry-")) as $origin |
+            {workflow,round,status,include_impl,queue_entry_id:.entry_id,run_id:(.run_id // $origin),
+             attach_target:("run:"+.workflow+":"+(.run_id // $origin)),policy:"enqueue",
+             kind:(if ($open|length)==1 and .request_sha256==$hash and .status!="canceled" then "existing_deferred_request"
+                   else "deferred_request_conflict" end)}
+        end'); then
+        robot_fail config_error '{"kind":"queue_history"}' "Inspect the workflow queue before retrying admission"
+        return $?
+    fi
+    [[ "$request" != '{}' ]] || return 1
+    if jq -e '.kind=="deferred_request_conflict"' <<< "$request" >/dev/null; then
+        robot_fail busy "$request" "A pending handoff already owns this round; inspect or cancel the existing queue entry"
+    else
+        robot_json true ok "$(jq -c '.+{reused:true,busy:true}' <<< "$request")" "Inspect the existing request with apr robot queue status"
+    fi
 }
 
 robot_queue_receipt() {
@@ -11513,6 +11552,15 @@ robot_run() (
     output_file=$(round_output_path "$output_dir" "$round_num")
 
     local guard_data guard_result=0 guard_code=validation_failed guard_hint
+    local deferred_hash='' deferred_result=0
+    if [[ "$busy_policy" == enqueue ]]; then
+        if ! deferred_hash=$(queue_deferred_hash "$local_validation"); then
+            robot_fail config_error '{"kind":"deferred_request_identity"}' "Check the configured Oracle route and request inputs"
+            return $?
+        fi
+        robot_reuse_deferred "$workflow" "$round_num" "$deferred_hash" || deferred_result=$?
+        if [[ "$deferred_result" -ne 1 ]]; then APR_RUN_ACTIVE=false; return "$deferred_result"; fi
+    fi
     guard_data=$(apr_run_guard_data "$workflow" "$round_num" "$output_file" "$local_validation" "$resume" "$force") || guard_result=$?
     if [[ "$guard_result" -ne 0 ]]; then
         # Queue execution still needs its own failed terminal record for
@@ -11571,6 +11619,13 @@ robot_run() (
         return $?
     fi
 
+    # A concurrent direct run may have handed off and released ownership
+    # during provider discovery. Recheck before allocating a new ledger.
+    if [[ "$busy_policy" == enqueue ]]; then
+        deferred_result=0
+        robot_reuse_deferred "$workflow" "$round_num" "$deferred_hash" || deferred_result=$?
+        if [[ "$deferred_result" -ne 1 ]]; then APR_RUN_ACTIVE=false; return "$deferred_result"; fi
+    fi
     # Repeat the occupied-path guard under round ownership: another completed
     # run may have published between the first check and lock acquisition.
     if [[ ( -e "$output_file" || -L "$output_file" ) && "$force" != true ]]; then

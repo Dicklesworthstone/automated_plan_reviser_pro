@@ -722,6 +722,108 @@ interrupt_queue_after_claim() {
     jq -e --arg id "$id" '.data.counts.done==1 and (.data.entries|length)==1 and .data.entries[0].entry_id==$id and .data.entries[0].include_impl' <<< "$CAPTURED_STDOUT"
 }
 
+@test "busy handoff: lost receipts reuse the same pending request after capacity returns" {
+    queue_test_producer always_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local id origin before="$TEST_DIR/initial-ledger"
+    id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    origin=$(jq -er .data.run_id <<< "$CAPTURED_STDOUT")
+    cp .apr/rounds/default/round_1.meta.json "$before"
+    export APR_QUEUE_MODE=success
+    local caller jobs=()
+    for caller in 1 2 3; do
+        bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact > "$TEST_DIR/repeated-$caller" 2> "$TEST_DIR/repeated-$caller.err" &
+        jobs+=($!)
+    done
+    for caller in "${jobs[@]}"; do wait "$caller"; done
+    for caller in 1 2 3; do
+        jq -e --arg id "$id" --arg origin "$origin" '.ok and .data.status=="queued" and .data.reused and
+            .data.queue_entry_id==$id and .data.run_id==$origin' "$TEST_DIR/repeated-$caller"
+    done
+    cmp "$before" .apr/rounds/default/round_1.meta.json
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 && $(wc -l < .apr/queue/default.events.jsonl) -eq 1 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e '.data.status=="completed"' <<< "$CAPTURED_STDOUT"
+}
+
+@test "busy handoff: policy or input drift holds the original request until cancellation" {
+    queue_test_producer always_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local id; id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    export APR_QUEUE_MODE=success APR_REQUIRE_ACK=1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e --arg id "$id" '.data.kind=="deferred_request_conflict" and .data.queue_entry_id==$id' <<< "$CAPTURED_STDOUT"
+    unset APR_REQUIRE_ACK
+    printf 'A newly edited requirement.\n' >> SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e --arg id "$id" '.data.kind=="deferred_request_conflict" and .data.queue_entry_id==$id' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot queue cancel "$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+}
+
+@test "busy handoff: a concurrent handoff during provider discovery wins final admission" {
+    queue_test_producer always_busy
+    local bin
+    bin=$(dirname "$(command -v oracle)")
+    cp "$bin/oracle" "$bin/oracle-actual"
+    cat > "$bin/oracle" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" --render "* && -n "${APR_TEST_DISCOVERY_BARRIER:-}" ]]; then
+    touch "$APR_TEST_DISCOVERY_BARRIER"
+    for ((i=0;i<500;i++)); do [[ ! -f "$APR_TEST_DISCOVERY_BARRIER.resume" ]] || break; sleep 0.03; done
+fi
+exec "${0%/*}/oracle-actual" "$@"
+EOF
+    chmod +x "$bin/oracle"
+    local barrier="$TEST_DIR/discovery" first id
+    APR_TEST_DISCOVERY_BARRIER="$barrier" bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact \
+        > "$TEST_DIR/first.json" 2> "$TEST_DIR/first.err" &
+    first=$!
+    for ((i=0;i<400;i++)); do [[ ! -f "$barrier" ]] || break; sleep 0.03; done
+    [[ -f "$barrier" ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    touch "$barrier.resume"
+    wait "$first"
+    jq -e --arg id "$id" '.data.reused and .data.queue_entry_id==$id' "$TEST_DIR/first.json"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 && $(wc -l < .apr/queue/default.events.jsonl) -eq 1 ]]
+}
+
+@test "busy handoff: a replacement caller sees the bound FIFO worker and an unsettled cancellation" {
+    queue_test_producer always_busy
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local id run_id worker
+    id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
+    export APR_QUEUE_MODE=slow APR_QUEUE_RELEASE_FILE="$TEST_DIR/resume-worker"
+    bash "$APR_SCRIPT" robot queue run --once --compact > "$TEST_DIR/drain.json" 2> "$TEST_DIR/drain.err" &
+    worker=$!
+    for ((i=0;i<500;i++)); do [[ $(cat "$APR_QUEUE_COUNT") == 2 ]] && break; sleep 0.03; done
+    run_id=$(jq -er '.run_id' .apr/rounds/default/round_1.meta.json)
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$id" --arg run "$run_id" '.data.status=="running" and .data.queue_entry_id==$id and
+        .data.run_id==$run and .data.attach_target==("run:default:"+$run)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot queue cancel "$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e --arg id "$id" '.data.kind=="deferred_request_conflict" and .data.queue_entry_id==$id' <<< "$CAPTURED_STDOUT"
+    touch "$APR_QUEUE_RELEASE_FILE"
+    wait "$worker"
+    [[ $(cat "$APR_QUEUE_COUNT") == 2 ]]
+}
+
 @test "busy handoff: the drain preserves verification ACK and size policies across different process environments" {
     queue_test_producer always_busy
     export APR_QUEUE_VERIFY_LOG="$TEST_DIR/composer-flags"

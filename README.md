@@ -1097,6 +1097,15 @@ The original attempt retains its busy outcome and `deferred_queue_entry_id`
 identifies its queued successor. Use `apr robot queue status` to inspect it
 and `apr robot queue run` to drain it.
 
+If a handoff receipt is lost, repeat `apr robot run N --enqueue-if-busy`.
+For a matching queued or running handoff, APR returns the existing queue ID
+with `data.reused=true`. It checks the resolved documents, prompt, execution
+policy, and configured route locally. A changed request, an older handoff
+without a recorded fingerprint, or multiple pending handoffs for that round
+returns `busy` with `data.kind="deferred_request_conflict"`. Inspect the queue
+before canceling or draining it. A settled cancellation or failure allows a
+fresh submission. Use `--resume` to verify and reuse a completed answer.
+
 Deferred entries retain the workflow, round, requested implementation flag,
 ACK setting, size policy and both byte limits. An enabled strict lint or
 composer verification check stays enabled on drain. The runner validates
