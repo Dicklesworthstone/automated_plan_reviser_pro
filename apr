@@ -4610,8 +4610,11 @@ apr_completed_run_data() {
     hash=$(document_sha256_stdin < "$CONFIG_DIR/workflows/$workflow.yaml") || return "$EXIT_CONFIG_ERROR"
     remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
     pool=$(oracle_remote_pool_hosts) || return 1
-    jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" \
+    jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" --arg verify "${APR_VERIFY_COMPOSER:-0}" \
         --arg config "$hash" --arg remote "$remote" --argjson pool "$pool" --argjson metadata "$metadata" '
+        ($verify!="1" or (.trust.composer_preview.status=="matched" and
+            (.trust.composer_preview.composer_bytes|type=="number") and
+            .trust.composer_preview.composer_bytes<=$current.bundle_budget.max_bytes)) and
         .inputs.manifest==$current.manifest and .inputs.prompt_hash==$current.prompt_hash and
         (if .inputs.size_policy==null then ($current.size_policy.mode // "strict")=="strict"
          else .inputs.size_policy==$current.size_policy end) and
@@ -5287,6 +5290,97 @@ apr_replay_observe_file() {
         $row+{snapshot_path:$path}+(if has("base64") then {base64:.base64} else {} end)' || return "$EXIT_CONFIG_ERROR"
 }
 
+# Compare Oracle's local, numbered (or unnumbered) Markdown sections with
+# the retained documents in argument order. Consume a complete expected
+# body before reading the next heading: headings inside source files are data.
+apr_compare_composer() {
+    local prompt_file="$1" limit="$2" spec impl=/dev/null
+    local -a paths=()
+    local i path
+    for ((i=1; i<${#APR_REPLAY_FILE_ARGS[@]}; i+=2)); do
+        path="${APR_REPLAY_FILE_ARGS[i]}"
+        # jq and Oracle both replace invalid UTF-8 during text decoding.
+        # A lossy source cannot establish equivalence to the retained bytes.
+        cmp -s "$path" <(jq -Rsj . < "$path") || {
+            printf '%s\n' '{"status":"unverifiable","reason":"source_encoding"}'; return
+        }
+        paths+=("$path")
+    done
+    spec="${paths[${#paths[@]}-1]}"
+    [[ "${#paths[@]}" != 3 ]] || impl="${paths[1]}"
+    jq -cse --rawfile instructions "$prompt_file" --rawfile readme "${paths[0]}" --rawfile spec "$spec" --rawfile impl "$impl" \
+        --arg readme_path "${paths[0]}" --arg spec_path "$spec" --arg impl_path "$impl" --argjson limit "$limit" '
+        def strip_end: sub("[\\s\uFEFF]+\\z";"");
+        def section($file):
+          ($file.body|strip_end) as $body |
+          ($body|if .=="" then [] else split("\n") end) as $lines |
+          ($lines|length) as $n |
+          (if $n==0 then "Lines: 0" else "Lines: 1-\($n)" end) as $range |
+          (.rest[1]==$range) as $numbered |
+          (if $numbered then 2 else 1 end) as $idx |
+          (.rest[$idx] // "") as $open |
+          (($open|match("^`{3,}")|.string) // "") as $fence |
+          (if $numbered then
+             [range(0;$n) as $i | (($i+1)|tostring) as $s |
+               (" " * (($n|tostring|length)-($s|length)))+$s+" | "+$lines[$i]]
+           else $lines end | if length==0 then [""] else . end) as $rendered |
+          ($idx+1+($rendered|length)) as $end |
+          if .rest[0] != ("### File: "+$file.path) or
+             ($open|test("^`{3,}[A-Za-z0-9_+-]*$")|not) or ($body|contains($fence)) or
+             .rest[$idx+1:$end]!=$rendered or .rest[$end]!=$fence then
+             .status="mismatch" | .reason="file_section" | .role=$file.role
+          else .rest=.rest[$end+1:] end;
+        if length!=1 or (.[0]|type)!="object" or (.[0].composerText|type)!="string" or
+          .[0].engine!="browser" or (.[0].inlineFileCount|type)!="number" or (.[0].attachments|type)!="array" then
+          {status:"unverifiable",reason:"preview_format"}
+        else .[0] as $p |
+          ([{role:"readme",path:$readme_path,body:$readme}] +
+            (if $impl_path=="/dev/null" then [] else [{role:"implementation",path:$impl_path,body:$impl}] end) +
+            [{role:"spec",path:$spec_path,body:$spec}]) as $files |
+          ($instructions | strip_end | sub("^[\\s\uFEFF]+";"") | .+"\n\n") as $prefix |
+          ($p.composerText|utf8bytelength) as $bytes |
+          (if $p.attachments!=[] or $p.bundled!=null or $p.inlineFileCount!=($files|length) then
+             {status:"mismatch",reason:"file_selection"}
+           elif ($p.composerText|startswith($prefix)|not) then {status:"mismatch",reason:"instructions"}
+           else reduce $files[] as $file (
+             {status:"matched",rest:($p.composerText|ltrimstr($prefix)|split("\n"))};
+             if .status=="matched" then section($file) |
+               if .rest[0]=="" then .rest=.rest[1:] else . end
+             else . end) |
+             if .status=="matched" and .rest!=[] then .status="mismatch" | .reason="extra_content" else . end |
+             del(.rest)
+           end) + {composer_bytes:$bytes,inline_file_count:$p.inlineFileCount,max_bundle_bytes:$limit} |
+           if .status=="matched" and $bytes>$limit then .status="mismatch" | .reason="composer_budget" else . end
+        end'
+}
+
+apr_verify_composer() {
+    local prompt="$1" model="$2" limit="${APR_MAX_BUNDLE_BYTES-200000}" preview='' help='' candidate
+    [[ "$limit" =~ ^[0-9]{1,9}$ ]] && ((10#$limit>0)) || return "$EXIT_CONFIG_ERROR"
+    limit=$((10#$limit))
+    APR_COMPOSER_REPORT='{"status":"unverifiable","reason":"preview_unavailable"}'
+    help=$("${ORACLE_CMD[@]}" --help 2>/dev/null) || help=''
+    if [[ "$help" == *'--dry-run'* ]]; then
+        # Keep the preview body off disk, stderr, and exec arguments to jq.
+        if preview=$(NO_COLOR=1 FORCE_COLOR=0 "${ORACLE_CMD[@]}" --dry-run json --engine browser -m "$model" \
+            --browser-attachments never "${APR_REPLAY_FILE_ARGS[@]}" -p "$prompt" 2>/dev/null |
+            awk '/^Preview JSON\r?$/ {found=1; next} found { print }'); then
+            APR_COMPOSER_REPORT=$(printf '%s' "$preview" | apr_compare_composer "$APR_LEDGER_DIR/inputs/prompt.txt" "$limit" 2>/dev/null) ||
+                APR_COMPOSER_REPORT='{"status":"unverifiable","reason":"preview_format"}'
+        fi
+    fi
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-composer.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson report "$APR_COMPOSER_REPORT" '.trust.composer_preview=$report' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+    if ! jq -e '.status=="matched"' <<< "$APR_COMPOSER_REPORT" >/dev/null; then
+        print_error "Oracle composer verification failed before submission: $(jq -r '.reason + (if .role then " ("+.role+")" else "" end)' <<< "$APR_COMPOSER_REPORT")"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+}
+
+APR_COMPOSER_REPORT=null
+
 apr_capture_replay_bundle() {
     local config="$1" manifest="$2" prompt="$3" expected="$4" root="$APR_LEDGER_DIR/inputs"
     local captured field value resolved='{}' role source copy_source basename target row metadata documents='[]' prompt_metadata config_metadata bundle candidate
@@ -5384,6 +5478,9 @@ apr_capture_replay_bundle() {
     jq -c --argjson bundle "$APR_REPLAY_BUNDLE" '.replay=$bundle' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || return $?
     APR_LEDGER_RECORD="$candidate"
+    if [[ "${APR_VERIFY_COMPOSER:-0}" == 1 ]]; then
+        apr_verify_composer "$prompt" "$(jq -r .model <<< "$resolved")" || return $?
+    fi
 }
 
 apr_replay_data() {
@@ -8791,6 +8888,7 @@ apr_run_status_data() {
          current:$current,record_path:$source,attach_target:$reference,started_at,finished_at,duration_ms,
          owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,remote_liveness:"unknown",
          queue_entry_id:(.queue_entry_id // null),deferred_queue_entry_id:(.deferred_queue_entry_id // null),input_status:.inputs.status,
+         composer_preview:(.trust.composer_preview // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
     ' <<< "$record" || return "$EXIT_CONFIG_ERROR"
@@ -11342,7 +11440,12 @@ robot_run() (
     apr_capture_replay_bundle "$config_path" "$manifest" "$prompt" "$replay_expected" || replay_result=$?
     if [[ "$replay_result" -ne 0 ]]; then
         APR_RUN_ERROR_CODE=attachment_mismatch
-        robot_fail attachment_mismatch '{"kind":"input_capture"}' "Accepted inputs changed or could not be retained; inspect the private attempt before retrying"
+        if [[ "$APR_COMPOSER_REPORT" != null ]]; then
+            robot_fail attachment_mismatch "$(jq -nc --argjson report "$APR_COMPOSER_REPORT" '{kind:"composer_preview",composer_preview:$report}')" \
+                "Inspect the local browser preview, selected sources, Oracle version and bundle limit"
+        else
+            robot_fail attachment_mismatch '{"kind":"input_capture"}' "Accepted inputs changed or could not be retained; inspect the private attempt before retrying"
+        fi
         return $?
     fi
     local remote_result=0

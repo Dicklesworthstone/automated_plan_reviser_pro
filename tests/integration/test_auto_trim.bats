@@ -8,6 +8,7 @@ setup() {
     cd "$TEST_PROJECT" || return
     setup_test_workflow default
     mkdir -p docs "$TEST_DIR/bin" "$TEST_DIR/capture" "$TEST_DIR/originals"
+    unset APR_VERIFY_COMPOSER APR_TEST_PREVIEW
     unset APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK APR_NO_LINT
     unset APR_TRIM_MUTATE_FILE APR_TRIM_BLOCK ORACLE_REMOTE_POOL ORACLE_REMOTE_HOST ORACLE_REMOTE_TOKEN
     export APR_TRIM_CAPTURE="$TEST_DIR/capture" APR_NO_NPX=1
@@ -19,14 +20,15 @@ printf '%s\n' "${1:-}" >> "$APR_TRIM_CAPTURE/invocations"
 [[ "${APR_TRIM_BLOCK:-0}" != 1 ]] || exit 99
 case "${1:-}" in
     --version) printf 'oracle 1.0.0\n'; exit 0 ;;
-    --help) printf '%s\n' '--notify --browser-attachments --write-output'; exit 0 ;;
+    --help) printf '%s\n' '--dry-run [mode] --notify --browser-attachments --write-output'; exit 0 ;;
     status) exit 0 ;;
     session) exit 19 ;;
 esac
-render=false copy=false prompt='' output_path=''
+preview=false render=false copy=false prompt='' output_path=''
 files=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --dry-run) [[ "$2" == json ]]; preview=true; shift ;;
         --render) render=true ;;
         --copy) copy=true ;;
         -p) prompt="$2"; shift ;;
@@ -35,6 +37,27 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+if [[ "$preview" == true ]]; then
+    printf 'preview\n' >> "$APR_TRIM_CAPTURE/previews"
+    printf '[preview] local render\n\nPreview JSON\n'
+    if [[ "${APR_TEST_PREVIEW:-}" == malformed ]]; then echo '{"broken":'; exit 0; fi
+    {
+        printf '%s\n' "$(printf '%s' "$prompt" | jq -jRs 'sub("\\s+\\z";"")')"
+        for path in "${files[@]}"; do
+            printf '\n### File: %s\n' "$path"
+            # Input fixtures have nonempty final lines and a final LF.
+            awk '{lines[NR]=$0} END {
+                print "Lines: 1-" NR; print "````md"
+                for(i=1;i<=NR;i++) printf "%*d | %s\n",length(NR),i,lines[i]
+                print "````"
+            }' "$path"
+        done
+    } | jq -Rs --argjson count "${#files[@]}" --arg change "${APR_TEST_PREVIEW:-}" '
+        {engine:"browser",attachments:[],inlineFileCount:$count,
+         composerText:(rtrimstr("\n") | if $change=="changed" then sub("bound payload";"other payload") else . end)}
+    '
+    exit 0
+fi
 if [[ "$render" == true && ${#files[@]} -eq 0 ]]; then
     # A real capability probe occurs after lint and before retained capture.
     # Change only a discarded final byte, preserving the source byte count.
@@ -82,6 +105,60 @@ EOF
 }
 
 teardown() { teardown_test_environment; }
+
+@test "composer verification: checks numbered source sections and reuses verified evidence offline" {
+    export APR_VERIFY_COMPOSER=1
+    trim_template <<< 'Review the attached sources.'
+    printf 'Résumé of the bound payload.\n### File: internal example\n```md\nExample code.\n```\n' > README.md
+    printf 'Specification line %s.\n' {1..15} > SPECIFICATION.md
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    local record=.apr/rounds/default/round_1.meta.json id
+    jq -e '.trust.composer_preview | .status=="matched" and .inline_file_count==2 and .composer_bytes>0' "$record"
+    id=$(jq -r .run_id "$record")
+    bash "$APR_SCRIPT" robot run-status "run:default:$id" --compact |
+        jq -e '.data.composer_preview.status=="matched"'
+    export APR_TRIM_BLOCK=1
+    bash "$APR_SCRIPT" robot run 1 --resume --compact | jq -e '.data.reused'
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 && $(wc -l < "$APR_TRIM_CAPTURE/previews") -eq 1 ]]
+}
+
+@test "composer verification: changed content and unreadable preview refuse a producer with structured evidence" {
+    export APR_VERIFY_COMPOSER=1
+    trim_template <<< 'Review the attached sources.'
+    printf 'Résumé of the bound payload.\n' > README.md
+    printf 'Useful specification.\n' > SPECIFICATION.md
+    local mode round=1
+    for mode in changed malformed; do
+        export APR_TEST_PREVIEW="$mode"
+        capture_streams bash "$APR_SCRIPT" robot run "$round" --compact
+        [[ "$CAPTURED_STATUS" == 4 && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+        jq -e --arg mode "$mode" '.code=="attachment_mismatch" and
+            (.data.composer_preview | if $mode=="changed" then .reason=="file_section" and .role=="readme" else .status=="unverifiable" end)' <<< "$CAPTURED_STDOUT"
+        jq -e '.execution.attempts_count==0 and .state=="failed" and .trust.composer_preview.status!="matched"' ".apr/rounds/default/round_$round.meta.json"
+        round=$((round+1))
+    done
+}
+
+@test "composer verification: measured UTF-8 payload enforces the budget before browser launch" {
+    export APR_VERIFY_COMPOSER=1 APR_MAX_BUNDLE_BYTES=30000
+    trim_template <<< 'Review the selected sources.'
+    printf 'x\n%.0s' {1..7000} > SPECIFICATION.md
+    printf 'Useful README.\n' > README.md
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" == 4 && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+    jq -e '.data.composer_preview | .reason=="composer_budget" and .composer_bytes>30000' <<< "$CAPTURED_STDOUT"
+}
+
+@test "composer verification: an ordinary completed round cannot satisfy a verified resume" {
+    trim_template <<< 'Review the attached sources.'
+    printf 'Complete project README.\n' > README.md
+    printf 'Complete project specification.\n' > SPECIFICATION.md
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    export APR_VERIFY_COMPOSER=1 APR_TRIM_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 && ! -e "$APR_TRIM_CAPTURE/previews" ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+}
 
 trim_document() {
     head -c "$2" /dev/zero | LC_ALL=C tr '\000' "$3" > "$1"

@@ -1810,6 +1810,17 @@ only. Template variants and final generated prompts are checked. JSON-quoted
 manifest filenames escape marker characters without altering actual names;
 authored lines resembling metadata are still checked.
 
+Set `APR_VERIFY_COMPOSER=1` to check the material Oracle prepares for a browser
+review. APR asks Oracle for its local `--dry-run json` preview after retaining
+the selected inputs. It checks the instructions, document order, section paths
+and text (including Oracle's line-number formatting) and measures the composed
+UTF-8 bytes against `APR_MAX_BUNDLE_BYTES`. This catches omissions and the size
+overhead of many short lines before submitting a review. Verification requires
+UTF-8 documents and an Oracle version that emits the browser preview JSON.
+Unrecognized formats and mismatches stop the run. A verified run can be reused
+offline with `--resume`. The ledger and `robot run-status` retain the local
+preview outcome. Browser delivery remains a separate step.
+
 Lint scans the assembled prompt and selected outgoing documents for common
 credential formats, including private-key headers, AWS access key IDs, API and
 GitHub tokens, Slack tokens, and bearer authorization headers. Each warning
