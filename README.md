@@ -1723,7 +1723,8 @@ contents. Historical generations use their own private terminal records,
 never a newer round's answer. Conflicting or unsafe records fail closed.
 Input custody can be independently reverified using `apr replay`.
 
-To collect the answer from the same run, use the launch response's exact
+To collect the answer from the same run, use the launch response’s
+`result_target`. An ordinary launch also returns that run reference in
 `attach_target`. This also works after a forced rerun has replaced the current
 generation for that round.
 
@@ -1738,6 +1739,27 @@ byte count. For non-UTF-8 data it uses `content_base64`. The default is a
 single check. `--wait` follows the run and `--timeout SECONDS` sets a limit on
 waiting. A timeout returns `busy` and leaves the review running. A failed or
 canceled review returns its recorded failure code.
+
+A detached run can encounter a busy provider after returning a run reference.
+Its `run-status` and `result` responses then include `deferred_result_target`
+once APR verifies the corresponding queue entry. The original reference still
+reports the admission attempt. Pass `deferred_result_target` to `apr result`
+to follow the queued request.
+
+A deferred admission or manual queue addition returns a `result_target` such
+as `queue:default:entry-...`. Pass it to `apr result` or `apr robot result`.
+The target stays valid when another caller drains the queue, when the request
+reuses an earlier paid review, and after a forced rerun of the same round.
+
+```bash
+target=$(apr robot queue add 5 --compact | jq -r .data.result_target)
+apr result "$target" --wait > review.md
+```
+
+Result collection reads the queue history. A separate `apr queue run` drains
+the queue. The timeout covers the entire wait. Cancellation returns `canceled`
+(exit 1), and a failed entry returns its recorded failure code. A successful
+result includes the request’s queue entry ID and the exact paid run ID.
 
 #### Stream a review's progress
 

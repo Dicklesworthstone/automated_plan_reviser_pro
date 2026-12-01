@@ -727,9 +727,13 @@ interrupt_queue_after_claim() {
     queue_test_producer always_busy
     capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
     [[ "$CAPTURED_STATUS" -eq 0 ]]
-    local id origin before="$TEST_DIR/initial-ledger"
+    local id origin target before="$TEST_DIR/initial-ledger"
     id=$(jq -er .data.queue_entry_id <<< "$CAPTURED_STDOUT")
     origin=$(jq -er .data.run_id <<< "$CAPTURED_STDOUT")
+    target=$(jq -er --arg id "$id" '.data.result_target | select(.=="queue:default:"+$id)' <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e '.code=="busy" and .data.status=="queued" and .data.run_id==null and .data.terminal==false' <<< "$CAPTURED_STDOUT"
     cp .apr/rounds/default/round_1.meta.json "$before"
     export APR_QUEUE_MODE=success
     local caller jobs=()
@@ -740,12 +744,14 @@ interrupt_queue_after_claim() {
     for caller in "${jobs[@]}"; do wait "$caller"; done
     for caller in 1 2 3; do
         jq -e --arg id "$id" --arg origin "$origin" '.ok and .data.status=="queued" and .data.reused and
-            .data.queue_entry_id==$id and .data.run_id==$origin' "$TEST_DIR/repeated-$caller"
+            .data.queue_entry_id==$id and .data.run_id==$origin and .data.result_target==("queue:default:"+$id)' "$TEST_DIR/repeated-$caller"
     done
     cmp "$before" .apr/rounds/default/round_1.meta.json
     [[ $(cat "$APR_QUEUE_COUNT") == 1 && $(wc -l < .apr/queue/default.events.jsonl) -eq 1 ]]
     capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    bash "$APR_SCRIPT" robot result "$target" --compact | jq -e --arg origin "$origin" --arg id "$id" '
+        .ok and .data.output_verified and .data.queue_entry_id==$id and .data.run_id!=$origin and .data.answer.bytes>0'
     capture_streams bash "$APR_SCRIPT" robot run 1 --resume --enqueue-if-busy --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
     jq -e '.data.status=="completed"' <<< "$CAPTURED_STDOUT"
@@ -935,7 +941,7 @@ EOF
     export APR_QUEUE_RELEASE_FILE="$TEST_DIR/release-busy"
     capture_streams bash "$APR_SCRIPT" robot run 1 --enqueue-if-busy --fail-on-warn --compact
     [[ "$CAPTURED_STATUS" -eq 0 ]]
-    jq -e '.data.status=="running" and .data.busy_policy=="enqueue"' <<< "$CAPTURED_STDOUT"
+    jq -e '.data.status=="running" and .data.busy_policy=="enqueue" and .data.result_target==.data.attach_target' <<< "$CAPTURED_STDOUT"
     local ref terminal; ref=$(jq -er .data.attach_target <<< "$CAPTURED_STDOUT")
     terminal=$(jq -er .data.run_record_path <<< "$CAPTURED_STDOUT")
     touch "$APR_QUEUE_RELEASE_FILE"
@@ -943,6 +949,14 @@ EOF
     capture_streams bash "$APR_SCRIPT" robot run-status "$ref" --compact
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     jq -e '.data.outcome.code=="busy" and (.data.deferred_queue_entry_id|startswith("entry-"))' <<< "$CAPTURED_STDOUT"
+    local target
+    target=$(jq -er '.data|.deferred_result_target | select(startswith("queue:default:entry-"))' <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" robot result "$ref" --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e --arg ref "$ref" --arg target "$target" '.data.result_target==$ref and .data.status=="failed" and .data.deferred_result_target==$target' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --timeout 0 --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e '.data.status=="queued" and .data.run_id==null' <<< "$CAPTURED_STDOUT"
     printf 'Short spec.\n' > SPECIFICATION.md
     capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
     [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
@@ -1242,4 +1256,74 @@ queue_history_assert_refused() {
     capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
     [[ "$CAPTURED_STATUS" -eq 0 ]]
     queue_history_assert_preserved
+}
+
+@test "queue result: wait follows one manual request, verifies claimless reuse and rejects an unrelated binding" {
+    queue_test_producer
+    local target id reused old_id run_id file reader
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/manual.json"
+    target=$(jq -er '.data | select(.result_target==("queue:"+.workflow+":"+.entry_id)) | .result_target' "$TEST_DIR/manual.json")
+    id=$(jq -r .data.entry_id "$TEST_DIR/manual.json")
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --timeout 0 --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e --arg target "$target" '.code=="busy" and .data.result_target==$target and .data.status=="queued" and .data.terminal==false' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_QUEUE_COUNT" || $(cat "$APR_QUEUE_COUNT") == 0 ]]
+    bash "$APR_SCRIPT" robot result "$target" --timeout 45 --compact > "$TEST_DIR/collected.json" &
+    reader=$!
+    bash "$APR_SCRIPT" robot queue run --once --compact > "$TEST_DIR/drained.json"
+    wait "$reader"
+    jq -e --arg id "$id" --arg target "$target" '.ok and .data.result_target==$target and
+        (.data | .terminal and .output_verified and .queue_entry_id==$id and .run_queue_entry_id==$id and (.reused|not))' "$TEST_DIR/collected.json"
+    run_id=$(jq -er .data.run_id "$TEST_DIR/collected.json")
+    file=$(jq -er .data.outcome.output_path "$TEST_DIR/collected.json")
+    bash "$APR_SCRIPT" result "$target" > "$TEST_DIR/paid-review.md"
+    cmp "$file" "$TEST_DIR/paid-review.md"
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/second.json"
+    reused=$(jq -er .data.result_target "$TEST_DIR/second.json")
+    bash "$APR_SCRIPT" robot queue run --once --compact > "$TEST_DIR/reused.json"
+    bash "$APR_SCRIPT" robot result "$reused" --compact | jq -e --arg run "$run_id" --arg target "$reused" --arg prior "$id" '
+        .ok and (.data | .reused and .result_target==$target and .run_id==$run and .run_queue_entry_id==$prior and .queue_entry_id!=$prior and .answer.bytes>0)'
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    # Syntactically valid queue history that points a different dispatched
+    # entry to this same paid run lacks the required reciprocal ledger binding.
+    old_id=$id
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/foreign.json"
+    id=$(jq -r .data.entry_id "$TEST_DIR/foreign.json")
+    target=$(jq -r .data.result_target "$TEST_DIR/foreign.json")
+    queue_append_event default start "$id" "$(jq -nc --arg ts "$(iso_timestamp)" '{runner_id:"other",started_at:$ts}')" >/dev/null
+    queue_append_event default finish "$id" "$(jq -c --arg id "$old_id" 'select(.entry_id==$id and .event=="finish")' .apr/queue/default.events.jsonl)" >/dev/null
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --compact
+    [[ "$CAPTURED_STATUS" == 4 ]]
+    jq -e '.code=="config_error" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+}
+
+@test "queue result: cancellation and recorded failure settle without an Oracle launch or a queue mutation" {
+    queue_test_workflow
+    local target id
+    bash "$APR_SCRIPT" queue add 4 --json > "$TEST_DIR/manual.json"
+    target=$(jq -er .result_target "$TEST_DIR/manual.json"); id=$(jq -er .entry_id "$TEST_DIR/manual.json")
+    # An in-progress append cannot supply an outcome. Reading leaves every
+    # byte intact so the real writer can finish its line.
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/prior"
+    printf '{"schema_version"' >> .apr/queue/default.events.jsonl
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/partial"
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --timeout 0 --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e '.code=="busy" and .data.status=="queue_publication_pending" and .data.terminal==false' <<< "$CAPTURED_STDOUT"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/partial"
+    cp "$TEST_DIR/prior" .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" queue cancel "$id" --json >/dev/null
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --wait --compact
+    [[ "$CAPTURED_STATUS" == 1 ]]
+    jq -e '.code=="canceled" and .data.terminal and .data.status=="canceled" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" queue add 7 --json > "$TEST_DIR/failed.json"
+    target=$(jq -er .result_target "$TEST_DIR/failed.json"); id=$(jq -er .entry_id "$TEST_DIR/failed.json")
+    queue_append_event default start "$id" "$(jq -nc --arg ts "$(iso_timestamp)" '{runner_id:"legacy",started_at:$ts}')" >/dev/null
+    queue_append_event default fail "$id" "$(jq -nc --arg ts "$(iso_timestamp)" '{ok:false,code:"network_error",exit_code:10,finished_at:$ts}')" >/dev/null
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/history"
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --wait --compact
+    [[ "$CAPTURED_STATUS" == 10 ]]
+    jq -e '.code=="network_error" and .data.terminal and .data.run_id==null and .data.status=="failed"' <<< "$CAPTURED_STDOUT"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/history"
+    [[ ! -e "$APR_QUEUE_PROBES" ]]
 }

@@ -114,7 +114,7 @@ apr_exit_code_for_code() {
         network_error) echo "$EXIT_NETWORK_ERROR" ;;
         update_error) echo "$EXIT_UPDATE_ERROR" ;;
         busy) echo "$EXIT_BUSY_ERROR" ;;
-        not_implemented|internal_error) echo "$EXIT_PARTIAL_FAILURE" ;;
+        canceled|not_implemented|internal_error) echo "$EXIT_PARTIAL_FAILURE" ;;
         *) echo "$EXIT_PARTIAL_FAILURE" ;;
     esac
 }
@@ -4593,7 +4593,8 @@ robot_reuse_deferred() {
             {workflow,round,status,include_impl,queue_entry_id:.entry_id,run_id:(.run_id // $origin),
              attach_target:("run:"+.workflow+":"+(.run_id // $origin)),policy:"enqueue",
              kind:(if ($open|length)==1 and .request_sha256==$hash and .status!="canceled" then "existing_deferred_request"
-                   else "deferred_request_conflict" end)}
+                   else "deferred_request_conflict" end)} |
+            if .kind=="existing_deferred_request" then .+{result_target:("queue:"+.workflow+":"+.queue_entry_id)} else . end
         end'); then
         robot_fail config_error '{"kind":"queue_history"}' "Inspect the workflow queue before retrying admission"
         return $?
@@ -4611,10 +4612,10 @@ robot_queue_receipt() {
     queued=$(jq -ce --arg id "$APR_LEDGER_RUN_ID" --argjson include "${INCLUDE_IMPL:-false}" '
         select(.run_id==$id and .outcome.code=="busy" and .deferred_queue_entry_id==("entry-"+$id)) |
         {workflow,round,run_id,include_impl:$include,status:"queued",busy:true,policy:"enqueue",
-         reason:.oracle_failure_kind,queue_entry_id:.deferred_queue_entry_id,remote_host:.invocation.remote_host,
+         reason:.oracle_failure_kind,queue_entry_id:.deferred_queue_entry_id,result_target:("queue:"+.workflow+":"+.deferred_queue_entry_id),remote_host:.invocation.remote_host,
          retry_after_ms:null,oracle_exit:.outcome.oracle_exit_code,attach_target:("run:"+.workflow+":"+.run_id)}
     ' "$APR_LEDGER_DIR/terminal.meta.json") || return "$EXIT_CONFIG_ERROR"
-    robot_json true ok "$queued" "Use apr robot queue status to inspect the deferred request"
+    robot_json true ok "$queued" "Use apr robot result with result_target to collect the queued review"
 }
 
 # Follow only the published round lineage. Private predecessor records name the
@@ -4930,7 +4931,7 @@ apr_active_run_data() {
     jq -c --arg ledger "$canonical" --arg status "$status" '
         {workflow,round,run_id,ledger_path:$ledger,busy:true,status:$status,
          kind:(if $status=="running" then "session_already_running" else "run_unresolved" end),
-         attach_target:("run:"+.workflow+":"+.run_id),pid:(.owner_pid // null)}
+         attach_target:("run:"+.workflow+":"+.run_id),result_target:("run:"+.workflow+":"+.run_id),pid:(.owner_pid // null)}
     ' <<< "$record"
 }
 
@@ -5155,6 +5156,9 @@ cmd_queue() {
                     id="entry-$(date -u +%Y%m%dT%H%M%SZ)-${BASHPID:-$$}-${RANDOM}-${RANDOM}"
                     data=$(queue_mutate "$workflow" enqueue "$id" "$(jq -nc --argjson round "$round" --argjson incl "${INCLUDE_IMPL:-false}" \
                         --arg redact "${APR_REDACT:-0}" '{round:$round,include_impl:$incl} + (if $redact=="1" then {redact:true} else {} end)')") || result=$?
+                    if [[ "$result" == 0 ]]; then
+                        data=$(jq -c '.+{result_target:("queue:"+.workflow+":"+.entry_id)}' <<< "$data") || return "$EXIT_CONFIG_ERROR"
+                    fi
                 fi ;;
             status|doctor)
                 if [[ "$#" -ne 0 ]]; then result=$EXIT_USAGE_ERROR; else data=$(queue_status_data "$workflow") || result=$?; fi ;;
@@ -5194,7 +5198,7 @@ cmd_queue() {
         [[ "$result" -eq 0 ]] || apr_emit_error_code_tag "$code"
     elif [[ "$result" -ne 0 ]]; then
         print_error "Queue $action: $code (status $result)"; apr_emit_error_code_tag "$code"
-    elif [[ "$action" == add ]]; then print_success "Queued $(jq -r .entry_id <<< "$data") for $workflow round $(jq -r .round <<< "$data")"
+    elif [[ "$action" == add ]]; then print_success "Queued $(jq -r .entry_id <<< "$data") for $workflow round $(jq -r .round <<< "$data"). Collect it with apr result $(jq -r .result_target <<< "$data")"
     elif [[ "$action" == cancel ]]; then print_success "Canceled $id; history and any active worker retained"
     else
         jq -r '"Queue \(.workflow): queued=\(.counts.queued) running=\(.counts.running) done=\(.counts.done) failed=\(.counts.failed) canceled=\(.counts.canceled)",
@@ -8945,7 +8949,7 @@ apr_recovered_run_data() {
     jq -c --arg canonical "$canonical" --arg private "$private" --argjson reused "$reused" '
         {workflow,round,run_id,status:"completed",recovered:(.recovery.mode=="orphan"),reused:$reused,
          output_file:.outcome.output_path,ledger_path:$canonical,run_record_path:$private,
-         attach_target:("run:"+.workflow+":"+.run_id),session_id:(.recovery.session_id // null),
+         attach_target:("run:"+.workflow+":"+.run_id),result_target:("run:"+.workflow+":"+.run_id),session_id:(.recovery.session_id // null),
          new_producer_attempts:0,execution,recovery:(.recovery // null)}
     ' "$record"
 }
@@ -9229,7 +9233,7 @@ cmd_recover() {
 # not a reservation or a claim of remote browser liveness.
 apr_run_status_data() {
     local reference="$1" workflow run_id round directory canonical private record current='' stored=''
-    local include_answer="${2:-false}" answer=null
+    local include_answer="${2:-false}" answer=null deferred_id deferred_target=''
     local state status terminal=false current_run=null owner owner_state='' pid_signalable=null source output observed verified=null
     [[ "$reference" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_USAGE_ERROR"
     workflow="${reference#run:}"; run_id="${workflow#*:}"; workflow="${workflow%%:*}"
@@ -9302,11 +9306,20 @@ apr_run_status_data() {
         elif [[ "$owner_state" == matched || "$owner_state" == pid_only ]]; then status=running
         else status=unresolved; fi
     fi
-    printf '%s\n' "$record" "$answer" | jq -sc --arg source "$source" --arg status "$status" --arg reference "$reference" \
+    # A detached launch may defer after returning its run reference. Link
+    # only the entry actually published for this refusal and leave the
+    # original run outcome intact if queue history is missing or damaged.
+    deferred_id=$(jq -r '.deferred_queue_entry_id // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+    if [[ "$terminal" == true && -n "$deferred_id" ]] && metrics_execution_path_safe "$CONFIG_DIR/queue/$workflow.events.jsonl" &&
+        queue_status_data "$workflow" | jq -e --arg id "$deferred_id" --argjson round "$round" \
+            'any(.entries[];.entry_id==$id and .round==$round)' >/dev/null; then
+        deferred_target="queue:$workflow:$deferred_id"
+    fi
+    printf '%s\n' "$record" "$answer" | jq -sc --arg source "$source" --arg status "$status" --arg reference "$reference" --arg deferred "$deferred_target" \
         --argjson terminal "$terminal" --argjson current "$current_run" --argjson signalable "$pid_signalable" \
         --argjson verified "$verified" --arg owner_state "$owner_state" '
         .[1] as $answer | .[0] | {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
-         current:$current,record_path:$source,attach_target:$reference,started_at,finished_at,duration_ms,
+         current:$current,record_path:$source,attach_target:$reference,result_target:$reference,started_at,finished_at,duration_ms,
          owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,
          owner_identity_status:(if $owner_state=="" then null else $owner_state end),remote_liveness:"unknown",
          queue_entry_id:(.queue_entry_id // null),deferred_queue_entry_id:(.deferred_queue_entry_id // null),input_status:.inputs.status,
@@ -9314,6 +9327,7 @@ apr_run_status_data() {
          composer_transcript:(.trust.composer_transcript // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
+         + (if $deferred!="" then {deferred_result_target:$deferred} else {} end)
          + (if $answer==null then {} else {answer:$answer} end)
     ' || return "$EXIT_CONFIG_ERROR"
     [[ "$status" != output_unverified ]] || return "$EXIT_CONFIG_ERROR"
@@ -9369,6 +9383,66 @@ cmd_tail() (
     done
 )
 
+# A queue receipt follows the request through scheduling and reuse. Only a
+# published outcome can select an answer; the admission refusal is a separate run.
+apr_queue_result_data() {
+    local reference="$1" workflow id loaded entry summary status round run_id canonical private run file
+    [[ "$reference" =~ ^queue:([A-Za-z0-9_][A-Za-z0-9._-]*):([A-Za-z0-9_.-]+)$ ]] || return "$EXIT_USAGE_ERROR"
+    workflow=${BASH_REMATCH[1]}; id=${BASH_REMATCH[2]}
+    metrics_execution_path_safe "$CONFIG_DIR/queue/$workflow.events.jsonl" || return "$EXIT_CONFIG_ERROR"
+    loaded=$(queue_load "$workflow") || return $?
+    entry=$(queue_fold <<< "$loaded" | jq -c --arg id "$id" 'map(select(.entry_id==$id)) | .[0]') || return "$EXIT_CONFIG_ERROR"
+    # A writer publishes newline-terminated events. Never repair the history
+    # from a result query. A malformed closed line is already corruption.
+    if jq -e '.partial_tail!=null' <<< "$loaded" >/dev/null; then
+        jq -e '.tail_terminated==false' <<< "$loaded" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        jq -nc --arg target "$reference" --arg id "$id" --arg wf "$workflow" \
+            '{result_target:$target,workflow:$wf,queue_entry_id:$id,status:"queue_publication_pending",terminal:false}'
+        return
+    fi
+    [[ "$entry" != null ]] || return "$EXIT_CONFIG_ERROR"
+    summary=$(jq -c --arg ref "$reference" '{result_target:$ref,workflow,round,queue_entry_id:.entry_id,queue_status:.status,
+        run_id,terminal:(.status|IN("done","failed","canceled")),reused:(.event=="reuse")}' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+    status=$(jq -r .status <<< "$entry")
+    case "$status" in
+        queued|running) jq -c '.+{status:.queue_status}' <<< "$summary"; return ;;
+        canceled) jq -c '.+{status:"canceled",outcome:{ok:false,code:"canceled",exit_code:1}}' <<< "$summary"; return ;;
+        done|failed) ;;
+        *) return "$EXIT_CONFIG_ERROR" ;;
+    esac
+    round=$(jq -r .round <<< "$entry"); run_id=$(jq -r '.run_id // empty' <<< "$entry")
+    if [[ -z "$run_id" ]]; then
+        # Legacy terminal events can omit the run ID. A paid answer still
+        # requires one retained ledger that explicitly names the queue entry.
+        file=$(queue_find_run "$workflow" "$id" "$round") || return $?
+        if [[ -z "$file" && "$status" == failed ]]; then
+            jq -c --argjson queue "$summary" '$queue+{status:"failed",outcome:{ok,code,exit_code}}' <<< "$entry"
+            return
+        fi
+        [[ -n "$file" ]] && metrics_execution_path_safe "$file" || return "$EXIT_CONFIG_ERROR"
+        run_id=$(jq -er '.run_id' "$file") || return "$EXIT_CONFIG_ERROR"
+    fi
+    [[ "$run_id" =~ ^round_${round}\.[[:alnum:]]+$ ]] || return "$EXIT_CONFIG_ERROR"
+    canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    private="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
+    jq -e --arg ledger "$canonical" --arg private "$private" '
+        (.ledger_path==null or .ledger_path==$ledger) and (.run_record_path==null or .run_record_path==$private)
+    ' <<< "$entry" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    run=$(apr_run_status_data "run:$workflow:$run_id" true) || return "$EXIT_CONFIG_ERROR"
+    printf '%s' "$run" | jq -ce --slurpfile selected <(printf '%s' "$entry") --argjson queue "$summary" '
+        $selected[0] as $entry |
+        select(.round==$entry.round and .workflow==$entry.workflow and
+            ($queue.reused or .queue_entry_id==$entry.entry_id)) |
+        select(if .terminal then
+            .outcome.code==$entry.code and .outcome.exit_code==$entry.exit_code and
+            (if $entry.status=="done" then .status=="completed" and .output_verified and
+                .outcome.output_path==$entry.output_path else (.status|IN("failed","canceled")) end)
+            else .status=="publication_pending" end) |
+        .+{result_target:$queue.result_target,run_queue_entry_id:.queue_entry_id,queue_entry_id:$queue.queue_entry_id,
+           queue_status:$queue.queue_status,reused:$queue.reused}
+    ' || return "$EXIT_CONFIG_ERROR"
+}
+
 cmd_result() {
     local reference="${1:-}" wait="${WAIT_MODE:-false}" timeout="${RESULT_TIMEOUT:-}" start=$SECONDS
     local code=ok data='{}' status result=0 recorded_exit='' hint=''
@@ -9377,13 +9451,17 @@ cmd_result() {
     fi
     if [[ "$#" != 1 || ( -n "$timeout" && ! "$timeout" =~ ^[0-9]{1,9}$ ) ||
         "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
-        code=usage_error; hint="Use apr result run:<workflow>:<run-id> [--wait] [--timeout SECONDS]"
+        code=usage_error; hint="Use apr result <run:workflow:run-id|queue:workflow:entry-id> [--wait] [--timeout SECONDS]"
     else
         while :; do
-            data=$(apr_run_status_data "$reference" true) || result=$?
+            if [[ "$reference" == queue:* ]]; then
+                data=$(apr_queue_result_data "$reference") || result=$?
+            else
+                data=$(apr_run_status_data "$reference" true) || result=$?
+            fi
             if [[ "$result" -ne 0 ]]; then
                 code=config_error; [[ "$result" != "$EXIT_USAGE_ERROR" ]] || code=usage_error
-                hint="Check the exact run reference and retained ledger and answer"
+                hint="Check the exact result target, queue history and retained run evidence"
                 break
             fi
             status=$(jq -r .status <<< "$data") || return "$EXIT_CONFIG_ERROR"
@@ -9392,7 +9470,9 @@ cmd_result() {
                 failed|canceled)
                     code=$(jq -r '.outcome.code // "internal_error"' <<< "$data")
                     recorded_exit=$(jq -r '.outcome.exit_code | select(.>0 and .<=255 and floor==.)' <<< "$data")
-                    hint="Inspect this run's recorded outcome and queue receipt"; break ;;
+                    hint="Inspect this run's recorded outcome and queue receipt"
+                    [[ "$code" != canceled ]] || hint="This queue request was canceled"
+                    break ;;
                 unresolved) code=busy; hint="Inspect this run with apr run-status or recover the original completed review"; break ;;
                 publication_pending)
                     if ! jq -e '.owner_identity_status|IN("matched","pid_only")' <<< "$data" >/dev/null; then
@@ -9401,12 +9481,12 @@ cmd_result() {
             esac
             if [[ "$wait" != true && -z "$timeout" ]]; then code=busy; hint="The review is still in progress"; break; fi
             if [[ -n "$timeout" ]] && (( SECONDS-start >= 10#$timeout )); then
-                code=busy; hint="Wait timed out; use the same run reference to collect the result later"; break
+                code=busy; hint="Wait timed out; use the same result target to collect the answer later"; break
             fi
             sleep 0.5
         done
     fi
-    [[ -n "$data" ]] || data=$(jq -nc --arg ref "$reference" '{attach_target:$ref}')
+    [[ -n "$data" ]] || data=$(jq -nc --arg ref "$reference" 'if $ref|startswith("queue:") then {result_target:$ref} else {attach_target:$ref} end')
     if [[ "$ROBOT_MODE" == true ]]; then
         robot_json "$([[ "$code" == ok ]] && printf true || printf false)" "$code" "$data" "$hint"
     elif [[ "${STATS_JSON:-false}" == true ]]; then
@@ -11430,7 +11510,7 @@ backfill_all_workflows() {
 #
 # Error codes (`.code`): ok, usage_error, not_configured, config_error,
 # validation_failed, dependency_missing, busy, network_error, update_error,
-# attachment_mismatch, not_implemented, internal_error
+# attachment_mismatch, canceled, not_implemented, internal_error
 # =============================================================================
 
 # Robot mode state
@@ -11925,7 +12005,7 @@ robot_run() (
     fi
     if [[ $(jq -r .status <<< "$guard_data") == completed ]]; then
         APR_RUN_ACTIVE=false
-        guard_data=$(jq -c '.slug=null | .session_id=null | .attach_target=("run:"+.workflow+":"+.run_id)' <<< "$guard_data") || return "$EXIT_CONFIG_ERROR"
+        guard_data=$(jq -c '.slug=null | .session_id=null | .attach_target=("run:"+.workflow+":"+.run_id) | .result_target=.attach_target' <<< "$guard_data") || return "$EXIT_CONFIG_ERROR"
         robot_json true ok "$guard_data" "Reused the validated completed result without invoking Oracle"
         return 0
     fi
@@ -12187,6 +12267,7 @@ robot_run() (
             session_id: (if $slug == "" then null else $slug end),
             requested_slug: $requested_slug,
             attach_target: $attach_target,
+            result_target: $attach_target,
             pid: $pid,
             output_file: $output_file,
             log_file: $log_file,
@@ -12822,7 +12903,7 @@ show_help() {
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
-        echo "    result <run:...>     Collect this run's verified answer (--wait or --timeout SECONDS)" >&2
+        echo "    result <run:...|queue:...>  Collect the verified review answer (--wait or --timeout SECONDS)" >&2
         echo "    tail <run:...>       Read review events as JSONL (--follow to stream)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
@@ -12951,7 +13032,7 @@ show_help() {
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Finish an orphaned run from its verified session" >&2
         echo "    run-status <run:...> Inspect one retained run offline" >&2
-        echo "    result <run:...>     Collect this run's verified answer (--wait or --timeout SECONDS)" >&2
+        echo "    result <run:...|queue:...>  Collect the verified review answer (--wait or --timeout SECONDS)" >&2
         echo "    tail <run:...>       Read review events as JSONL (--follow to stream)" >&2
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
