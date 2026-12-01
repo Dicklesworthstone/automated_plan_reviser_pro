@@ -3396,6 +3396,20 @@ apr_size_fit_review() {
     return "$EXIT_CONFIG_ERROR"
 }
 
+# Oracle interprets --file as a glob or exclusion even when Bash passes one
+# quoted argument, and trims surrounding whitespace. Only pass spellings
+# that survive both parsers literally. Private copies live in role directories.
+oracle_literal_file_path() {
+    local LC_ALL=C
+    local safe='^[-a-zA-Z0-9._/ ]+$'
+    [[ "$1" =~ $safe && "$1" != -* && "$1" != ' '* && "$1" != *' ' ]]
+}
+
+oracle_snapshot_basename() {
+    if oracle_literal_file_path "$1"; then printf '%s' "$1"
+    else printf '%s.md' "$2"; fi
+}
+
 # Preview tools must receive the same transformed files as a real run. Keep
 # a private inspectable snapshot; a dry-run command must never name originals
 # while advertising hashes of reduced content.
@@ -3412,7 +3426,7 @@ apr_size_preview_files() {
         basename=$(jq -r '.basename+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"; basename=${basename%.}
         [[ -n "$basename" && "$basename" != . && "$basename" != .. && "$basename" != */* ]] || return "$EXIT_CONFIG_ERROR"
         mkdir "$root/$role" || return "$EXIT_CONFIG_ERROR"
-        target="$root/$role/$basename"
+        target="$root/$role/$(oracle_snapshot_basename "$basename" "$role")"
         apr_size_document "$source" "$row" > "$target" || return "$EXIT_CONFIG_ERROR"
         metadata=$(document_file_metadata "$target" "$role" required) || return "$EXIT_CONFIG_ERROR"
         jq -ne --argjson sent "$row" --argjson observed "$metadata" \
@@ -5130,7 +5144,7 @@ apr_capture_replay_bundle() {
         basename=$(jq -r '.basename+"."' <<< "$row"); basename="${basename%.}"
         [[ -n "$basename" && "$basename" != . && "$basename" != .. && "$basename" != */* ]] || return "$EXIT_CONFIG_ERROR"
         mkdir "$root/$role" || return "$EXIT_CONFIG_ERROR"
-        target="$root/$role/$basename"
+        target="$root/$role/$(oracle_snapshot_basename "$basename" "$role")"
         copy_source="$source"
         [[ "$copy_source" == /* ]] || copy_source="./$copy_source"
         if jq -e '.trim!=null' <<< "$row" >/dev/null; then
@@ -5145,7 +5159,7 @@ apr_capture_replay_bundle() {
             print_error "Selected $role bytes changed before capture; refusing a different bundle"
             return "$EXIT_CONFIG_ERROR"
         fi
-        documents=$(jq -nc --argjson documents "$documents" --argjson row "$row" --arg source "$source" --arg path "inputs/$role/$basename" \
+        documents=$(jq -nc --argjson documents "$documents" --argjson row "$row" --arg source "$source" --arg path "inputs/$role/${target##*/}" \
             '$documents+[$row+{source_path:$source,snapshot_path:$path}]') || return "$EXIT_CONFIG_ERROR"
         APR_REPLAY_FILE_ARGS+=(--file "$target")
         chmod 400 "$target" || return "$EXIT_CONFIG_ERROR"
@@ -5223,14 +5237,19 @@ apr_replay_data() {
         .config.source_sha256==$record.config.sha256 and (.files|type=="array") and
         ([.files[].role]|unique|length)==(.files|length) and
         ([.files[]|del(.snapshot_path,.source_path)]|sort_by(.role))==([.manifest.files[]|select(.included)]|sort_by(.role)) and
-        all(.files[];(.role|IN("readme","spec","implementation")) and .snapshot_path==("inputs/"+.role+"/"+.basename) and
+        all(.files[];(.role|IN("readme","spec","implementation")) and
             (.basename|type=="string" and length>0 and .!="." and .!=".." and (contains("/")|not)) and
             (. as $file | .source_path==($record.inputs.files[]|select(.role==$file.role)|.path)))
     ' <<< "$bundle" >/dev/null || return "$EXIT_CONFIG_ERROR"
     files=$(
       while IFS= read -r row; do
         path=$(jq -r '.snapshot_path+"."' <<< "$row"); path="${path%.}"
-        [[ ! -L "$run_dir/inputs/$(jq -r .role <<< "$row")" && -f "$run_dir/$path" && ! -L "$run_dir/$path" ]] || return "$EXIT_CONFIG_ERROR"
+        local role basename
+        role=$(jq -r .role <<< "$row")
+        basename=$(jq -r '.basename+"."' <<< "$row"); basename="${basename%.}"
+        # Older bundles used the original basename even for pattern-like names.
+        [[ "$path" == "inputs/$role/$basename" || "$path" == "inputs/$role/$(oracle_snapshot_basename "$basename" "$role")" ]] || return "$EXIT_CONFIG_ERROR"
+        [[ ! -L "$run_dir/inputs/$role" && -f "$run_dir/$path" && ! -L "$run_dir/$path" ]] || return "$EXIT_CONFIG_ERROR"
         apr_replay_observe_file "$run_dir/$path" "$row" "$include_bytes" || return $?
       done < <(jq -c '.files[]' <<< "$bundle") | jq -sc .
     ) || return "$EXIT_CONFIG_ERROR"
@@ -7764,10 +7783,16 @@ run_round() (
         fi
     fi
 
-    if [[ "$size_mode" == auto-trim && ( "$dry_run" == true || "$render" == true ) ]]; then
-        local -a APR_SIZE_PREVIEW_ARGS=()
-        apr_size_preview_files "$manifest" "$(jq -c .resolved.size_policy <<< "$APR_RUN_VALIDATION")" "$prompt" || return "$EXIT_CONFIG_ERROR"
-        file_args=("${APR_SIZE_PREVIEW_ARGS[@]}")
+    if [[ "$dry_run" == true || "$render" == true ]]; then
+        local snapshot_preview=false index
+        for ((index=1; index<${#file_args[@]}; index+=2)); do
+            oracle_literal_file_path "${file_args[index]}" || snapshot_preview=true
+        done
+        if [[ "$size_mode" == auto-trim || "$snapshot_preview" == true ]]; then
+            local -a APR_SIZE_PREVIEW_ARGS=()
+            apr_size_preview_files "$manifest" "$(jq -c .resolved.size_policy <<< "$APR_RUN_VALIDATION")" "$prompt" || return "$EXIT_CONFIG_ERROR"
+            file_args=("${APR_SIZE_PREVIEW_ARGS[@]}")
+        fi
     fi
 
     # Dry run mode

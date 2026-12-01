@@ -1052,6 +1052,12 @@ template variants and the selected assembled prompt, including document read
 and hashing failures. Literal braces in generated JSON-quoted filenames are
 escaped reversibly; unresolved template placeholders still fail prompt QC.
 
+Oracle treats file arguments as search patterns. APR supplies private copies
+with literal filenames when a configured path could be interpreted as a pattern
+or option, such as `docs/plan [v2].md`. The manifest and replay keep the
+original name, role, size and digest. Human render and dry-run use private
+preview copies for these paths too.
+
 This binding describes local observations before Oracle reads the files. It does
 not establish immutable transmitted bytes or model acknowledgement. Human,
 robot and queue execution record these observations and the final prompt hash

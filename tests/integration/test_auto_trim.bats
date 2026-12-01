@@ -454,6 +454,33 @@ EOF
     [[ ! -e .apr/rounds/default/round_1.meta.json ]]
 }
 
+@test "Oracle receives literal paths for pattern-like names in render, run and replay" {
+    local source='docs/plan [v2].md' decoy='docs/plan v.md'
+    printf 'Intended selection with enough useful bytes.\n%.0s' {1..8} > "$source"
+    printf 'Wrong selection matching the file pattern.\n' > "$decoy"
+    sed 's|spec: SPECIFICATION.md|spec: "docs/plan [v2].md"|' .apr/workflows/default.yaml > "$TEST_DIR/selected.yaml"
+    cp "$TEST_DIR/selected.yaml" .apr/workflows/default.yaml
+    local mode argument
+    for mode in render run; do
+        if [[ "$mode" == render ]]; then
+            bash "$APR_SCRIPT" run 1 --render > "$TEST_DIR/render.out"
+        else
+            bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+        fi
+        argument=$(tail -n 1 "$APR_TRIM_CAPTURE/$mode/paths")
+        # A bracket expression selects the decoy on the original path and
+        # selects nothing inside the old private snapshot directory.
+        [[ "$argument" != *'['* && -f "$argument" ]]
+        cmp "$argument" "$source"
+        cmp "$source" "$APR_TRIM_CAPTURE/$mode/${argument##*/}"
+    done
+    bash "$APR_SCRIPT" robot replay 1 --include-bytes --compact > "$TEST_DIR/replayed.json"
+    jq -e --arg path "$source" '.data.files[]|select(.role=="spec")|
+        .basename=="plan [v2].md" and .source_path==$path' "$TEST_DIR/replayed.json"
+    jq -jr '.data.files[]|select(.role=="spec")|.base64' "$TEST_DIR/replayed.json" |
+        base64 --decode | cmp - "$source"
+}
+
 @test "auto trim: detached robot and queued reviews retain the same transformed input policy" {
     trim_attachment_fixture
     bash "$APR_SCRIPT" robot render 1 --compact > "$TEST_DIR/preview.json"
