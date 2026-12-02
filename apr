@@ -1700,6 +1700,143 @@ apr_preserve_retry_output() {
     fi
 }
 
+# A busy diagnostic is an admission refusal only while there is no answer and
+# no newly allocated session that might belong to this producer. Keep the
+# inventory from every attempt: the final inventory alone hides earlier work.
+apr_busy_refusal_sessions_clear() {
+    local output="$1" marker="$2" sessions="$3" inventory
+    metrics_execution_path_safe "$output" && metrics_execution_path_safe "$marker" &&
+        metrics_execution_path_safe "$sessions" || return "$EXIT_CONFIG_ERROR"
+    document_optional_path_missing "$output" >/dev/null 2>&1 || return "$EXIT_CONFIG_ERROR"
+    [[ -f "$marker" && -r "$marker" ]] || return "$EXIT_CONFIG_ERROR"
+    inventory=$(cat "$marker") || return "$EXIT_CONFIG_ERROR"
+    [[ "${inventory%%$'\n'*}" =~ ^[0-9]+$ ]] || return "$EXIT_CONFIG_ERROR"
+    if [[ ! -e "$sessions" ]]; then
+        document_optional_path_missing "$sessions" >/dev/null 2>&1
+        return $?
+    fi
+    [[ -d "$sessions" && -r "$sessions" && -x "$sessions" ]] || return "$EXIT_CONFIG_ERROR"
+    find "$sessions" -mindepth 1 -maxdepth 1 -print0 | (
+        local dir id metadata
+        while IFS= read -r -d '' dir; do
+            [[ ! -L "$dir" ]] || return "$EXIT_CONFIG_ERROR"
+            [[ -d "$dir" ]] || continue
+            id=${dir##*/}
+            metadata="$dir/meta.json"
+            if [[ $'\n'"$inventory"$'\n' == *$'\n'"$id"$'\n'* ]]; then
+                # An old name is not permission to overlook a session whose
+                # metadata now names this attempt's unique answer sink.
+                if [[ -f "$metadata" ]] && jq -e --arg output "$output" \
+                    '.options.writeOutputPath==$output' "$metadata" >/dev/null 2>&1; then
+                    return "$EXIT_CONFIG_ERROR"
+                fi
+                continue
+            fi
+            [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ && -f "$metadata" && ! -L "$metadata" ]] &&
+                jq -se --arg id "$id" --arg output "$output" '
+                    length==1 and (.[0] | .id==$id and
+                        (.options.writeOutputPath|type=="string" and length>0 and .!=$output))
+                ' "$metadata" >/dev/null 2>&1 || return "$EXIT_CONFIG_ERROR"
+        done
+    ) || return "$EXIT_CONFIG_ERROR"
+    # A scan must not turn a racing output or inventory update into proof.
+    [[ "$(cat "$marker")" == "$inventory" ]] &&
+        document_optional_path_missing "$output" >/dev/null 2>&1
+}
+
+# Retain evidence separately from mutable launch checkpoints. Failure to prove
+# a refusal does not rewrite the producer's outcome; it prevents a later queue
+# retry from treating this run as safely unsubmitted.
+apr_record_busy_refusal() {
+    local stderr_file="$1" marker sessions inventory metadata diagnostics proof candidate
+    [[ "${APR_RUN_ACTIVE:-false}" == true && -n "${APR_LEDGER_RECORD:-}" &&
+        -n "${APR_RUN_OUTPUT:-}" && "$ORACLE_FAILURE_KIND" == busy && "$ORACLE_EXIT_CODE" -gt 0 ]] || return 1
+    marker="$APR_LEDGER_DIR/oracle-session-start"
+    sessions="${ORACLE_HOME_DIR:-$HOME/.oracle}"
+    [[ "$sessions" == /* ]] || sessions="$PWD/$sessions"
+    sessions="${sessions%/}/sessions"
+    [[ "$stderr_file" == "$APR_LEDGER_DIR"/apr-oracle-stderr.* ]] &&
+        metrics_execution_path_safe "$stderr_file" &&
+        [[ $(oracle_failure_kind "$ORACLE_EXIT_CODE" "$stderr_file") == busy ]] || return "$EXIT_CONFIG_ERROR"
+    apr_busy_refusal_sessions_clear "$APR_RUN_OUTPUT" "$marker" "$sessions" || return "$EXIT_CONFIG_ERROR"
+    (umask 077; mkdir -p "$APR_LEDGER_DIR/busy-refusals") || return "$EXIT_CONFIG_ERROR"
+    inventory="$APR_LEDGER_DIR/busy-refusals/attempt_${APR_ATTEMPTS_COUNT}.inventory"
+    # Refuse an occupied receipt path instead of replacing earlier evidence.
+    (umask 077; set -C; cat "$marker" > "$inventory") || return "$EXIT_CONFIG_ERROR"
+    chmod 400 "$inventory" || return "$EXIT_CONFIG_ERROR"
+    cmp -s "$marker" "$inventory" || return "$EXIT_CONFIG_ERROR"
+    metadata=$(document_file_metadata "$inventory" readme required) || return "$EXIT_CONFIG_ERROR"
+    diagnostics=$(document_file_metadata "$stderr_file" readme required) || return "$EXIT_CONFIG_ERROR"
+    proof=$(jq -nc --argjson attempt "$APR_ATTEMPTS_COUNT" --argjson native "$ORACLE_EXIT_CODE" \
+        --arg output "$APR_RUN_OUTPUT" --arg sessions "$sessions" \
+        --arg marker "busy-refusals/${inventory##*/}" --arg stderr "${stderr_file##*/}" \
+        --argjson inventory "$metadata" --argjson diagnostics "$diagnostics" '
+        {attempt:$attempt,oracle_exit_code:$native,output_path:$output,sessions_dir:$sessions,
+         inventory:($inventory|{path:$marker,sha256,bytes}),stderr:($diagnostics|{path:$stderr,sha256,bytes})}
+    ') || return "$EXIT_CONFIG_ERROR"
+    apr_busy_refusal_sessions_clear "$APR_RUN_OUTPUT" "$inventory" "$sessions" || return "$EXIT_CONFIG_ERROR"
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-refusal.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson proof "$proof" '.admission_refusals=(.admission_refusals // [])+[$proof]' \
+        "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+}
+
+# Offline queue retry requires an unbroken proof for every actual producer,
+# not just a final busy exit. Legacy or incomplete observations stay held.
+# This verifies local retained evidence, not a provider's delivery guarantee.
+apr_verify_busy_refusal_run() {
+    local file="$1" record workflow round run_id directory output sessions proof proofs kind path metadata archive
+    [[ -f "$file" && "${file##*/}" == terminal.meta.json ]] &&
+        metrics_execution_path_safe "$file" || return "$EXIT_CONFIG_ERROR"
+    record=$(cat "$file") && ledger_validate <<< "$record" || return "$EXIT_CONFIG_ERROR"
+    jq -e '.state=="failed" and .outcome.code=="busy" and .outcome.exit_code==12 and
+        .oracle_failure_kind=="busy" and .retry_guard==null and .inputs.status=="complete" and
+        .execution.attempts_count>0 and all(.execution.retry_reasons[];.=="busy") and
+        (.admission_refusals|type=="array") and
+        (.admission_refusals|length)==.execution.attempts_count and
+        ([.admission_refusals[].attempt]==[range(1;.execution.attempts_count+1)]) and
+        .outcome.oracle_exit_code==.admission_refusals[-1].oracle_exit_code' \
+        <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    workflow=$(jq -r .workflow <<< "$record"); round=$(jq -r .round <<< "$record")
+    run_id=$(jq -r .run_id <<< "$record")
+    [[ "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ ]] || return "$EXIT_CONFIG_ERROR"
+    directory="$CONFIG_DIR/runs/$workflow/$run_id"
+    metrics_execution_path_safe "$directory" || return "$EXIT_CONFIG_ERROR"
+    directory=$(cd "$directory" && pwd -P) || return "$EXIT_CONFIG_ERROR"
+    [[ "$(cd "${file%/*}" && pwd -P)" == "$directory" ]] || return "$EXIT_CONFIG_ERROR"
+    output="$directory/output.md"
+    sessions="${ORACLE_HOME_DIR:-$HOME/.oracle}"
+    [[ "$sessions" == /* ]] || sessions="$PWD/$sessions"
+    sessions="${sessions%/}/sessions"
+    # Any earlier saved answer makes the run potentially submitted even if
+    # the final attempt left no file. Do not discard or repurpose those bytes.
+    for archive in "$directory"/attempt_* "$directory"/prior.output.md "$directory"/recovery*; do
+        [[ ! -e "$archive" && ! -L "$archive" ]] || return "$EXIT_CONFIG_ERROR"
+    done
+    proofs=$(jq -c '.admission_refusals[]' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+    while IFS= read -r proof; do
+        jq -e --arg output "$output" --arg sessions "$sessions" \
+            '.output_path==$output and .sessions_dir==$sessions' <<< "$proof" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        for kind in inventory stderr; do
+            path=$(jq -er --arg kind "$kind" '.[$kind].path' <<< "$proof") || return "$EXIT_CONFIG_ERROR"
+            if [[ "$kind" == inventory ]]; then
+                [[ "$path" == "busy-refusals/attempt_$(jq -r .attempt <<< "$proof").inventory" ]] || return "$EXIT_CONFIG_ERROR"
+            else
+                [[ "$path" =~ ^apr-oracle-stderr\.[A-Za-z0-9]+$ ]] || return "$EXIT_CONFIG_ERROR"
+            fi
+            path="$directory/$path"
+            metrics_execution_path_safe "$path" || return "$EXIT_CONFIG_ERROR"
+            metadata=$(document_file_metadata "$path" readme required) || return "$EXIT_CONFIG_ERROR"
+            jq -e --arg kind "$kind" --argjson observed "$metadata" \
+                '.[$kind].sha256==$observed.sha256 and .[$kind].bytes==$observed.bytes' <<< "$proof" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        done
+        [[ $(oracle_failure_kind "$(jq -r .oracle_exit_code <<< "$proof")" "$path") == busy ]] || return "$EXIT_CONFIG_ERROR"
+        apr_busy_refusal_sessions_clear "$output" "$directory/$(jq -r .inventory.path <<< "$proof")" "$sessions" || return "$EXIT_CONFIG_ERROR"
+    done <<< "$proofs"
+    [[ "$(cat "$file")" == "$record" ]] || return "$EXIT_CONFIG_ERROR"
+}
+
 run_oracle_once() {
     local stderr_file capture_template="${TMPDIR:-/tmp}/apr-oracle-stderr.XXXXXX"
     # A failed client can leave its browser review running. Recheck immediately
@@ -1757,6 +1894,7 @@ run_oracle_once() {
         return "$EXIT_BUSY_ERROR"
     fi
     if [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
+        apr_record_busy_refusal "$stderr_file" || verbose "Busy refusal lacks complete retry evidence; the retained run cannot be explicitly requeued"
         return "$EXIT_BUSY_ERROR"
     fi
     return "$ORACLE_EXIT_CODE"
@@ -5376,6 +5514,21 @@ ledger_validate() {
         (.execution | type=="object") and
         (all([.execution.attempts_count,.execution.retries_count,.execution.busy_wait_count,.execution.busy_wait_total_ms][];natural)) and
         (.execution.retry_reasons | type=="array" and all(.[];type=="string")) and
+        (if .admission_refusals!=null then
+            .execution.attempts_count as $attempts |
+            (.admission_refusals|type=="array" and
+                ([.[].attempt] | .==sort and .==unique) and all(.[];
+                    (.attempt|natural and .>0 and .<=$attempts) and
+                    (.oracle_exit_code|natural and .>0 and .<=255) and
+                    (.output_path|type=="string" and startswith("/")) and
+                    (.sessions_dir|type=="string" and startswith("/")) and
+                    (.inventory|type=="object" and (.path|type=="string" and
+                        test("^busy-refusals/attempt_[1-9][0-9]*\\.inventory$")) and
+                        (.sha256|digest) and (.bytes|natural and .>0)) and
+                    (.stderr|type=="object" and (.path|type=="string" and
+                        test("^apr-oracle-stderr\\.[A-Za-z0-9]+$")) and
+                        (.sha256|digest) and (.bytes|natural and .>0))))
+         else true end) and
         (.outcome | type=="object" and has("ok") and has("code") and has("exit_code") and has("oracle_exit_code") and has("output_path")) and
         (.outcome.oracle_exit_code | .==null or (natural and .<=255)) and
         (.outcome.output_path | .==null or type=="string") and

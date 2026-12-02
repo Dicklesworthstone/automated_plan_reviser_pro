@@ -1124,3 +1124,175 @@ EOF
     ledger_validate < .apr/rounds/default/round_1.meta.json
     jq -e '.state=="failed" and .outcome.ok==false and .outcome.oracle_exit_code==null and .execution.attempts_count==0 and .execution.retries_count==0 and .oracle_failure_kind=="capture_error"' .apr/rounds/default/round_1.meta.json
 }
+
+# These refusal receipts establish that local producers explicitly refused
+# admission and left no observed submission. They do not prove remote state.
+busy_refusal_cli_fixture() {
+    runtime_cli_fixture busy
+    export ORACLE_HOME_DIR="$TEST_DIR/refusal-oracle-home"
+    export APR_BUSY_WAIT_SECONDS=0 APR_MAX_RETRIES="${1:-1}"
+    mkdir -p "$ORACLE_HOME_DIR/sessions"
+}
+
+busy_refusal_run_cli() {
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight --retry
+    [[ "$CAPTURED_STATUS" -eq 12 ]] || { printf '%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR"; return 1; }
+    local id
+    id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json) || return 1
+    REFUSAL_DIRECTORY=".apr/runs/default/$id"
+    REFUSAL_RECORD="$REFUSAL_DIRECTORY/terminal.meta.json"
+    [[ -f "$REFUSAL_RECORD" ]] || return 1
+    ledger_validate < "$REFUSAL_RECORD"
+}
+
+@test "busy refusal proof: actual busy CLI exit retains private evidence that verifies offline" {
+    busy_refusal_cli_fixture
+    busy_refusal_run_cli
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    jq -e '.state=="failed" and .oracle_failure_kind=="busy" and .outcome.oracle_exit_code==7 and
+        .execution.attempts_count==1 and (.admission_refusals|length)==1 and
+        .admission_refusals[0].attempt==1 and .admission_refusals[0].oracle_exit_code==7' "$REFUSAL_RECORD"
+    local evidence inventory stderr
+    evidence=$(jq -c '.admission_refusals[0]' "$REFUSAL_RECORD")
+    inventory="$REFUSAL_DIRECTORY/$(jq -r .inventory.path <<< "$evidence")"
+    stderr="$REFUSAL_DIRECTORY/$(jq -r .stderr.path <<< "$evidence")"
+    [[ -f "$inventory" && -f "$stderr" ]]
+    [[ $(document_sha256_stdin < "$inventory") == "$(jq -r .inventory.sha256 <<< "$evidence")" ]]
+    [[ $(document_sha256_stdin < "$stderr") == "$(jq -r .stderr.sha256 <<< "$evidence")" ]]
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    [[ ! -e "$REFUSAL_DIRECTORY/output.md" && ! -e .apr/rounds/default/round_1.md ]]
+}
+
+@test "busy refusal proof: every actual busy retry has its own verified refusal" {
+    busy_refusal_cli_fixture 2
+    busy_refusal_run_cli
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
+    jq -e '.execution.attempts_count==2 and .execution.retries_count==1 and
+        .execution.retry_reasons==["busy"] and [.admission_refusals[].attempt]==[1,2] and
+        ([.admission_refusals[].inventory.path]|unique|length)==2 and
+        ([.admission_refusals[].stderr.path]|unique|length)==2' "$REFUSAL_RECORD"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 2 ]]
+}
+
+@test "busy refusal proof: busy text with an actual producer answer is not admission refusal" {
+    busy_refusal_cli_fixture
+    mv "$TEST_DIR/oracle-bin/oracle" "$TEST_DIR/oracle-bin/oracle-producer"
+    cat > "$TEST_DIR/oracle-bin/oracle" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+arguments=("$@")
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --write-output && $# -gt 1 ]]; then
+        printf 'The busy producer nevertheless wrote useful partial content.\n' > "$2"
+        break
+    fi
+    shift
+done
+exec "${0%/*}/oracle-producer" "${arguments[@]}"
+EOF
+    chmod +x "$TEST_DIR/oracle-bin/oracle"
+    busy_refusal_run_cli
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && -s "$REFUSAL_DIRECTORY/output.md" ]]
+    jq -e '(.admission_refusals // [] | length)==0' "$REFUSAL_RECORD"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+}
+
+@test "busy refusal proof: a session arriving between attempts cannot hide in the final inventory" {
+    busy_refusal_cli_fixture 2
+    cat > "$TEST_DIR/oracle-bin/sleep" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == 0 && ! -f "$APR_CLI_COUNT.injected" && -f "$APR_CLI_COUNT" ]]; then
+    id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    mkdir -p "$ORACLE_HOME_DIR/sessions/between-attempts"
+    jq -nc --arg path "$PWD/.apr/runs/default/$id/output.md" \
+        '{id:"between-attempts",status:"failed",options:{writeOutputPath:$path}}' \
+        > "$ORACLE_HOME_DIR/sessions/between-attempts/meta.json"
+    touch "$APR_CLI_COUNT.injected"
+fi
+exec /bin/sleep "$@"
+EOF
+    chmod +x "$TEST_DIR/oracle-bin/sleep"
+    busy_refusal_run_cli
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 && -f "$APR_CLI_COUNT.injected" ]]
+    # The final inventory alone would wrongly treat this as an old session.
+    grep -qx between-attempts "$REFUSAL_DIRECTORY/oracle-session-start"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 2 ]]
+}
+
+@test "busy refusal proof: changed missing or symlinked capture evidence is refused" {
+    busy_refusal_cli_fixture
+    busy_refusal_run_cli
+    local stderr inventory
+    stderr="$REFUSAL_DIRECTORY/$(jq -r '.admission_refusals[0].stderr.path' "$REFUSAL_RECORD")"
+    inventory="$REFUSAL_DIRECTORY/$(jq -r '.admission_refusals[0].inventory.path' "$REFUSAL_RECORD")"
+    cp "$stderr" "$TEST_DIR/retained-stderr"
+    printf 'Additional diagnostics arriving after the recorded observation.\n' >> "$stderr"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    mv "$stderr" "$TEST_DIR/changed-stderr"
+    cp "$TEST_DIR/retained-stderr" "$stderr"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    mv "$inventory" "$TEST_DIR/retained-inventory"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    ln -s "$TEST_DIR/retained-inventory" "$inventory"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
+@test "busy refusal proof: late related or ambiguous sessions block retry while unrelated sessions do not" {
+    busy_refusal_cli_fixture
+    busy_refusal_run_cli
+    local session_dir="$ORACLE_HOME_DIR/sessions/late-session" sink
+    sink=$(jq -er '.admission_refusals[0].output_path' "$REFUSAL_RECORD")
+    mkdir -p "$session_dir"
+    jq -nc --arg path "$TEST_DIR/unrelated-output.md" \
+        '{id:"late-session",options:{writeOutputPath:$path}}' > "$session_dir/meta.json"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -nc --arg path "$sink" '{id:"late-session",status:"failed",options:{writeOutputPath:$path}}' > "$session_dir/meta.json"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    printf '{"id":"late-session"}\n' > "$session_dir/meta.json"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
+@test "busy refusal proof: private or archived output prevents treating a run as unsubmitted" {
+    busy_refusal_cli_fixture
+    busy_refusal_run_cli
+    local sink
+    sink=$(jq -er '.admission_refusals[0].output_path' "$REFUSAL_RECORD")
+    printf 'An answer arrived after the client reported busy.\n' > "$sink"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    mkdir -p "$REFUSAL_DIRECTORY/attempt_1.retained"
+    mv "$sink" "$REFUSAL_DIRECTORY/attempt_1.retained/output.md"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
+@test "busy refusal proof: changing Oracle home cannot erase session uncertainty" {
+    busy_refusal_cli_fixture
+    busy_refusal_run_cli
+    mkdir -p "$TEST_DIR/different-oracle-home/sessions"
+    ORACLE_HOME_DIR="$TEST_DIR/different-oracle-home"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
+@test "busy refusal proof: legacy runs without receipts cannot authorize another producer" {
+    busy_refusal_cli_fixture
+    busy_refusal_run_cli
+    mv "$REFUSAL_RECORD" "$REFUSAL_DIRECTORY/retained-terminal.before"
+    jq 'del(.admission_refusals)' "$REFUSAL_DIRECTORY/retained-terminal.before" > "$REFUSAL_RECORD"
+    ledger_validate < "$REFUSAL_RECORD"
+    capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
+    [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
