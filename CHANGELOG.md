@@ -8,6 +8,18 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ---
 
+## Unreleased
+
+### Fixed
+
+- **jq 1.6 compatibility in provenance and queue admission**: ACK parsing, Oracle
+  composer verification, busy-to-queue handoff, and the resulting robot receipt
+  now avoid reserved jq keyword bindings. On jq 1.6, these filters previously
+  failed to compile, including ACK processing after a completed review. The
+  same input, output, and queue evidence checks remain in force.
+
+---
+
 ## [v1.4.2](https://github.com/Dicklesworthstone/automated_plan_reviser_pro/releases/tag/v1.4.2) -- 2026-11-21
 
 ### Fixed

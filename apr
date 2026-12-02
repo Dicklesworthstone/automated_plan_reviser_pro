@@ -3246,12 +3246,12 @@ check_manifest_ack() {
         (split("\n") | map(gsub("^[[:space:]]+|[[:space:]]+$"; ""))) as $lines |
         ($lines | index("ACK")) as $begin |
         (if $begin == null then [] else $lines[($begin + 1):] end) as $body |
-        ($body | index("END_ACK")) as $end |
-        ($body[:$end] | map(select(length > 0) |
+        ($body | index("END_ACK")) as $ack_end |
+        ($body[:$ack_end] | map(select(length > 0) |
             [capture("^-\\s+(?<role>readme|spec|implementation)\\s+sha256=(?<sha256>[a-fA-F0-9]{64})\\s+bytes=(?<bytes>[0-9]+)$")]
             | first // {role:null} | if .sha256 then .sha256 |= ascii_downcase else . end)) as $rows |
         ($begin != null) as $present |
-        ($end != null and (($expected | map(.role)) - ($rows | map(.role)) | length == 0)) as $complete |
+        ($ack_end != null and (($expected | map(.role)) - ($rows | map(.role)) | length == 0)) as $complete |
         {ack_present:$present,ack_complete:$complete,
          ack_matches_manifest:($complete and ($rows | sort_by(.role)) == $expected)}'
 }
@@ -4526,9 +4526,9 @@ queue_defer_refused_run() {
 queue_enqueue_accepted_run() {
     local id="entry-$APR_LEDGER_RUN_ID" payload proof
     proof=$(queue_input_proof "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
-    payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include "${INCLUDE_IMPL:-false}" \
+    payload=$(jq -ce --argjson round "$APR_RUN_ROUND" --argjson include_impl "${INCLUDE_IMPL:-false}" \
         --argjson proof "$proof" --arg hash "$deferred_hash" --arg strict "${APR_FAIL_ON_WARN:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" --arg ack "${APR_REQUIRE_ACK:-0}" --arg redact "${APR_REDACT:-0}" '
-        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include,strict_lint:($strict=="1"),request_sha256:$hash,accepted_inputs:$proof,
+        select(.valid) | .resolved.size_policy | {round:$round,include_impl:$include_impl,strict_lint:($strict=="1"),request_sha256:$hash,accepted_inputs:$proof,
             deferred_policy:{verify_composer:($verify=="1"),require_ack:($ack=="1"),mode,max_prompt_bytes,max_bundle_bytes}} +
             (if $redact=="1" then {redact:true} else {} end)
     ' <<< "$APR_RUN_VALIDATION") || return "$EXIT_CONFIG_ERROR"
@@ -4609,9 +4609,9 @@ robot_reuse_deferred() {
 
 robot_queue_receipt() {
     local queued
-    queued=$(jq -ce --arg id "$APR_LEDGER_RUN_ID" --argjson include "${INCLUDE_IMPL:-false}" '
+    queued=$(jq -ce --arg id "$APR_LEDGER_RUN_ID" --argjson include_impl "${INCLUDE_IMPL:-false}" '
         select(.run_id==$id and .outcome.code=="busy" and .deferred_queue_entry_id==("entry-"+$id)) |
-        {workflow,round,run_id,include_impl:$include,status:"queued",busy:true,policy:"enqueue",
+        {workflow,round,run_id,include_impl:$include_impl,status:"queued",busy:true,policy:"enqueue",
          reason:.oracle_failure_kind,queue_entry_id:.deferred_queue_entry_id,result_target:("queue:"+.workflow+":"+.deferred_queue_entry_id),remote_host:.invocation.remote_host,
          retry_after_ms:null,oracle_exit:.outcome.oracle_exit_code,attach_target:("run:"+.workflow+":"+.run_id)}
     ' "$APR_LEDGER_DIR/terminal.meta.json") || return "$EXIT_CONFIG_ERROR"
@@ -5690,12 +5690,12 @@ apr_compare_composer() {
              [range(0;$n) as $i | (($i+1)|tostring) as $s |
                (" " * (($n|tostring|length)-($s|length)))+$s+" | "+$lines[$i]]
            else $lines end | if length==0 then [""] else . end) as $rendered |
-          ($idx+1+($rendered|length)) as $end |
+          ($idx+1+($rendered|length)) as $section_end |
           if .rest[0] != ("### File: "+$file.path) or
              ($open|test("^`{3,}[A-Za-z0-9_+-]*$")|not) or ($body|contains($fence)) or
-             .rest[$idx+1:$end]!=$rendered or .rest[$end]!=$fence then
+             .rest[$idx+1:$section_end]!=$rendered or .rest[$section_end]!=$fence then
              .status="mismatch" | .reason="file_section" | .role=$file.role
-          else .rest=.rest[$end+1:] end;
+          else .rest=.rest[$section_end+1:] end;
         if length!=1 or (.[0]|type)!="object" or (.[0].composerText|type)!="string" or
           .[0].engine!="browser" or (.[0].inlineFileCount|type)!="number" or (.[0].attachments|type)!="array" then
           {status:"unverifiable",reason:"preview_format"}
