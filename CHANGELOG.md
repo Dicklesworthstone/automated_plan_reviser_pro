@@ -31,6 +31,13 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
   Validated terminal evidence for the same run and round refreshes cached trust
   before convergence is calculated, without rewriting the metrics cache.
 
+- **Interrupted browser reviews remain recoverable**: SIGINT/SIGTERM cleanup
+  checks the exact locally recorded Oracle session before finalizing a run.
+  Matching running reviews and completed conversations stay unresolved so
+  forced reruns and queue restarts cannot duplicate them. Native producer exits
+  remain unknown until observed; recovery preserves that distinction instead
+  of inheriting a prior retry's exit or inventing a successful producer exit.
+
 ---
 
 ## [v1.4.2](https://github.com/Dicklesworthstone/automated_plan_reviser_pro/releases/tag/v1.4.2) -- 2026-11-21

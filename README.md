@@ -1077,6 +1077,22 @@ round. Robot responses expose `reason: "oracle_session_running"`,
 `status: "unresolved"`, and the exact attach target. The observation describes
 Oracle's local record; it does not certify remote liveness or completed output.
 
+The same local identity check runs when an APR worker receives `SIGINT` or
+`SIGTERM`. Interrupting the client does not prove that its browser review was
+canceled. A matching running review or completed conversation stays available
+for `apr recover`; `--force` and queue restarts cannot submit a duplicate.
+Foreground interruption still returns the signal exit (130 or 143), while the
+retained run remains unresolved until recovery completes. No provider or network
+call runs during this cleanup check.
+
+The ledger distinguishes that worker exit from an observed native Oracle exit.
+`outcome.oracle_exit_code` stays `null` if the worker was interrupted before it
+could observe the current producer's exit; it never inherits an earlier
+attempt's status or assumes success. If the producer had already exited before
+an interrupted harvest, its actual exit is retained. Recovery records its own
+harvest exit separately, so recovering an interrupted review does not invent a
+native producer result.
+
 APR recognizes Oracle's failing stderr diagnostics `ERROR: busy` and
 `User error (browser-automation): busy` as single-flight contention. Hosts
 with queued admission can return `queue_full` when every slot in their queue

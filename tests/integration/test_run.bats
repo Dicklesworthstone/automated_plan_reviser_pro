@@ -1391,16 +1391,20 @@ EOF
 @test "launch completion: robot preserves a real worker signal and retained execution" {
     setup_session_oracle
     hold_launcher_for_terminal
-    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_SIGNAL_OWNER=1 SESSION_ORACLE_VALID_OUTPUT=1
+    # Error metadata provides no useful submitted session to retain. A signal
+    # with a running/completed session is covered separately below.
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_SIGNAL_OWNER=1 SESSION_ORACLE_VALID_OUTPUT=1 SESSION_ORACLE_STATE=error
     capture_streams "$APR_SCRIPT" robot run 1 --compact
     [[ "$CAPTURED_STATUS" -eq 143 ]]
     jq -e '.ok==false and .code=="internal_error" and .data.terminal and .data.status=="failed" and
-        .data.worker_exit_code==143 and .data.outcome.exit_code==143 and .data.execution.attempts_count==1 and
+        .data.worker_exit_code==143 and .data.outcome.exit_code==143 and .data.outcome.oracle_exit_code==null and
+        .data.execution.attempts_count==1 and
         .data.result_target==("run:default:"+.data.run_id)' <<< "$CAPTURED_STDOUT"
     local target; target=$(jq -r .data.result_target <<< "$CAPTURED_STDOUT")
     capture_streams "$APR_SCRIPT" robot result "$target" --compact
     [[ "$CAPTURED_STATUS" -eq 143 ]]
-    jq -e '.data.outcome.exit_code==143 and .data.execution.attempts_count==1' <<< "$CAPTURED_STDOUT"
+    jq -e '.data.outcome.exit_code==143 and .data.outcome.oracle_exit_code==null and
+        .data.execution.attempts_count==1' <<< "$CAPTURED_STDOUT"
     [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
 }
 
@@ -1471,4 +1475,136 @@ EOF
     [ "$status" -eq 2 ]
     [[ "$output" == *'usage_error'* ]]
     [ ! -e .apr/rounds/default/round_1.meta.json ]
+}
+
+@test "interrupted producer: a retry never inherits the previous native exit" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_FIRST_STATE=error SESSION_ORACLE_STATE=error SESSION_ORACLE_SIGNAL_OWNER=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 143 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json run_id
+    jq -e '.state=="failed" and .outcome.code=="internal_error" and .outcome.exit_code==143 and
+        .outcome.oracle_exit_code==null and .execution.attempts_count==2 and
+        .execution.retries_count==1 and .execution.retry_reasons==["oracle_error"]' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    cmp "$ledger" ".apr/runs/default/$run_id/terminal.meta.json"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 2 ]]
+    [[ ! -e .apr/rounds/default/round_1.md ]]
+}
+
+check_interrupted_session_hold() {
+    local session_state="$1" ledger=.apr/rounds/default/round_1.meta.json run_id metadata
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_SIGNAL_OWNER=1
+    export SESSION_ORACLE_STATE="$session_state" SESSION_ORACLE_NORMALIZED_SLUG=apr-interrupted-review
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 143 ]]
+    jq -e --arg state "$session_state" '.state=="started" and .outcome.ok==null and .outcome.exit_code==null and
+        .outcome.oracle_exit_code==null and .execution.attempts_count==1 and .execution.retries_count==0 and
+        .oracle_failure_kind==("session_"+$state) and .retry_guard.status==$state and
+        .retry_guard.session_id=="apr-interrupted-review"' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$run_id/terminal.meta.json" ]]
+    cp "$ledger" "$TEST_DIR/interrupted-held.json"
+
+    capture_streams "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e --arg id "$run_id" '.ok==false and .code=="busy" and .data.run_id==$id and
+        .data.kind=="run_unresolved" and .data.attach_target==("run:default:"+$id)' <<< "$CAPTURED_STDOUT"
+    cmp "$ledger" "$TEST_DIR/interrupted-held.json"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/apr-interrupted-review/meta.json"
+    jq '.status="completed"' "$metadata" > "$TEST_DIR/interrupted-completed.json"
+    cp "$TEST_DIR/interrupted-completed.json" "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .code=="ok" and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    jq -e --arg id "$run_id" '.run_id==$id and .state=="finished" and .outcome.exit_code==0 and
+        .outcome.oracle_exit_code==null and .execution.attempts_count==1 and .execution.retries_count==0 and
+        .recovery.status=="recovered" and .recovery.oracle_exit_code==0 and .recovery.producer_exit_unobserved' "$ledger"
+    cmp "$ledger" ".apr/runs/default/$run_id/terminal.meta.json"
+    grep -q 'Harvested from session apr-interrupted-review' .apr/rounds/default/round_1.md
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ $(grep -c -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "interrupted producer: a running review remains held and recovers without another submission" {
+    check_interrupted_session_hold running
+}
+
+@test "interrupted producer: a completed conversation remains held and recovers without another submission" {
+    check_interrupted_session_hold completed
+}
+
+@test "interrupted producer: queue restarts retain the review and recover before later work" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_SIGNAL_OWNER=1 SESSION_ORACLE_STATE=running
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-interrupted-queue
+    "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/interrupted-first-request.json"
+    "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/interrupted-second-request.json"
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy"' <<< "$CAPTURED_STDOUT"
+    local ledger=.apr/rounds/default/round_1.meta.json run_id metadata
+    run_id=$(jq -r .run_id "$ledger")
+    jq -e '.state=="started" and .outcome.oracle_exit_code==null and .execution.attempts_count==1 and
+        .queue_entry_id!=null and .retry_guard.session_id=="apr-interrupted-queue" and
+        .retry_guard.status=="running"' "$ledger"
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:1,running:1,done:0,failed:0,canceled:0}'
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e .apr/rounds/default/round_2.md ]]
+
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/apr-interrupted-queue/meta.json"
+    jq '.status="completed"' "$metadata" > "$TEST_DIR/interrupted-queue-completed.json"
+    cp "$TEST_DIR/interrupted-queue-completed.json" "$metadata"
+    export SESSION_ORACLE_SIGNAL_OWNER=0 SESSION_ORACLE_STATE=completed SESSION_ORACLE_VALID_OUTPUT=1
+    capture_streams "$APR_SCRIPT" robot queue run --recover --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.counts=={queued:0,running:0,done:2,failed:0,canceled:0}' <<< "$CAPTURED_STDOUT"
+    jq -e --arg id "$run_id" '.run_id==$id and .state=="finished" and .outcome.oracle_exit_code==null and
+        .execution.attempts_count==1 and .recovery.producer_exit_unobserved' "$ledger"
+    jq -e '.state=="finished" and .outcome.oracle_exit_code==0 and .execution.attempts_count==1' .apr/rounds/default/round_2.meta.json
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 2 ]]
+    [[ $(grep -c -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    grep -q 'Harvested from session apr-interrupted-queue' .apr/rounds/default/round_1.md
+}
+
+@test "interrupted producer: terminal publication keeps its recorded success across a late signal" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_VALID_OUTPUT=1
+    export APR_SIGNAL_REAL_LN
+    APR_SIGNAL_REAL_LN=$(command -v ln)
+    cat > "$TEST_DIR/session_oracle/ln" <<'EOF'
+#!/usr/bin/env bash
+case "${!#}" in
+    */terminal.meta.json)
+        if [[ ! -e "$TEST_DIR/terminal-link-signaled" ]]; then
+            touch "$TEST_DIR/terminal-link-signaled"
+            kill -TERM "$PPID"
+            # The canonical outcome is already finished. Interrupt before
+            # creating its private link, then permit cleanup to repair it.
+            exit 73
+        fi ;;
+esac
+exec "$APR_SIGNAL_REAL_LN" "$@"
+EOF
+    chmod +x "$TEST_DIR/session_oracle/ln"
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 143 && -f "$TEST_DIR/terminal-link-signaled" ]]
+    local ledger=.apr/rounds/default/round_1.meta.json run_id
+    jq -e '.state=="finished" and .outcome.ok and .outcome.exit_code==0 and .outcome.oracle_exit_code==0 and
+        .execution.attempts_count==1 and .retry_guard==null' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    cmp "$ledger" ".apr/runs/default/$run_id/terminal.meta.json"
+    capture_streams "$APR_SCRIPT" robot result "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .code=="ok" and .data.terminal and .data.status=="completed" and
+        .data.output_verified and .data.outcome.exit_code==0 and .data.outcome.oracle_exit_code==0' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
 }

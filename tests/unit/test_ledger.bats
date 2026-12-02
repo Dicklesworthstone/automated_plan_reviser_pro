@@ -369,6 +369,7 @@ EOF
     [[ "$CAPTURED_STATUS" -eq 1 && "$ORACLE_FAILURE_KIND" == capture_error ]]
     [[ $(wc -l < "$APR_TEST_COUNT") -eq 1 ]]
     [[ "$APR_ATTEMPTS_COUNT" -eq 1 && "$APR_RETRIES_COUNT" -eq 0 && "$APR_RETRY_REASONS" == '[]' ]]
+    [[ "$ORACLE_EXIT_CODE" -eq 19 ]]
 }
 
 runtime_cli_fixture() {
@@ -663,30 +664,53 @@ EOF
     [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
 }
 
-@test "ledger recovery: terminated detached worker retains a terminal failure" {
+@test "ledger recovery: terminated detached worker retains a completed review and its observed native exit" {
     runtime_cli_fixture harvest_success
     export APR_CLI_HARVEST_RELEASE_FILE="$TEST_DIR/release-harvest"
     capture_streams bash "$APR_SCRIPT" robot run 1 --compact
     [[ "$CAPTURED_STATUS" -eq 0 ]]
-    local ledger=.apr/rounds/default/round_1.meta.json owner id count
+    local ledger=.apr/rounds/default/round_1.meta.json owner id count metadata
     for count in {1..120}; do
         [[ ! -f "$APR_CLI_COUNT.harvesting" ]] || break
         sleep 0.05
     done
     [[ -f "$APR_CLI_COUNT.harvesting" ]]
+    # This completed session is still recoverable when its local harvest
+    # worker is interrupted. The original producer's zero is already known.
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/apr-normalized-1/meta.json"
+    jq '.status="completed"' "$metadata" > "$TEST_DIR/terminated-completed-session.json"
+    cp "$TEST_DIR/terminated-completed-session.json" "$metadata"
     owner=$(jq -r .owner_pid "$ledger")
     kill -TERM "$owner"
     touch "$APR_CLI_HARVEST_RELEASE_FILE"
-    for count in {1..120}; do
-        [[ $(jq -r .state "$ledger") == started ]] || break
+    for count in {1..200}; do
+        if jq -e '.retry_guard.status=="completed"' "$ledger" >/dev/null; then
+            case "$(apr_owner_state "$owner" "$ledger")" in
+                matched|pid_only) ;;
+                *) break ;;
+            esac
+        fi
         sleep 0.05
     done
     ledger_validate < "$ledger"
-    jq -e '.state=="failed" and .outcome.exit_code==143 and
-        .outcome.oracle_exit_code==0 and .execution.attempts_count==1' "$ledger"
+    jq -e '.state=="started" and .outcome.ok==null and .outcome.exit_code==null and
+        .outcome.oracle_exit_code==0 and .execution.attempts_count==1 and
+        .retry_guard.status=="completed" and .retry_guard.session_id=="apr-normalized-1" and
+        .retry_guard.conversation_id=="conversation-apr-normalized-1"' "$ledger"
     id=$(jq -r .run_id "$ledger")
+    [[ ! -e ".apr/runs/default/$id/terminal.meta.json" && ! -e .apr/rounds/default/round_1.md ]]
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    capture_streams bash "$APR_SCRIPT" robot recover "run:default:$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    jq -e --arg id "$id" '.run_id==$id and .state=="finished" and .outcome.exit_code==0 and
+        .outcome.oracle_exit_code==0 and .execution.attempts_count==1 and
+        .recovery.status=="recovered" and .recovery.oracle_exit_code==0 and
+        .recovery.producer_exit_unobserved==false' "$ledger"
     cmp "$ledger" ".apr/runs/default/$id/terminal.meta.json"
-    [[ ! -e .apr/rounds/default/round_1.md && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 ]]
+    validate_output_file .apr/rounds/default/round_1.md
 }
 
 @test "ledger recovery: queue and round ownership survive producer exit until harvest publication" {

@@ -1675,7 +1675,9 @@ oracle_failure_kind() {
 }
 
 ORACLE_FAILURE_KIND="ok"
-ORACLE_EXIT_CODE=0
+# Null means no native exit was observed for the current producer attempt.
+# A worker signal is a wrapper outcome, not evidence that Oracle exited zero.
+ORACLE_EXIT_CODE=null
 
 # Preserve both live streams and the actual Oracle exit, independently of tee.
 # A producer retry must start with an absent answer sink. Otherwise an exit-0
@@ -1873,6 +1875,9 @@ run_oracle_once() {
         print_error "Cannot retain producer launch counters; Oracle was not started"
         return 1
     fi
+    # Keep the preceding attempt's native status if retry setup refuses to
+    # launch, but never carry it into an interrupted new producer's outcome.
+    ORACLE_EXIT_CODE=null
     apr_run_event producer_starting "$APR_LEDGER_RECORD"
     if [[ -n "${APR_LAUNCH_READY_FILE:-}" ]]; then
         printf '%s\n' "$APR_ATTEMPTS_COUNT" > "$APR_LAUNCH_READY_FILE" 2>/dev/null || true
@@ -5742,7 +5747,7 @@ ledger_reset_execution() {
     APR_BUSY_WAIT_COUNT=0
     APR_BUSY_WAIT_TOTAL_MS=0
     APR_RETRY_REASONS='[]'
-    ORACLE_EXIT_CODE=0
+    ORACLE_EXIT_CODE=null
     ORACLE_FAILURE_KIND=ok
     ORACLE_RETRY_SESSION=''
 }
@@ -6713,7 +6718,7 @@ ledger_write_finish_success() {
         .trust.ack=$ack' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || return $?
     APR_LEDGER_RECORD="$candidate"
-    ledger_write_finish finished ok 0 "$output" "${ORACLE_EXIT_CODE:-0}"
+    ledger_write_finish finished ok 0 "$output" "${ORACLE_EXIT_CODE:-null}"
 }
 
 ledger_write_finish_error() {
@@ -6887,6 +6892,16 @@ apr_run_worker_owner() {
 apr_run_cleanup() {
     local result="$1" code="${APR_RUN_ERROR_CODE:-}" native=null
     trap - EXIT
+    # Interrupting the local worker does not cancel a submitted browser review.
+    # Use only the existing exact local session evidence; never contact Oracle
+    # from cleanup or turn a matching live/completed session into permission
+    # for --force or a restarted queue to submit the same round again.
+    if [[ "$APR_RUN_ACTIVE" == true && "$APR_ATTEMPTS_COUNT" -gt 0 &&
+          ( "$result" -eq 130 || "$result" -eq 143 ) ]] &&
+        ! oracle_session_held "$ORACLE_FAILURE_KIND" &&
+        jq -e '.state=="started"' "$APR_LEDGER_RECORD" >/dev/null 2>&1; then
+        oracle_hold_submitted_session || true
+    fi
     if [[ "$APR_RUN_ACTIVE" == true ]] && oracle_session_held "$ORACLE_FAILURE_KIND"; then
         APR_RUN_ACTIVE=false
         [[ "$APR_ATTEMPTS_COUNT" -eq 0 ]] || native=$ORACLE_EXIT_CODE
@@ -12596,22 +12611,22 @@ robot_run() (
         else
             completion_hint="Inspect the recorded outcome and collect it with apr robot result run:$workflow:$APR_LEDGER_RUN_ID"
             if [[ "$completion_code" == busy ]] && oracle_session_held "$result_kind"; then
-                completion_data=$(jq -c --arg exit "$result_oracle_exit" \
+                completion_data=$(jq -c \
                 --arg session "$(oracle_session_for_run)" --arg workflow "$workflow" --arg run_id "$APR_LEDGER_RUN_ID" \
                 --arg ledger "$APR_LEDGER_FILE" --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
                 --arg reason "oracle_$result_kind" '.+{reason:$reason,busy:true,status:"unresolved",policy:"hold",retry_after_ms:null,
                   session_id:(if $session=="" then null else $session end),workflow:$workflow,run_id:$run_id,
                   attach_target:("run:"+$workflow+":"+$run_id),ledger_path:$ledger,
-                  remote_host:(if $remote=="" then null else $remote end),oracle_exit:($exit|tonumber)}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
+                  remote_host:(if $remote=="" then null else $remote end),oracle_exit:.outcome.oracle_exit_code}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
                 completion_hint="The client exited with a review marked ${result_kind#session_}; inspect the retained run and use apr recover for a completed conversation"
             elif [[ "$completion_code" == busy && "$result_kind" == busy ]]; then
                 if [[ "$busy_policy" == enqueue && -f "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
                     if robot_queue_receipt; then return 0; fi
                 fi
-                completion_data=$(jq -c --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
+                completion_data=$(jq -c --arg policy "$busy_policy" \
                     --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
                     '.+{reason:"oracle_busy",busy:true,policy:$policy,remote_host:($remote|select(length>0) // null),
-                      retry_after_ms:null,oracle_exit:($exit|tonumber)}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
+                      retry_after_ms:null,oracle_exit:.outcome.oracle_exit_code}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
                 completion_hint="Oracle is busy; retry when the active review completes"
             elif [[ "$completion_code" == busy ]] && jq -e '.terminal and .outcome.code=="busy"' <<< "$completion_data" >/dev/null; then
                 completion_data=$(jq -c '.+{reason:"output_conflict"}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
