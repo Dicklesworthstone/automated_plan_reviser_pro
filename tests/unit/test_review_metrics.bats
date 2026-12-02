@@ -62,6 +62,83 @@ review_metrics_wait_file() {
     return 1
 }
 
+review_metrics_three_rounds() {
+    local round rounds=.apr/rounds/default
+    mkdir -p "$rounds"
+    printf 'Earlier architectural review.\nImportant different recommendation.\n' > "$rounds/round_1.md"
+    printf 'Revised design.\nExplicit validation and recovery.\n' > "$rounds/round_2.md"
+    cp "$rounds/round_2.md" "$rounds/round_3.md"
+    # As in the contention tests below, only input provenance is stubbed.
+    # The cache, selected answers, comparisons, locking and publication are real.
+    metrics_run_provenance() { printf '{}\n'; }
+    APR_RUN_WORKFLOW=default
+    APR_REPLAY_FILE_ARGS=(--file "$TEST_PROJECT/README.md" --file "$TEST_PROJECT/SPECIFICATION.md")
+    for round in 1 2 3; do
+        printf '{"round":%s,"finished_at":"2026-01-01T00:00:0%sZ","inputs":{"files":[]}}\n' \
+            "$round" "$round" > "$TEST_DIR/round_${round}.json"
+        APR_RUN_ROUND="$round" APR_RUN_OUTPUT_PATH="$rounds/round_${round}.md" APR_LEDGER_RECORD="$TEST_DIR/round_${round}.json"
+        record_completed_round_metrics
+    done
+}
+
+@test "review metrics: failed successor comparison preserves the whole previous report" {
+    review_metrics_three_rounds
+    local metrics
+    metrics=$(metrics_file_path default)
+    cp "$metrics" "$TEST_DIR/previous-report.json"
+    cp .apr/rounds/default/round_3.md .apr/rounds/default/round_1.md
+    APR_RUN_ROUND=1 APR_RUN_OUTPUT_PATH=.apr/rounds/default/round_1.md APR_LEDGER_RECORD="$TEST_DIR/round_1.json"
+
+    eval "$(declare -f calculate_round_changes | sed '1s/calculate_round_changes/review_metrics_real_changes/')"
+    calculate_round_changes() {
+        if [[ "$2" == 2 ]]; then
+            printf 'Injected successor read failure.\n' >&2
+            return 1
+        fi
+        review_metrics_real_changes "$@"
+    }
+    run record_completed_round_metrics
+    assert_failure
+    cmp "$metrics" "$TEST_DIR/previous-report.json"
+}
+
+@test "review metrics: rerun publishes row successor comparison and score in one snapshot" {
+    review_metrics_three_rounds
+    local metrics writer expected
+    metrics=$(metrics_file_path default)
+    cp "$metrics" "$TEST_DIR/previous-report.json"
+    cp .apr/rounds/default/round_3.md .apr/rounds/default/round_1.md
+    APR_RUN_ROUND=1 APR_RUN_OUTPUT_PATH=.apr/rounds/default/round_1.md APR_LEDGER_RECORD="$TEST_DIR/round_1.json"
+    REVIEW_METRICS_CALCULATED="$TEST_DIR/successor-calculated"
+    REVIEW_METRICS_RELEASE="$TEST_DIR/release-rerun"
+    eval "$(declare -f calculate_round_changes | sed '1s/calculate_round_changes/review_metrics_real_changes/')"
+    calculate_round_changes() {
+        local result
+        result=$(review_metrics_real_changes "$@") || return $?
+        if [[ "$2" == 2 ]]; then
+            touch "$REVIEW_METRICS_CALCULATED"
+            review_metrics_wait_file "$REVIEW_METRICS_RELEASE" || return 1
+        fi
+        printf '%s\n' "$result"
+    }
+    record_completed_round_metrics > "$TEST_DIR/rerun.log" 2>&1 &
+    writer=$!
+    REVIEW_METRICS_WORKERS=("$writer")
+    review_metrics_wait_file "$REVIEW_METRICS_CALCULATED"
+    # A lock-free reader must still see the complete old report at this point.
+    cmp "$metrics" "$TEST_DIR/previous-report.json"
+    touch "$REVIEW_METRICS_RELEASE"
+    wait "$writer"
+
+    expected=$(calculate_convergence_from_metrics "$(cat "$metrics")")
+    jq -e --argjson expected "$expected" '
+        [.rounds[].round]==[1,2,3] and
+        .rounds[0].output.char_count==.rounds[1].output.char_count and
+        .rounds[1].changes_from_previous.identical and
+        .convergence==$expected
+    ' "$metrics"
+}
+
 @test "review metrics: gaps skip failed rounds and rerunning an earlier round refreshes its next review" {
     review_metrics_oracle
     export REVIEW_METRICS_TEXT='Alpha review: preserve the initial architectural recommendations and provenance.'

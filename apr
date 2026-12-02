@@ -7824,6 +7824,7 @@ metrics_run_provenance() {
 record_completed_round_metrics() {
     local workflow="$APR_RUN_WORKFLOW" round="$APR_RUN_ROUND" output="$APR_RUN_OUTPUT_PATH"
     local readme spec implementation='' docs changes record confidence provenance selected_output
+    local current candidate next recorded_output successor_output convergence
     # apr_capture_replay_bundle orders --file/path pairs as README, optional
     # implementation, spec. These are this producer's retained inputs.
     case "${#APR_REPLAY_FILE_ARGS[@]}" in
@@ -7848,15 +7849,41 @@ record_completed_round_metrics() {
             verbose "Skipping superseded metrics for $workflow round $round"
             return 0
         fi
-        changes=$(calculate_round_changes "$workflow" "$round" "${output%/*}") || changes=null
+        changes=$(calculate_round_changes "$workflow" "$round" "${output%/*}") || return 1
         record=$(jq -c --argjson docs "$docs" --argjson changes "$changes" --argjson provenance "$provenance" '
             $provenance + {round,timestamp:.finished_at,output:$docs.output,changes_from_previous:$changes,
             documents:(reduce .inputs.files[] as $file ($docs|del(.output);
                 if .[$file.role] != null then .[$file.role].path=$file.path else . end))}' "$APR_LEDGER_RECORD") || return 1
-        metrics_merge_round_locked "$workflow" "$round" "$record" || return 1
-        metrics_refresh_successor_changes_locked "$workflow" "$round" "${output%/*}"
+        # A rerun changes this row and its successor's comparison together.
+        # Stage both and their convergence score before the only publication:
+        # readers and interrupted writers must never observe half a rerun.
+        if metrics_exists "$workflow"; then current=$(metrics_read "$workflow") || return 1
+        else current=$(metrics_default_json "$workflow") || return 1; fi
+        candidate=$(jq -c --argjson record "$record" --argjson round "$round" '
+            .rounds |= (map(select(.round!=$round))+[$record] | sort_by(.round))
+        ' <<< "$current") || return 1
+        next=$(jq -r --argjson round "$round" '[.rounds[].round | select(. > $round)] | min // empty' <<< "$candidate") || return 1
+        if [[ -n "$next" ]]; then
+            changes=null
+            recorded_output=$(jq -r --argjson next "$next" '.rounds[] | select(.round==$next) | .output.path // empty' <<< "$candidate") || return 1
+            if [[ -n "$recorded_output" ]]; then
+                successor_output=$(round_review_path "$workflow" "$next" "${output%/*}") || return 1
+                # A newer successor can be waiting to publish its own metrics.
+                # Do not attach its comparison to an older cached generation.
+                if [[ "$recorded_output" == "$successor_output" ]]; then
+                    changes=$(calculate_round_changes "$workflow" "$next" "${output%/*}") || return 1
+                fi
+            fi
+            candidate=$(jq -c --argjson next "$next" --argjson changes "$changes" '
+                .rounds |= map(if .round==$next then .changes_from_previous=$changes else . end)
+            ' <<< "$candidate") || return 1
+        fi
+        convergence=$(calculate_convergence_from_metrics "$candidate") || return 1
+        candidate=$(jq -c --argjson convergence "$convergence" --arg stamp "$(iso_timestamp)" '
+            .convergence=$convergence | .updated_at=$stamp
+        ' <<< "$candidate") || return 1
+        metrics_write_file "$workflow" "$candidate"
     ) || return 1
-    update_convergence_metrics "$workflow" || return 1
     confidence=$(metrics_read "$workflow" | jq -r '.convergence.confidence // 0') || return 1
     if awk -v c="$confidence" 'BEGIN {exit !(c >= 0.75)}'; then
         print_success "Specification appears to be converging (confidence: $confidence)"

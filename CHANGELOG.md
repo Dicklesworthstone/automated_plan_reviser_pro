@@ -12,6 +12,11 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ### Fixed
 
+- **Atomic rerun analytics**: Completing a review publishes its metrics, the
+  next review's comparison, and the convergence score in one snapshot under
+  the workflow lock. Failed comparisons leave the previous report intact;
+  readers cannot see a half-published rerun or a score from a different index.
+
 - **jq 1.6 compatibility in provenance and queue admission**: ACK parsing, Oracle
   composer verification, busy-to-queue handoff, and the resulting robot receipt
   now avoid reserved jq keyword bindings. On jq 1.6, these filters previously

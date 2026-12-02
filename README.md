@@ -821,9 +821,12 @@ before estimating stability again. The JSON reason `unverified_document_ack`
 identifies the affected round and the number of eligible reviews since it.
 Workflows with acknowledgements disabled can use the ordinary text metrics.
 
-Convergence writers calculate from the current round index while holding the
-workflow analytics lock. Concurrent reruns can therefore revise the evidence
-before a waiting writer publishes its score. Analytics writers use descriptor
+Completing a review publishes its round metrics, the next review's updated
+comparison, and the convergence score together. If collection or comparison
+fails, readers retain the previous complete report. Convergence writers
+calculate from the current round index while holding the workflow analytics
+lock. Concurrent reruns can therefore revise the evidence before a waiting
+writer publishes its score. Analytics writers use descriptor
 locks with `flock` or BSD `lockf`. The portable fallback waits up to five
 seconds for its owner. After an interrupted fallback writer, inspect the PID
 in `.apr/analytics/<workflow>/.metrics.lock` before clearing the file.
