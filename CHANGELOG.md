@@ -18,6 +18,12 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
   failed to compile, including ACK processing after a completed review. The
   same input, output, and queue evidence checks remain in force.
 
+- **Detached review outcomes**: Human background and robot launchers read the
+  exact retained run when a worker finishes during startup. Recovery and storage
+  failures, signal exits, and unresolved publication retain their recorded
+  result and stable collection target instead of being reported as a generic
+  failure to start Oracle.
+
 ---
 
 ## [v1.4.2](https://github.com/Dicklesworthstone/automated_plan_reviser_pro/releases/tag/v1.4.2) -- 2026-11-21

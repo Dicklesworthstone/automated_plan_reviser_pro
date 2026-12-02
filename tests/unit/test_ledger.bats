@@ -745,13 +745,23 @@ EOF
 @test "ledger integration: robot completed result and terminal record agree on owned output and run identity" {
     runtime_cli_fixture
     capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and (.data.status=="running" or .data.status=="completed")' <<< "$CAPTURED_STDOUT"
+    local launch="$CAPTURED_STDOUT" target ledger output_file
+    target=$(jq -er .data.result_target <<< "$launch")
+    ledger=$(jq -er .data.ledger_path <<< "$launch")
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --wait --timeout 30 --compact
     [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
-    assert_json_value "$CAPTURED_STDOUT" .data.status completed
-    local ledger
-    ledger=$(jq -r .data.ledger_path <<< "$CAPTURED_STDOUT")
+    jq -e --argjson launch "$launch" '.ok and .data.status=="completed" and .data.terminal and
+        .data.output_verified and .data.run_id==$launch.data.run_id and .data.result_target==$launch.data.result_target and
+        .data.execution.attempts_count==1 and .data.answer.sha256!=null and .data.answer.bytes>0' <<< "$CAPTURED_STDOUT"
     ledger_validate < "$ledger"
     [[ $(jq -r .data.run_id <<< "$CAPTURED_STDOUT") == "$(jq -r .run_id "$ledger")" ]]
     jq -e '.state=="finished" and .invocation.thinking_time=="heavy" and .execution.attempts_count==1' "$ledger"
+    output_file=$(jq -er .outcome.output_path "$ledger")
+    [[ $(jq -r .data.answer.sha256 <<< "$CAPTURED_STDOUT") == "$(document_sha256_stdin < "$output_file")" ]]
+    jq -e --slurpfile ledger "$ledger" '.data.outcome==$ledger[0].outcome and
+        .data.answer.sha256==$ledger[0].output_observation.sha256 and .data.answer.bytes==$ledger[0].output_observation.bytes' <<< "$CAPTURED_STDOUT"
     [[ $(jq -r .inputs.prompt_hash "$ledger") == "$(document_sha256_stdin < "$APR_CLI_COUNT.prompt")" ]]
 }
 

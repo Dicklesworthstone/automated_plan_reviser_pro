@@ -469,6 +469,9 @@ case "${1:-}" in
                 exit 7
             fi
             [[ -z "${SESSION_ORACLE_DELAY:-}" ]] || sleep "$SESSION_ORACLE_DELAY"
+            if [[ "${SESSION_ORACLE_SIGNAL_OWNER:-0}" == 1 ]]; then
+                kill -TERM "$PPID"
+            fi
             if [[ -n "${SESSION_ORACLE_RELEASE:-}" ]]; then
                 for i in {1..300}; do
                     [[ -e "$SESSION_ORACLE_RELEASE" ]] && break
@@ -506,6 +509,10 @@ if [[ -n "$out" ]]; then
         ln -s "$out.target" "$out"
     else
         printf '%s\n' "$answer" > "$out"
+    fi
+    if [[ "${SESSION_ORACLE_BLOCK_CAPTURE:-0}" == 1 ]]; then
+        # A directory/non-directory collision fails for root and normal users.
+        mkdir -p "${out%/*}/output.md/harvest.md"
     fi
     if [[ "${SESSION_ORACLE_CHANGE_IDENTITY:-0}" == 1 ]]; then
         jq '.browser.runtime.conversationId="changed-conversation"' "$sessions/$id/meta.json" > "$out.changed-meta"
@@ -1319,6 +1326,97 @@ assert_recovered_run() {
     jq -e '.state=="failed" and .recovery.status=="incomplete_output"' "$ledger"
     attempt=$(jq -r .recovery.attempt_path "$ledger")
     [[ -L "$attempt/harvest.md" && -s "$attempt/harvest.md.target" ]]
+}
+
+# Hold only the launcher's short startup polls until this real fixture worker
+# publishes its terminal record. Slow hosts must exercise immediate completion
+# deterministically without extending production waits or replacing finalizers.
+hold_launcher_for_terminal() {
+    APR_LAUNCH_TEST_REAL_SLEEP=$(command -v sleep)
+    export APR_LAUNCH_TEST_REAL_SLEEP
+    local bin_dir="$TEST_DIR/launch-observer"
+    mkdir -p "$bin_dir"
+    cat > "$bin_dir/sleep" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == 0.05 ]]; then
+    deadline=$((SECONDS + 60))
+    while ((SECONDS < deadline)); do
+        for terminal in .apr/runs/default/round_1.*/terminal.meta.json; do
+            if [[ -s "$terminal" ]]; then exec "$APR_LAUNCH_TEST_REAL_SLEEP" "$@"; fi
+        done
+        "$APR_LAUNCH_TEST_REAL_SLEEP" 0.01
+    done
+fi
+exec "$APR_LAUNCH_TEST_REAL_SLEEP" "$@"
+EOF
+    chmod +x "$bin_dir/sleep"
+    export PATH="$bin_dir:$PATH"
+}
+
+@test "launch completion: detached human preserves a real recovery storage failure" {
+    setup_session_oracle
+    hold_launcher_for_terminal
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_BLOCK_CAPTURE=1
+    capture_streams "$APR_SCRIPT" run 1 --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    [[ "$CAPTURED_STDERR" == *"APR_ERROR_CODE=config_error"* ]]
+    [[ "$CAPTURED_STDERR" != *"process failed to start"* ]]
+    local ledger=.apr/rounds/default/round_1.meta.json run_id
+    jq -e '.state=="failed" and .outcome.code=="config_error" and .outcome.exit_code==4 and
+        .outcome.oracle_exit_code==0 and .execution.attempts_count==1' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    [[ "$CAPTURED_STDERR" == *"run:default:$run_id"* ]]
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ $(grep -c -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "launch completion: robot preserves terminal code exit and exact result reference" {
+    setup_session_oracle
+    hold_launcher_for_terminal
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_BLOCK_CAPTURE=1
+    capture_streams "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.status=="failed" and .data.terminal and
+        .data.worker_exit_code==4 and .data.outcome.exit_code==4 and .data.outcome.oracle_exit_code==0 and
+        .data.execution.attempts_count==1 and .data.result_target==.data.attach_target and
+        .data.result_target==("run:default:"+.data.run_id) and (.data.log_file|type=="string")' <<< "$CAPTURED_STDOUT"
+    local launch="$CAPTURED_STDOUT" target
+    target=$(jq -r .data.result_target <<< "$launch")
+    capture_streams "$APR_SCRIPT" robot result "$target" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e --argjson launch "$launch" '.code==$launch.code and .data.run_id==$launch.data.run_id and
+        .data.outcome==$launch.data.outcome and .data.execution==$launch.data.execution' <<< "$CAPTURED_STDOUT"
+}
+
+@test "launch completion: robot preserves a real worker signal and retained execution" {
+    setup_session_oracle
+    hold_launcher_for_terminal
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_SIGNAL_OWNER=1 SESSION_ORACLE_VALID_OUTPUT=1
+    capture_streams "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 143 ]]
+    jq -e '.ok==false and .code=="internal_error" and .data.terminal and .data.status=="failed" and
+        .data.worker_exit_code==143 and .data.outcome.exit_code==143 and .data.execution.attempts_count==1 and
+        .data.result_target==("run:default:"+.data.run_id)' <<< "$CAPTURED_STDOUT"
+    local target; target=$(jq -r .data.result_target <<< "$CAPTURED_STDOUT")
+    capture_streams "$APR_SCRIPT" robot result "$target" --compact
+    [[ "$CAPTURED_STATUS" -eq 143 ]]
+    jq -e '.data.outcome.exit_code==143 and .data.execution.attempts_count==1' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "launch completion: unavailable or invalid evidence cannot become a startup failure or success" {
+    load_apr_functions
+    capture_streams apr_launch_result_data default round_1.missing 137
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.code=="config_error" and .exit_code==4 and .data.status=="evidence_unavailable" and
+        .data.terminal==false and .data.worker_exit_code==137 and .data.result_target=="run:default:round_1.missing"' <<< "$CAPTURED_STDOUT"
+    printf '{"state":"finished"}\n' > .apr/rounds/default/round_1.meta.json
+    local before; before=$(document_sha256_stdin < .apr/rounds/default/round_1.meta.json)
+    capture_streams apr_launch_result_data default round_1.missing 0
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.code=="config_error" and .exit_code==4 and .data.status=="evidence_unavailable" and
+        .data.worker_exit_code==0 and .data.terminal==false' <<< "$CAPTURED_STDOUT"
+    [[ "$before" == "$(document_sha256_stdin < .apr/rounds/default/round_1.meta.json)" && ! -d .apr/runs ]]
 }
 
 # Exercise the human CLI through a pseudo-terminal. script(1) on util-linux

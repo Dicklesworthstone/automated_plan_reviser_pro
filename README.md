@@ -1489,6 +1489,15 @@ a nonzero exit. Cancellation uses `internal_error` with the actual signal exit
 Oracle status is retained separately from the caller exit; legacy human and
 robot exits may differ until the broader error-contract work is complete.
 
+If a background worker finishes before its launcher returns, the launcher reads
+that exact run's retained outcome. Recovery/storage errors and worker signals
+keep their recorded code and exit status; a completed producer is not reported
+as a failure to start. Robot failures include the run/result reference, retained
+outcome and execution counters, log path, and observed `worker_exit_code`.
+An interrupted terminal publication remains unresolved (`busy`) until its
+evidence can be reconciled. Use the same result reference to inspect the review
+without submitting another one.
+
 Remote hosts contain only host/port authority, never user information, URLs,
 query parameters or tokens. Ledger metadata embeds no environment dump, raw
 configuration, cookies or prompt body. Oracle arguments redact authentication values

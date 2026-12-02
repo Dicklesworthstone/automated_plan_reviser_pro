@@ -8785,24 +8785,27 @@ run_round() (
                 } < "$result_file"
             fi
             release_lock 2>/dev/null || true
-            if [[ "$result_exit" -eq 0 && "$result_kind" == "ok" ]] && validate_output_file "$output_file"; then
+            local completion completion_code
+            completion=$(apr_launch_result_data "$workflow" "$APR_LEDGER_RUN_ID" "$result_exit") || return "$EXIT_CONFIG_ERROR"
+            completion_code=$(jq -r .code <<< "$completion") || return "$EXIT_CONFIG_ERROR"
+            result_exit=$(jq -r .exit_code <<< "$completion") || return "$EXIT_CONFIG_ERROR"
+            if [[ "$completion_code" == ok ]]; then
                 print_success "Oracle completed; output retained at $output_file"
                 return 0
             fi
             if oracle_session_held "$result_kind"; then
                 print_error "The Oracle client exited with a review marked ${result_kind#session_}; this round remains unresolved"
-                print_info "Inspect the retained run: apr attach run:$workflow:$APR_LEDGER_RUN_ID"
-                printf '%s\n' "APR_ERROR_CODE=busy" >&2
-                exit "$EXIT_BUSY_ERROR"
-            fi
-            if [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
+            elif [[ "$completion_code" == busy && "$result_kind" == busy ]]; then
                 print_error "Oracle is busy (Oracle exit ${result_oracle_exit:-unknown}); retry when the active review completes"
-                printf '%s\n' "APR_ERROR_CODE=busy" >&2
-                exit "$EXIT_BUSY_ERROR"
+            elif [[ "$completion_code" == busy ]]; then
+                print_error "Review completion remains unresolved; inspect its retained run before retrying"
+            else
+                print_error "Review worker finished with $completion_code (exit $result_exit; Oracle exit ${result_oracle_exit:-unknown})"
             fi
-            print_error "Oracle process failed to start"
-            print_info "Try running with --wait to see error output"
-            exit $EXIT_DEPENDENCY_ERROR
+            apr_emit_error_code_tag "$completion_code"
+            print_info "Inspect the retained run: apr run-status run:$workflow:$APR_LEDGER_RUN_ID"
+            print_info "Collect its result: apr result run:$workflow:$APR_LEDGER_RUN_ID"
+            return "$result_exit"
         fi
 
         background_lock_detach_parent "$oracle_pid"
@@ -9331,6 +9334,33 @@ apr_run_status_data() {
          + (if $answer==null then {} else {answer:$answer} end)
     ' || return "$EXIT_CONFIG_ERROR"
     [[ "$status" != output_unverified ]] || return "$EXIT_CONFIG_ERROR"
+}
+
+# A stopped worker is not proof of a startup failure or a successful review.
+# Read the exact retained generation using the same evidence as result queries.
+# Preserve its terminal exit (including signals); an interrupted publication or
+# missing terminal stays unresolved so a launcher cannot invite duplicate work.
+apr_launch_result_data() {
+    local workflow="$1" run_id="$2" worker_exit="$3" reference data result=0 code=ok
+    reference="run:$workflow:$run_id"
+    data=$(apr_run_status_data "$reference") || result=$?
+    if [[ "$result" -ne 0 ]]; then
+        code=config_error
+        result=$EXIT_CONFIG_ERROR
+        if [[ -z "$data" ]]; then
+            data=$(jq -nc --arg workflow "$workflow" --arg run "$run_id" --arg reference "$reference" \
+                '{workflow:$workflow,run_id:$run,status:"evidence_unavailable",terminal:false,
+                  attach_target:$reference,result_target:$reference}') || return "$EXIT_CONFIG_ERROR"
+        fi
+    elif jq -e '.terminal' <<< "$data" >/dev/null; then
+        code=$(jq -er .outcome.code <<< "$data") || return "$EXIT_CONFIG_ERROR"
+        result=$(jq -er .outcome.exit_code <<< "$data") || return "$EXIT_CONFIG_ERROR"
+    else
+        code=busy
+        result=$EXIT_BUSY_ERROR
+    fi
+    jq -c --arg code "$code" --argjson result "$result" --argjson worker_exit "$worker_exit" \
+        '{code:$code,exit_code:$result,data:(.+{worker_exit_code:$worker_exit})}' <<< "$data"
 }
 
 # Read from one descriptor so reruns cannot switch a follower to a different
@@ -12205,35 +12235,44 @@ robot_run() (
             } < "$result_file"
         fi
         release_lock 2>/dev/null || true
-        if [[ "$result_exit" -eq 0 && "$result_kind" == "ok" ]] && validate_output_file "$output_file"; then
+        local completion completion_code completion_data completion_hint
+        completion=$(apr_launch_result_data "$workflow" "$APR_LEDGER_RUN_ID" "$result_exit") || return "$EXIT_CONFIG_ERROR"
+        completion_code=$(jq -r .code <<< "$completion") || return "$EXIT_CONFIG_ERROR"
+        result_exit=$(jq -r .exit_code <<< "$completion") || return "$EXIT_CONFIG_ERROR"
+        completion_data=$(jq -c --arg log "$oracle_log" --arg ledger "$APR_LEDGER_FILE" \
+            --arg private "$APR_LEDGER_DIR/terminal.meta.json" \
+            '.data+{log_file:$log,ledger_path:$ledger,run_record_path:$private}' <<< "$completion") || return "$EXIT_CONFIG_ERROR"
+        if [[ "$completion_code" == ok ]]; then
             launch_status="completed"
-        elif oracle_session_held "$result_kind"; then
-            robot_fail busy "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" \
+        else
+            completion_hint="Inspect the recorded outcome and collect it with apr robot result run:$workflow:$APR_LEDGER_RUN_ID"
+            if [[ "$completion_code" == busy ]] && oracle_session_held "$result_kind"; then
+                completion_data=$(jq -c --arg exit "$result_oracle_exit" \
                 --arg session "$(oracle_session_for_run)" --arg workflow "$workflow" --arg run_id "$APR_LEDGER_RUN_ID" \
                 --arg ledger "$APR_LEDGER_FILE" --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
-                --arg reason "oracle_$result_kind" '{reason:$reason,busy:true,status:"unresolved",policy:"hold",retry_after_ms:null,
+                --arg reason "oracle_$result_kind" '.+{reason:$reason,busy:true,status:"unresolved",policy:"hold",retry_after_ms:null,
                   session_id:(if $session=="" then null else $session end),workflow:$workflow,run_id:$run_id,
                   attach_target:("run:"+$workflow+":"+$run_id),ledger_path:$ledger,
-                  remote_host:(if $remote=="" then null else $remote end),log_file:$log,oracle_exit:($exit|tonumber)}')" \
-                "The client exited with a review marked ${result_kind#session_}; inspect the retained run and use apr recover for a completed conversation"
-            return $?
-        elif [[ "$result_exit" -ne 0 && "$result_kind" == "busy" ]]; then
-            if [[ "$busy_policy" == enqueue && -f "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
-                if robot_queue_receipt; then return 0; fi
+                  remote_host:(if $remote=="" then null else $remote end),oracle_exit:($exit|tonumber)}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
+                completion_hint="The client exited with a review marked ${result_kind#session_}; inspect the retained run and use apr recover for a completed conversation"
+            elif [[ "$completion_code" == busy && "$result_kind" == busy ]]; then
+                if [[ "$busy_policy" == enqueue && -f "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
+                    if robot_queue_receipt; then return 0; fi
+                fi
+                completion_data=$(jq -c --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
+                    --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
+                    '.+{reason:"oracle_busy",busy:true,policy:$policy,remote_host:($remote|select(length>0) // null),
+                      retry_after_ms:null,oracle_exit:($exit|tonumber)}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
+                completion_hint="Oracle is busy; retry when the active review completes"
+            elif [[ "$completion_code" == busy ]] && jq -e '.terminal and .outcome.code=="busy"' <<< "$completion_data" >/dev/null; then
+                completion_data=$(jq -c '.+{reason:"output_conflict"}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
+                completion_hint="Output path became occupied; inspect this run's retained output before retrying"
+            elif [[ "$completion_code" == busy ]]; then
+                completion_hint="Review completion remains unresolved or output publication conflicted; inspect the retained run before retrying"
             fi
-            robot_fail "busy" "$(jq -nc --arg log "$oracle_log" --arg exit "$result_oracle_exit" --arg policy "$busy_policy" \
-                --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
-                '{reason:"oracle_busy", busy:true, policy:$policy, remote_host:($remote|select(length>0) // null),
-                  retry_after_ms:null, log_file:$log, oracle_exit:($exit | tonumber)}')" \
-                "Oracle is busy; retry when the active review completes"
-            return $?
-        elif [[ "$result_exit" -eq 12 && -r "$APR_LEDGER_DIR/terminal.meta.json" ]] &&
-            jq -e --arg id "$APR_LEDGER_RUN_ID" '.run_id==$id and .outcome.code=="busy"' "$APR_LEDGER_DIR/terminal.meta.json" >/dev/null; then
-            robot_fail busy '{"reason":"output_conflict"}' "Output path became occupied; inspect this run's retained output before retrying"
-            return $?
-        else
-            robot_fail "internal_error" '{"reason":"process_start_failed"}' "Oracle process failed to start immediately"
-            return $?
+            robot_json false "$completion_code" "$completion_data" "$completion_hint"
+            apr_emit_error_code_tag "$completion_code"
+            return "$result_exit"
         fi
     else
         background_lock_detach_parent "$oracle_pid"
