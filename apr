@@ -2219,12 +2219,12 @@ oracle_session_for_run() {
 }
 
 oracle_session_held() {
-    [[ "$1" == session_running || "$1" == session_completed ]]
+    [[ "$1" == session_running || "$1" == session_completed || "$1" == session_uncertain ]]
 }
 
 # A client failure can outlive submission or arrive after generation completes.
 # Only the current attempt's private sink and inventory can identify the review.
-oracle_hold_submitted_session() {
+oracle_identified_session_observation() {
     local marker inventory session_id metadata evidence status capture
     [[ -n "${APR_LEDGER_DIR:-}" && -n "${APR_RUN_OUTPUT:-}" && -n "${APR_LEDGER_RECORD:-}" ]] || return 1
     marker="$APR_LEDGER_DIR/oracle-session-start"
@@ -2241,7 +2241,14 @@ oracle_hold_submitted_session() {
             (.status|IN("running","completed")) and (.mode // .options.mode)=="browser") |
         (.createdAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $created |
         select($created >= $start and $created <= $now) |
-        {session_id:.id,status:.status,created_at:.createdAt,observed_at:$observed}
+        ([.browser.runtime.conversationId, .browser.harvest.conversationId,
+          ((.browser.runtime.tabUrl // "") | try capture("/c/(?<id>[^/?#]+)").id catch null),
+          ((.browser.harvest.url // "") | try capture("/c/(?<id>[^/?#]+)").id catch null)] |
+         map(select(.!=null and .!="")) | unique) as $conversations |
+        select(($conversations|length)<=1 and all($conversations[];type=="string")) |
+        {session_id:.id,status:.status,created_at:.createdAt,observed_at:$observed,
+         conversation_id:($conversations[0] // null),
+         submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
     ' "$metadata" 2>/dev/null) || return 1
     status=$(jq -r .status <<< "$evidence") || return 1
     if [[ "$status" == completed ]]; then
@@ -2252,12 +2259,91 @@ oracle_hold_submitted_session() {
             .+($capture|{conversation_id,submitted_prompt_hash})' <<< "$evidence") || return 1
     fi
     [[ "$(cat "$marker")" == "$inventory" && "$(oracle_session_for_run)" == "$session_id" ]] || return 1
+    printf '%s\n' "$evidence"
+}
+
+# Failure to identify one recoverable conversation is not proof that Oracle
+# refused submission. Retain every fresh exact-sink candidate before attempting
+# the stricter identity check, so ambiguity cannot disappear during a recheck.
+oracle_hold_submitted_session() {
+    local marker inventory started now directory name candidate candidates='[]'
+    local evidence='' reason status session_id stable=true identified=false
+    local -A existing=()
+    [[ -n "${APR_LEDGER_DIR:-}" && -n "${APR_RUN_OUTPUT:-}" && -n "${APR_LEDGER_RECORD:-}" ]] || return 1
+    marker="$APR_LEDGER_DIR/oracle-session-start"
+    [[ -f "$marker" && -r "$marker" && ! -L "$marker" ]] || return 1
+    inventory=$(cat "$marker") || return 1
+    IFS= read -r started <<< "$inventory" || return 1
+    [[ "$started" =~ ^[0-9]+$ ]] || return 1
+    while IFS= read -r name; do
+        [[ -z "$name" ]] || existing["$name"]=1
+    done <<< "$inventory"
+    now=$(date +%s) || return 1
+    for directory in "${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/"*; do
+        [[ -f "$directory/meta.json" && ! -L "$directory" && ! -L "$directory/meta.json" ]] || continue
+        name="${directory##*/}"
+        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ && -z "${existing[$name]+present}" ]] || continue
+        candidate=$(jq -sce --arg id "$name" --arg output "$APR_RUN_OUTPUT" \
+            --argjson start "$started" --argjson now "$now" '
+            select(length==1) | .[0] | select(type=="object") |
+            (.createdAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $created |
+            select(.id==$id and .options.writeOutputPath==$output and $created >= $start and $created <= $now) |
+            ([.browser.runtime.conversationId, .browser.harvest.conversationId,
+              ((.browser.runtime.tabUrl // "") | try capture("/c/(?<id>[^/?#]+)").id catch null),
+              ((.browser.harvest.url // "") | try capture("/c/(?<id>[^/?#]+)").id catch null)] |
+             map(select(.!=null and .!="")) | unique) as $conversations |
+            {session_id:.id,created_at:.createdAt,status,mode:(.mode // .options.mode),
+             conversation_ids:($conversations|map(select(type=="string"))),
+             conversation_identity_valid:all($conversations[];type=="string"),
+             submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
+        ' "$directory/meta.json" 2>/dev/null) || continue
+        candidates=$(jq -nc --argjson all "$candidates" --argjson candidate "$candidate" '$all+[$candidate]') || return 1
+    done
+    # An old/unrelated/error-only session is not evidence of a useful review.
+    # Preserve ordinary transient retries when no fresh submission is observed.
+    jq -e 'any(.[];.mode=="browser" and (.status|IN("running","completed")))' <<< "$candidates" >/dev/null || return 1
+    [[ "$(cat "$marker")" == "$inventory" ]] || stable=false
+    reason=$(jq -r --argjson stable "$stable" '
+        if $stable|not then "inventory_changed"
+        elif length!=1 then "session_ambiguous"
+        elif (.[0].conversation_identity_valid|not) or (.[0].conversation_ids|length)>1 then "conversation_ambiguous"
+        elif .[0].status=="completed" and (.[0].conversation_ids|length)==0 then "conversation_unavailable"
+        else "identity_changed" end
+    ' <<< "$candidates") || return 1
+    if [[ "$reason" == identity_changed ]] && evidence=$(oracle_identified_session_observation); then
+        # A second read may identify a different session or conversation. Keep
+        # the first observation instead of silently choosing that replacement.
+        if [[ "$(cat "$marker")" == "$inventory" ]] &&
+            jq -e --argjson seen "$(jq -c '.[0]' <<< "$candidates")" '
+                .session_id==$seen.session_id and .created_at==$seen.created_at and
+                (if $seen.status=="completed" then .status=="completed" else true end) and
+                (if ($seen.conversation_ids|length)==1 then
+                    .conversation_id==$seen.conversation_ids[0] else true end) and
+                (if $seen.submitted_prompt_hash!=null then
+                    .submitted_prompt_hash==$seen.submitted_prompt_hash else true end)
+            ' <<< "$evidence" >/dev/null; then
+            identified=true
+        fi
+    fi
+    if [[ "$identified" != true ]]; then
+        evidence=$(jq -nc --arg reason "$reason" --arg observed "$(iso_timestamp)" --argjson candidates "$candidates" '
+            {status:"uncertain",reason:$reason,observed_at:$observed,candidates:$candidates,
+             session_id:(if ($candidates|length)==1 then $candidates[0].session_id else null end),
+             created_at:(if ($candidates|length)==1 then $candidates[0].created_at else null end)}
+        ') || return 1
+    fi
+    status=$(jq -r .status <<< "$evidence") || return 1
+    session_id=$(jq -r '.session_id // empty' <<< "$evidence") || return 1
     ORACLE_RETRY_SESSION="$evidence"
     ORACLE_FAILURE_KIND="session_$status"
-    print_warning "Oracle session $session_id is marked $status after its client exited; refusing another review"
-    if [[ "$status" == completed ]]; then
+    if [[ "$status" == uncertain ]]; then
+        print_warning "Oracle submission is uncertain ($reason); refusing another review"
+        print_info "Inspect retained submission evidence: apr run-status run:$APR_RUN_WORKFLOW:$APR_LEDGER_RUN_ID"
+    elif [[ "$status" == completed ]]; then
+        print_warning "Oracle session $session_id is marked $status after its client exited; refusing another review"
         print_info "Recover the completed conversation: apr recover run:$APR_RUN_WORKFLOW:$APR_LEDGER_RUN_ID"
     else
+        print_warning "Oracle session $session_id is marked $status after its client exited; refusing another review"
         print_info "Inspect the retained run: apr attach run:$APR_RUN_WORKFLOW:$APR_LEDGER_RUN_ID"
     fi
     return 0
@@ -2302,11 +2388,20 @@ recovery_session_evidence() {
 recovery_session_matches_guard() {
     local record="$1" evidence="$2"
     jq -e --argjson evidence "$evidence" '
-        if has("retry_guard") or (.oracle_failure_kind|IN("session_running","session_completed")) then
+        if has("retry_guard") or (.oracle_failure_kind|IN("session_running","session_completed","session_uncertain")) then
             .retry_guard | type=="object" and
-                (.status=="running" or (.status=="completed" and
+                ((.status=="running" and
+                    (.conversation_id==null or .conversation_id==$evidence.conversation_id) and
+                    (.submitted_prompt_hash==null or .submitted_prompt_hash==$evidence.submitted_prompt_hash)) or
+                 (.status=="completed" and
                     (.conversation_id|type=="string" and length>0) and .conversation_id==$evidence.conversation_id and
-                    .submitted_prompt_hash==$evidence.submitted_prompt_hash)) and
+                    .submitted_prompt_hash==$evidence.submitted_prompt_hash) or
+                 (.status=="uncertain" and .reason=="conversation_unavailable" and
+                    (.candidates|type=="array" and length==1) and
+                    .session_id==.candidates[0].session_id and .created_at==.candidates[0].created_at and
+                    (.candidates[0] | .mode=="browser" and .status=="completed" and
+                        .conversation_identity_valid==true and .conversation_ids==[] and
+                        (.submitted_prompt_hash==null or .submitted_prompt_hash==$evidence.submitted_prompt_hash)))) and
                 (.session_id|type=="string" and test("^[a-zA-Z0-9][a-zA-Z0-9_-]*$")) and
                 .session_id==$evidence.id and
                 (.created_at|type=="string" and length>0) and .created_at==$evidence.createdAt
@@ -5122,9 +5217,10 @@ apr_active_run_data() {
     owner=$(jq -r '.owner_pid // empty' <<< "$record")
     case "$(apr_owner_state "$owner" "$record")" in matched|pid_only) status=running ;; esac
     jq -c --arg ledger "$canonical" --arg status "$status" '
-        {workflow,round,run_id,ledger_path:$ledger,busy:true,status:$status,
+        . as $record | {workflow,round,run_id,ledger_path:$ledger,busy:true,status:$status,
          kind:(if $status=="running" then "session_already_running" else "run_unresolved" end),
          attach_target:("run:"+.workflow+":"+.run_id),result_target:("run:"+.workflow+":"+.run_id),pid:(.owner_pid // null)}
+         + (if $record.state=="started" and $record.retry_guard.status=="uncertain" then {submission_hold:$record.retry_guard} else {} end)
     ' <<< "$record"
 }
 
@@ -8711,7 +8807,11 @@ run_round() (
             if [[ "$guard_result" -eq "$EXIT_BUSY_ERROR" ]]; then
                 print_error "This round has an active or unresolved execution; no duplicate review was started"
                 attach_target=$(jq -r '.attach_target // empty' <<< "$guard_data")
-                [[ -z "$attach_target" ]] || print_info "Inspect the retained run: apr attach $attach_target"
+                if jq -e '.submission_hold!=null' <<< "$guard_data" >/dev/null; then
+                    print_info "Inspect retained submission evidence: apr run-status $attach_target"
+                else
+                    [[ -z "$attach_target" ]] || print_info "Inspect the retained run: apr attach $attach_target"
+                fi
             elif [[ "$guard_result" -ne 1 ]]; then
                 print_error "Cannot inspect existing run ownership; resolve the local lock/configuration error before retrying"
             elif [[ "$resume" == true ]]; then
@@ -9096,7 +9196,11 @@ run_round() (
             apr_run_finish "$oracle_exit" || true
             if oracle_session_held "$ORACLE_FAILURE_KIND"; then
                 print_error "The Oracle client exited with a review marked ${ORACLE_FAILURE_KIND#session_}; this round remains unresolved"
-                print_info "Inspect the retained run: apr attach run:$workflow:$APR_LEDGER_RUN_ID"
+                if [[ "$ORACLE_FAILURE_KIND" == session_uncertain ]]; then
+                    print_info "Inspect retained submission evidence: apr run-status run:$workflow:$APR_LEDGER_RUN_ID"
+                else
+                    print_info "Inspect the retained run: apr attach run:$workflow:$APR_LEDGER_RUN_ID"
+                fi
                 printf '%s\n' "APR_ERROR_CODE=busy" >&2
             elif [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
                 print_error "Oracle is busy after ${elapsed_fmt}; retry when the active review completes"
@@ -10008,7 +10112,7 @@ apr_run_status_data() {
         --arg recovered "$recovered_target" \
         --argjson terminal "$terminal" --argjson current "$current_run" --argjson signalable "$pid_signalable" \
         --argjson verified "$verified" --arg owner_state "$owner_state" '
-        .[1] as $answer | .[0] | {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
+        .[1] as $answer | .[0] as $record | $record | {schema_version:"1.0.0",workflow,round,run_id,state,status:$status,terminal:$terminal,
          current:$current,record_path:$source,attach_target:$reference,result_target:$reference,started_at,finished_at,duration_ms,
          owner_pid:(.owner_pid // null),owner_pid_signalable:$signalable,
          owner_identity_status:(if $owner_state=="" then null else $owner_state end),remote_liveness:"unknown",
@@ -10017,6 +10121,7 @@ apr_run_status_data() {
          composer_transcript:(.trust.composer_transcript // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
+         + (if $record.state=="started" and $record.retry_guard.status=="uncertain" then {submission_hold:$record.retry_guard} else {} end)
          + (if $deferred!="" then {deferred_result_target:$deferred} else {} end)
          + (if $recovered!="" then {recovered_result_target:$recovered} else {} end)
          + (if $answer==null then {} else {answer:$answer} end)
@@ -10248,6 +10353,14 @@ cmd_run_status() {
         jq -r '"Run \(.run_id): \(.status) (remote liveness unknown)",
             "Record: \(.record_path)", "Attempts: \(.execution.attempts_count)",
             (if .status=="completed" then "Output: \(.outcome.output_path)"
+             elif .submission_hold!=null then
+                "Submission hold: \(.submission_hold.reason)",
+                (.submission_hold.candidates[] |
+                    "Candidate: \(.session_id) (\(.status), created \(.created_at))"),
+                "Inspect a deliberately selected candidate with: apr attach <session-id>",
+                (if .submission_hold.reason=="conversation_unavailable" then
+                    "Once the original conversation metadata is available: apr recover \(.attach_target)"
+                 else "Retained identity conflicts require investigation; disappearing candidates do not authorize automatic recovery." end)
              elif .status=="unresolved" then "Inspect: apr attach \(.attach_target); recover if the original review completed"
              elif .status=="publication_pending" then "Terminal publication incomplete; inspect retained records before reuse"
              elif .terminal then "Outcome: \(.outcome.code) (exit \(.outcome.exit_code))" else empty end)' <<< "$data" >&2
@@ -10260,7 +10373,7 @@ attach_session() {
     # Run references defer identification until attach time (e.g. slow npx
     # startup), and follow retries without treating the requested slug as ID.
     if [[ "$session" == run:* ]]; then
-        local reference="${session#run:}" workflow run_id directory
+        local reference="${session#run:}" workflow run_id directory observation
         workflow="${reference%%:*}"
         run_id="${reference#*:}"
         if [[ ! "$workflow" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ||
@@ -10271,6 +10384,15 @@ attach_session() {
         directory="$CONFIG_DIR/runs/$workflow/$run_id"
         [[ -d "$directory" && ! -L "$directory" ]] || { print_error "APR run not found"; return "$EXIT_CONFIG_ERROR"; }
         directory=$(cd "$directory" && pwd -P) || return "$EXIT_CONFIG_ERROR"
+        if ! observation=$(apr_run_status_data "$session"); then
+            print_error "Cannot verify this retained run before attaching; inspect its ledger"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        if jq -e '.state=="started" and .submission_hold!=null' <<< "$observation" >/dev/null; then
+            print_error "Submission identity is uncertain; automatic attachment cannot choose a conversation"
+            print_info "Inspect the retained candidates with: apr run-status $session"
+            return "$EXIT_CONFIG_ERROR"
+        fi
         session=$(resolve_oracle_session_id "$directory/output.md" "$directory/oracle-session-start")
         [[ -n "$session" ]] || { print_error "Oracle session identity is not yet verified for this APR run"; return "$EXIT_CONFIG_ERROR"; }
     fi
@@ -12864,7 +12986,11 @@ robot_run() (
             guard_hint="Active or unresolved execution; inspect the retained run without launching a duplicate"
             local attach_target
             attach_target=$(jq -r '.attach_target // empty' <<< "$guard_data")
-            [[ -z "$attach_target" ]] || guard_hint="Inspect the retained run: apr attach $attach_target"
+            if jq -e '.submission_hold!=null' <<< "$guard_data" >/dev/null; then
+                guard_hint="Inspect retained submission evidence: apr run-status $attach_target"
+            else
+                [[ -z "$attach_target" ]] || guard_hint="Inspect the retained run: apr attach $attach_target"
+            fi
         fi
         robot_fail "$guard_code" "$guard_data" "$guard_hint"
         return $?
@@ -13087,10 +13213,14 @@ robot_run() (
                 --arg session "$(oracle_session_for_run)" --arg workflow "$workflow" --arg run_id "$APR_LEDGER_RUN_ID" \
                 --arg ledger "$APR_LEDGER_FILE" --arg remote "$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")" \
                 --arg reason "oracle_$result_kind" '.+{reason:$reason,busy:true,status:"unresolved",policy:"hold",retry_after_ms:null,
-                  session_id:(if $session=="" then null else $session end),workflow:$workflow,run_id:$run_id,
+                  session_id:(if .submission_hold!=null then .submission_hold.session_id
+                      elif $session=="" then null else $session end),workflow:$workflow,run_id:$run_id,
                   attach_target:("run:"+$workflow+":"+$run_id),ledger_path:$ledger,
                   remote_host:(if $remote=="" then null else $remote end),oracle_exit:.outcome.oracle_exit_code}' <<< "$completion_data") || return "$EXIT_CONFIG_ERROR"
                 completion_hint="The client exited with a review marked ${result_kind#session_}; inspect the retained run and use apr recover for a completed conversation"
+                if [[ "$result_kind" == session_uncertain ]]; then
+                    completion_hint="Inspect submission_hold with apr run-status run:$workflow:$APR_LEDGER_RUN_ID; ambiguous observations cannot authorize another review or automatic attachment"
+                fi
             elif [[ "$completion_code" == busy && "$result_kind" == busy ]]; then
                 if [[ "$busy_policy" == enqueue && -f "$APR_LEDGER_DIR/terminal.meta.json" ]]; then
                     if robot_queue_receipt; then return 0; fi

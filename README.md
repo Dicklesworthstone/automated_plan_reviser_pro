@@ -1110,6 +1110,37 @@ round. Robot responses expose `reason: "oracle_session_running"`,
 `status: "unresolved"`, and the exact attach target. The observation describes
 Oracle's local record; it does not certify remote liveness or completed output.
 
+A fresh session can show that a review may have been submitted without identifying
+one recoverable conversation. APR retains a `session_uncertain` hold when multiple
+new sessions name the same private output, a completed session lacks conversation
+metadata, or observed identities conflict or change during verification. The run
+stays nonterminal, retains its actual native exit and execution counters, and
+cannot be retried, deferred as an ordinary busy refusal, replaced with `--force`,
+or bypassed by restarting the queue.
+
+`apr run-status run:<workflow>:<run-id>` shows the hold reason and retained
+candidate IDs. Robot run-status, result, and refused resume responses expose the
+same evidence as `submission_hold` while the run remains held. Automatic
+`apr attach run:...` refuses an uncertain identity. An operator can deliberately
+inspect a candidate with `apr attach <session-id>`; doing so does not clear the
+hold or authorize another submission.
+
+If the sole original completed session was missing its conversation metadata,
+`apr recover` can harvest it after that metadata becomes available. The original
+session ID and creation timestamp must still match, as must any previously
+observed prompt hash. Already observed conversation identities are retained too,
+including while a session is running. Substituted sessions, recreated IDs,
+changed known conversations, and changed known prompt hashes cannot qualify.
+A recorded conflict between multiple sessions or conversations stays unresolved
+even if one candidate later disappears. Successful recovery removes the active
+`submission_hold` from status responses and retains the original observation in
+the run ledger.
+
+These checks use readable, schema-valid local metadata with the exact private
+output destination and creation evidence from the current attempt. They do not
+establish whether a remote-only session or malformed/incomplete metadata file
+represents accepted work.
+
 The same local identity check runs when an APR worker receives `SIGINT` or
 `SIGTERM`. Interrupting the client does not prove that its browser review was
 canceled. A matching running review or completed conversation stays available

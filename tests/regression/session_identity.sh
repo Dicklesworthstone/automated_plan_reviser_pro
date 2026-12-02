@@ -11,7 +11,7 @@ command -v jq >/dev/null || { echo 'jq is required' >&2; exit 1; }
 
 # Isolate the real functions, rather than mock/reimplement the resolver or run
 # APR's CLI entry point. Top-level closing braces delimit these shell functions.
-for name in oracle_session_snapshot resolve_oracle_session_id oracle_session_for_run oracle_hold_submitted_session recovery_session_evidence iso_timestamp; do
+for name in oracle_session_snapshot resolve_oracle_session_id oracle_session_for_run oracle_identified_session_observation oracle_hold_submitted_session recovery_session_evidence recovery_session_matches_guard iso_timestamp; do
     definition=$(awk -v name="$name" '
         $0 == name "() {" { inside=1 }
         inside { print }
@@ -79,7 +79,7 @@ case_running_retry_guard() {
 
 case_running_retry_guard_untrusted() {
     local change
-    for change in '.status="completed"' '.status="error"' '.mode="api"' '.id="different"' \
+    for change in '.status="error"' '.mode="api"' '.id="different"' \
         '.options.writeOutputPath="/unrelated/output.md"' '.createdAt="2020-01-01T00:00:00Z"' 'del(.createdAt)'; do
         reset_case "running-guard-${change//\//_}"
         oracle_session_snapshot "$MARKER"
@@ -97,8 +97,10 @@ case_running_retry_guard_untrusted() {
     oracle_session_snapshot "$MARKER"
     session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
     session apr-running-review-2 "$APR_RUN_OUTPUT" "$CREATED" running
-    if oracle_hold_submitted_session; then return 1; fi
-    [[ "$ORACLE_FAILURE_KIND" == oracle_error && -z "$ORACLE_RETRY_SESSION" ]]
+    oracle_hold_submitted_session
+    [[ "$ORACLE_FAILURE_KIND" == session_uncertain ]]
+    jq -e '.status=="uncertain" and .reason=="session_ambiguous" and
+        .session_id==null and (.candidates|length)==2' <<< "$ORACLE_RETRY_SESSION" >/dev/null
 }
 
 case_normalized_collision() {
@@ -256,10 +258,62 @@ case_unsafe_identity() {
     expect ''
 }
 
+
+case_uncertain_submission_observations() {
+    reset_case completed-without-conversation
+    oracle_session_snapshot "$MARKER"
+    session apr-completed-review
+    oracle_hold_submitted_session
+    [[ "$ORACLE_FAILURE_KIND" == session_uncertain ]]
+    jq -e '.status=="uncertain" and .reason=="conversation_unavailable" and
+        .session_id=="apr-completed-review" and .candidates[0].conversation_ids==[]' <<< "$ORACLE_RETRY_SESSION" >/dev/null
+
+    reset_case running-conversation-pin
+    oracle_session_snapshot "$MARKER"
+    session apr-pinned-review "$APR_RUN_OUTPUT" "$CREATED" running
+    command jq '.browser.runtime={conversationId:"conversation-A",submittedPromptHash:"prompt-A"}' \
+        "$ORACLE_HOME_DIR/sessions/apr-pinned-review/meta.json" > "$CASE/changed.json"
+    cp "$CASE/changed.json" "$ORACLE_HOME_DIR/sessions/apr-pinned-review/meta.json"
+    oracle_hold_submitted_session
+    [[ "$ORACLE_FAILURE_KIND" == session_running ]]
+    jq -e '.conversation_id=="conversation-A" and .submitted_prompt_hash=="prompt-A"' <<< "$ORACLE_RETRY_SESSION" >/dev/null
+    jq -nc --argjson guard "$ORACLE_RETRY_SESSION" '{retry_guard:$guard}' > "$APR_LEDGER_RECORD"
+    local evidence
+    evidence=$(jq -nc --arg created "$CREATED" \
+        '{id:"apr-pinned-review",createdAt:$created,conversation_id:"conversation-A",submitted_prompt_hash:"prompt-A"}')
+    recovery_session_matches_guard "$APR_LEDGER_RECORD" "$evidence"
+    if recovery_session_matches_guard "$APR_LEDGER_RECORD" "$(jq '.conversation_id="conversation-B"' <<< "$evidence")"; then return 1; fi
+    if recovery_session_matches_guard "$APR_LEDGER_RECORD" "$(jq '.submitted_prompt_hash="prompt-B"' <<< "$evidence")"; then return 1; fi
+}
+
+case_running_conversation_changes_during_scan() {
+    reset_case conversation-changes-during-scan
+    oracle_session_snapshot "$MARKER"
+    session apr-changing-review "$APR_RUN_OUTPUT" "$CREATED" running
+    command jq '.browser.runtime={conversationId:"conversation-A",submittedPromptHash:"prompt-A"}' \
+        "$ORACLE_HOME_DIR/sessions/apr-changing-review/meta.json" > "$CASE/changed.json"
+    cp "$CASE/changed.json" "$ORACLE_HOME_DIR/sessions/apr-changing-review/meta.json"
+    jq() {
+        if [[ "${1:-}" == -sce && "$*" == *'--arg observed'* ]]; then
+            command jq '.status="completed" |
+                .browser.runtime={conversationId:"conversation-B",submittedPromptHash:"prompt-B"}' \
+                "$ORACLE_HOME_DIR/sessions/apr-changing-review/meta.json" > "$CASE/replaced.json"
+            cp "$CASE/replaced.json" "$ORACLE_HOME_DIR/sessions/apr-changing-review/meta.json"
+        fi
+        command jq "$@"
+    }
+    oracle_hold_submitted_session
+    [[ "$ORACLE_FAILURE_KIND" == session_uncertain ]]
+    jq -e '.reason=="identity_changed" and .session_id=="apr-changing-review" and
+        .candidates[0].status=="running" and .candidates[0].conversation_ids==["conversation-A"] and
+        .candidates[0].submitted_prompt_hash=="prompt-A"' <<< "$ORACLE_RETRY_SESSION" >/dev/null
+}
+
 cases=(normalized_collision preexisting_rewritten creation_evidence destination_and_id
        ambiguous retry interleaved_producers snapshot_changes_during_scan
        atomic_metadata_publication symlinks invalid_inventory unsafe_identity
-       running_retry_guard running_retry_guard_untrusted)
+       running_retry_guard running_retry_guard_untrusted
+       uncertain_submission_observations running_conversation_changes_during_scan)
 if (( $# > 0 )); then
     requested="$1"
     found=false

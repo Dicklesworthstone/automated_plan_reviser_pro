@@ -12,6 +12,13 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ### Fixed
 
+- **Hold uncertain submitted reviews**: Fresh Oracle session evidence with missing,
+  conflicting, or changing conversation identity now retains the run instead of
+  starting another paid producer. Status exposes the original observations, and
+  forced reruns, busy deferral, queue retries, and automatic attachment cannot
+  bypass them. Recovery accepts newly available metadata only for the sole
+  original completed session and preserves every previously observed identity.
+
 - **Atomic rerun analytics**: Completing a review publishes its metrics, the
   next review's comparison, and the convergence score in one snapshot under
   the workflow lock. Failed comparisons leave the previous report intact;

@@ -454,6 +454,22 @@ case "${1:-}" in
                 --arg status "$state" \
                 '{id:$id,createdAt:$created,status:$status,mode:"browser",options:{writeOutputPath:$out,slug:$id},
                   browser:{runtime:{conversationId:("conversation-"+$id)}}}' > "$sessions/$id/meta.json"
+            if [[ "${SESSION_ORACLE_CONVERSATION:-}" == missing ]]; then
+                jq 'del(.browser.runtime.conversationId)' "$sessions/$id/meta.json" > "$sessions/$id/changed.json"
+                cp "$sessions/$id/changed.json" "$sessions/$id/meta.json"
+            elif [[ "${SESSION_ORACLE_CONVERSATION:-}" == ambiguous ]]; then
+                jq '.browser.harvest.conversationId="another-conversation"' "$sessions/$id/meta.json" > "$sessions/$id/changed.json"
+                cp "$sessions/$id/changed.json" "$sessions/$id/meta.json"
+            fi
+            if [[ -n "${SESSION_ORACLE_SUBMITTED_HASH:-}" ]]; then
+                jq --arg hash "$SESSION_ORACLE_SUBMITTED_HASH" '.browser.runtime.submittedPromptHash=$hash' "$sessions/$id/meta.json" > "$sessions/$id/changed.json"
+                cp "$sessions/$id/changed.json" "$sessions/$id/meta.json"
+            fi
+            if [[ "${SESSION_ORACLE_SECOND_SESSION:-0}" == 1 ]]; then
+                mkdir -p "$sessions/$id-shadow"
+                jq --arg id "$id-shadow" '.id=$id | .options.slug=$id |
+                    .browser.runtime.conversationId=("conversation-"+$id)' "$sessions/$id/meta.json" > "$sessions/$id-shadow/meta.json"
+            fi
             echo "Reattach with: oracle session $id"
             if [[ -n "${SESSION_ORACLE_VALID_OUTPUT:-}" ]]; then
                 for i in $(seq 1 80); do echo "Line $i of the complete producer review answer."; done > "$out"
@@ -465,6 +481,9 @@ case "${1:-}" in
             if [[ -n "${SESSION_ORACLE_RETRY:-}" && "$id" == "$slug" ]]; then
                 if [[ "${SESSION_ORACLE_PUBLISH_ON_BACKOFF:-0}" == 1 ]]; then
                     mv "$sessions/$id/meta.json" "$sessions/$id/meta.pending.json"
+                fi
+                if [[ "${SESSION_ORACLE_BUSY_DIAGNOSTIC:-0}" == 1 ]]; then
+                    printf 'ERROR: busy: a review was already accepted\n' >&2
                 fi
                 exit 7
             fi
@@ -1607,4 +1626,220 @@ EOF
     jq -e '.ok and .code=="ok" and .data.terminal and .data.status=="completed" and
         .data.output_verified and .data.outcome.exit_code==0 and .data.outcome.oracle_exit_code==0' <<< "$CAPTURED_STDOUT"
     [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "uncertain submission: completed metadata without a conversation never launches a duplicate review" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_VALID_OUTPUT=1 SESSION_ORACLE_CONVERSATION=missing
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-incomplete-conversation
+    export SESSION_ORACLE_SUBMITTED_HASH=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    local producers ledger=.apr/rounds/default/round_1.meta.json run_id metadata
+    producers=$(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls")
+    if [[ "$producers" -ne 1 ]]; then
+        printf 'Expected one paid producer, observed %s (CLI exit %s)\n' "$producers" "$CAPTURED_STATUS" >&2
+        return 1
+    fi
+    [[ "$CAPTURED_STATUS" -eq 12 && "$CAPTURED_STDERR" == *'APR_ERROR_CODE=busy'* ]]
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .outcome.ok==null and
+        .execution.attempts_count==1 and .execution.retries_count==0 and
+        .oracle_failure_kind=="session_uncertain" and .retry_guard.status=="uncertain" and
+        .retry_guard.reason=="conversation_unavailable" and
+        .retry_guard.session_id=="apr-incomplete-conversation" and
+        .retry_guard.candidates[0].status=="completed"' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$run_id/terminal.meta.json" ]]
+    cp "$ledger" "$TEST_DIR/uncertain-held.json"
+    capture_streams "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot run-status "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="unresolved" and .data.submission_hold.reason=="conversation_unavailable" and
+        .data.submission_hold.candidates[0].session_id=="apr-incomplete-conversation"' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" run-status "run:default:$run_id"
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *'Submission hold: conversation_unavailable'* ]]
+    [[ "$CAPTURED_STDERR" == *'Candidate: apr-incomplete-conversation (completed,'* ]]
+    [[ "$CAPTURED_STDERR" == *'apr attach <session-id>'* && "$CAPTURED_STDERR" != *'Inspect: apr attach run:'* ]]
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    cmp "$ledger" "$TEST_DIR/uncertain-held.json"
+    ! grep -q -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls"
+
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/apr-incomplete-conversation/meta.json"
+    local original_session="${metadata%/*}" sessions="${metadata%/*/*}"
+    cp "$metadata" "$TEST_DIR/original-incomplete-metadata.json"
+    mv "$original_session" "$TEST_DIR/original-incomplete-session"
+    mkdir -p "$sessions/substitute-session"
+    jq '.id="substitute-session" | .browser.runtime.conversationId="substitute-conversation"' \
+        "$TEST_DIR/original-incomplete-metadata.json" > "$sessions/substitute-session/meta.json"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    mv "$sessions/substitute-session" "$TEST_DIR/rejected-substitute-session"
+    mv "$TEST_DIR/original-incomplete-session" "$original_session"
+    jq '(.createdAt |= sub("[.]000Z$";".123Z")) | .browser.runtime.conversationId="recreated-conversation"' \
+        "$TEST_DIR/original-incomplete-metadata.json" > "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq '.browser.runtime.conversationId="conversation-apr-incomplete-conversation" |
+        .browser.runtime.submittedPromptHash="changed-prompt"' "$TEST_DIR/original-incomplete-metadata.json" > "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    cmp "$ledger" "$TEST_DIR/uncertain-held.json"
+    ! grep -q -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls"
+    jq '.browser.runtime.conversationId="conversation-apr-incomplete-conversation"' \
+        "$TEST_DIR/original-incomplete-metadata.json" > "$TEST_DIR/complete-conversation.json"
+    cp "$TEST_DIR/complete-conversation.json" "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    jq -e --arg id "$run_id" '.run_id==$id and .state=="finished" and .outcome.oracle_exit_code==7 and
+        .execution.attempts_count==1 and .execution.retries_count==0 and .recovery.status=="recovered"' "$ledger"
+    capture_streams "$APR_SCRIPT" robot run-status "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="completed" and .data.submission_hold==null' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ $(grep -c -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+check_uncertain_ambiguity() {
+    local kind="$1" ledger=.apr/rounds/default/round_1.meta.json run_id sessions metadata
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_VALID_OUTPUT=1 SESSION_ORACLE_NORMALIZED_SLUG=apr-ambiguous-review
+    if [[ "$kind" == session_ambiguous ]]; then
+        export SESSION_ORACLE_SECOND_SESSION=1
+    else
+        export SESSION_ORACLE_CONVERSATION=ambiguous
+    fi
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    jq -e --arg kind "$kind" '.state=="started" and .outcome.oracle_exit_code==7 and .outcome.ok==null and
+        .execution.attempts_count==1 and .execution.retries_count==0 and
+        .retry_guard.status=="uncertain" and .retry_guard.reason==$kind' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    cp "$ledger" "$TEST_DIR/ambiguous-held.json"
+    sessions="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions"
+    metadata="$sessions/apr-ambiguous-review/meta.json"
+    if [[ "$kind" == session_ambiguous ]]; then
+        jq -e '.retry_guard.session_id==null and (.retry_guard.candidates|length)==2' "$ledger"
+        mv "$sessions/apr-ambiguous-review-shadow" "$TEST_DIR/disappeared-session"
+    else
+        jq -e '.retry_guard.candidates[0].conversation_ids|length==2' "$ledger"
+        jq 'del(.browser.harvest)' "$metadata" > "$TEST_DIR/sole-conversation.json"
+        cp "$TEST_DIR/sole-conversation.json" "$metadata"
+    fi
+    # Disappearance of a competing identity never proves which was submitted.
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    capture_streams "$APR_SCRIPT" attach "run:default:$run_id"
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    ! grep -q -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls"
+    ! grep -q '^Session Oracle args: session .* --render' "$TEST_DIR/session_oracle_calls"
+    cmp "$ledger" "$TEST_DIR/ambiguous-held.json"
+
+    # An unavailable ledger cannot make automatic attachment permissive.
+    mv "$ledger" "$TEST_DIR/temporarily-missing-ledger.json"
+    capture_streams "$APR_SCRIPT" attach "run:default:$run_id"
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    ! grep -q '^Session Oracle args: session .* --render' "$TEST_DIR/session_oracle_calls"
+    mv "$TEST_DIR/temporarily-missing-ledger.json" "$ledger"
+    capture_streams "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    # Explicit session selection remains an operator action, never an implicit
+    # resolution of the run's uncertainty or permission for another producer.
+    capture_streams "$APR_SCRIPT" attach apr-ambiguous-review
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    cmp "$ledger" "$TEST_DIR/ambiguous-held.json"
+}
+
+@test "uncertain submission: disappearing session candidates cannot authorize recovery or automatic attachment" {
+    check_uncertain_ambiguity session_ambiguous
+}
+
+@test "uncertain submission: conflicting conversation evidence remains held after it becomes unique" {
+    check_uncertain_ambiguity conversation_ambiguous
+}
+
+@test "uncertain submission: busy diagnostics do not defer or retry an already submitted review" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0 APR_BUSY_WAIT_SECONDS=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_CONVERSATION=missing SESSION_ORACLE_BUSY_DIAGNOSTIC=1
+    capture_streams "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    if [[ "$CAPTURED_STATUS" -eq 0 ]]; then
+        jq -e '.ok and .code=="ok" and .data.status=="running"' <<< "$CAPTURED_STDOUT"
+    else
+        [[ "$CAPTURED_STATUS" -eq 12 ]]
+        jq -e '.ok==false and .code=="busy" and .data.status=="unresolved"' <<< "$CAPTURED_STDOUT"
+    fi
+    local target
+    target=$(jq -er '.data.result_target' <<< "$CAPTURED_STDOUT")
+    [[ "$target" == run:default:round_1.* ]]
+    capture_streams "$APR_SCRIPT" robot result "$target" --wait --timeout 30 --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy" and .data.status=="unresolved" and
+        .data.submission_hold.reason=="conversation_unavailable" and .data.outcome.oracle_exit_code==7' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .retry_guard.status=="uncertain" and
+        .admission_refusals==null and .deferred_queue_entry_id==null and .execution.attempts_count==1' .apr/rounds/default/round_1.meta.json
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:0,running:0,done:0,failed:0,canceled:0}'
+}
+
+@test "uncertain submission: delayed incomplete metadata prevents the retry after backoff" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=1
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_CONVERSATION=missing SESSION_ORACLE_PUBLISH_ON_BACKOFF=1
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-late-uncertain SESSION_ORACLE_REAL_SLEEP
+    SESSION_ORACLE_REAL_SLEEP=$(command -v sleep)
+    cat > "$TEST_DIR/session_oracle/sleep" <<'EOF'
+#!/usr/bin/env bash
+metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$SESSION_ORACLE_NORMALIZED_SLUG"
+if [[ "${1:-}" == 1 && -f "$metadata/meta.pending.json" ]]; then
+    cp "$metadata/meta.pending.json" "$metadata/meta.json"
+    exit 0
+fi
+exec "$SESSION_ORACLE_REAL_SLEEP" "$@"
+EOF
+    chmod +x "$TEST_DIR/session_oracle/sleep"
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 && "$CAPTURED_STDERR" == *'Retrying in 1s'* ]]
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1 and
+        .execution.retries_count==0 and .execution.retry_reasons==[] and
+        .retry_guard.reason=="conversation_unavailable"' .apr/rounds/default/round_1.meta.json
+}
+
+@test "uncertain submission: an interrupted client retains uncertainty without inventing a native exit" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_CONVERSATION=missing SESSION_ORACLE_SIGNAL_OWNER=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 143 ]]
+    jq -e '.state=="started" and .outcome.oracle_exit_code==null and .outcome.exit_code==null and
+        .execution.attempts_count==1 and .retry_guard.reason=="conversation_unavailable"' .apr/rounds/default/round_1.meta.json
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "uncertain submission: queue restart and explicit retry preserve the held review and later requests" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0 APR_BUSY_WAIT_SECONDS=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_CONVERSATION=ambiguous SESSION_ORACLE_BUSY_DIAGNOSTIC=1
+    "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/uncertain-first-request.json"
+    "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/uncertain-second-request.json"
+    local entry
+    entry=$(jq -r .entry_id "$TEST_DIR/uncertain-first-request.json")
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot queue retry "$entry" --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:1,running:1,done:0,failed:0,canceled:0}'
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1 and
+        .retry_guard.reason=="conversation_ambiguous" and .admission_refusals==null' .apr/rounds/default/round_1.meta.json
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e .apr/rounds/default/round_2.md ]]
 }

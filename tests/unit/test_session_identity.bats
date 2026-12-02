@@ -66,3 +66,12 @@ run_identity_case() {
 @test "session identity: retry holds require current unique browser-running evidence" {
     run_identity_case running_retry_guard_untrusted
 }
+
+
+@test "session identity: incomplete conversation holds and known running conversation pins survive recovery" {
+    run_identity_case uncertain_submission_observations
+}
+
+@test "session identity: a running conversation cannot change during the completed-session recheck" {
+    run_identity_case running_conversation_changes_during_scan
+}
