@@ -698,6 +698,9 @@ apr integrate run:default:round_5.ABC123 --copy
 
 # A queue receipt also works, including requests that reused a paid review
 apr robot integrate queue:default:entry-... --compact
+
+# Integrate an answer recovered from an earlier failed producer
+apr integrate recovery:default:round_5.ABC123 --output recovered_integration.md
 ```
 
 For a recorded review, the integration prompt names the specification, README,
@@ -712,9 +715,12 @@ Archives predating the ledger use the current workflow and report
 
 A round number selects that round's latest successful review. To integrate the
 exact answer returned to a controller, pass the same `result_target` used by
-`apr result`: `run:<workflow>:<run_id>` or
-`queue:<workflow>:<entry_id>`. A queue receipt follows the request to its
-recorded paid run, including reuse. The workflow inside an exact target takes
+`apr result`: `run:<workflow>:<run_id>`, `queue:<workflow>:<entry_id>`, or
+`recovery:<workflow>:<run_id>`. A queue receipt follows the request to its
+recorded paid run, including reuse. A recovery receipt selects its separately
+verified answer while preserving the original producer's reviewed documents
+and model. Integration applies the recovered answer's trust checks and refuses
+a recorded composer-transcript mismatch. The workflow inside an exact target takes
 precedence over the current default or `-w`. The target remains bound to the
 original generation after a forced rerun, and its recorded paths and reviewer
 model remain available when the workflow configuration is moved or changed.
@@ -1937,6 +1943,7 @@ apr robot recover run:default:round_5.ABC123 --compact
 # Use the result_target returned by recovery:
 apr result recovery:default:round_5.ABC123 > recovered-review.md
 apr robot result recovery:default:round_5.ABC123 --compact
+apr robot integrate recovery:default:round_5.ABC123 --compact
 
 ```
 

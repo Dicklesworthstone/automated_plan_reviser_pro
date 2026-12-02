@@ -9652,7 +9652,8 @@ apr_recovery_result_data() {
     metrics_execution_path_safe "$terminal" && metrics_execution_path_safe "$receipt" &&
         [[ $(document_sha256_stdin < "$terminal") == "$terminal_hash" &&
            $(document_sha256_stdin < "$receipt") == "$receipt_hash" ]] || return "$EXIT_CONFIG_ERROR"
-    jq -nc --argjson receipt "$data" --argjson producer "$record" --argjson answer "$answer" --arg reference "$reference" '
+    jq -nc --argjson receipt "$data" --argjson producer "$record" --argjson answer "$answer" \
+        --arg producer_record "$terminal" --arg reference "$reference" '
         $receipt as $r |
         {schema_version:"1.0.0",workflow:$r.workflow,round:$r.round,run_id:$r.run_id,
          status:"completed",terminal:true,recovered:true,recovery_mode:"terminal",output_verified:true,
@@ -9660,6 +9661,7 @@ apr_recovery_result_data() {
          receipt_file:$r.receipt_file,record_path:$r.receipt_file,output_file:$r.output_file,
          session_id:$r.session.id,recovered_at:$r.recovered_at,
          producer_outcome:$producer.outcome,producer_state:$producer.state,execution:$producer.execution,
+         producer_record_path:$producer_record,producer_record_sha256:$r.terminal_sha256,
          new_producer_attempts:0,
          outcome:{ok:true,code:"ok",exit_code:0,oracle_exit_code:0,output_path:$r.output_file},
          output_observation:$r.output,trust:$r.trust}
@@ -10533,8 +10535,42 @@ diff_rounds() {
 
 integration_target_valid() {
     is_non_negative_int "${1:-}" ||
-        [[ "${1:-}" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] ||
+        [[ "${1:-}" =~ ^(run|recovery):[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] ||
         [[ "${1:-}" =~ ^queue:[A-Za-z0-9_][A-Za-z0-9._-]*:[A-Za-z0-9_.-]+$ ]]
+}
+
+# Recovery owns a separate successful answer while its producer may remain
+# failed. Preserve the producer's exact reviewed inputs and project only the
+# separately verified output and trust into the integration selection.
+integration_recovery_selection() {
+    local reference="$1" observed record observation content
+    if ! observed=$(apr_recovery_result_data "$reference" true | jq -c '
+        {workflow,round,run_id,status,terminal,outcome,output_verified,trust,producer_outcome,execution,
+         producer_record_path,producer_record_sha256,answer:(.answer|{sha256,bytes})}
+    '); then
+        print_error "Cannot integrate $reference: retained recovery evidence is unavailable or changed"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    jq -e '.terminal==true and .status=="completed" and .output_verified==true and
+        .outcome.ok==true and (.producer_record_sha256|test("^[a-f0-9]{64}$"))' <<< "$observed" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    record=$(jq -er .producer_record_path <<< "$observed") || return "$EXIT_CONFIG_ERROR"
+    metrics_execution_path_safe "$record" && [[ -f "$record" && -r "$record" ]] || return "$EXIT_CONFIG_ERROR"
+    # Authenticate the exact bytes parsed below, without reopening another
+    # generation or accepting a changed input binding with the same run ID.
+    observation=$(apr_observe_stream "$record" true) || return "$EXIT_CONFIG_ERROR"
+    jq -e --argjson recovered "$observed" '.sha256==$recovered.producer_record_sha256' <<< "$observation" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    content=$(jq -ce '.base64|@base64d|fromjson' <<< "$observation") || return "$EXIT_CONFIG_ERROR"
+    ledger_validate <<< "$content" || return "$EXIT_CONFIG_ERROR"
+    jq -e --argjson recovered "$observed" '
+        (.state|IN("failed","finished")) and .inputs.status=="complete" and
+        .workflow==$recovered.workflow and .round==$recovered.round and .run_id==$recovered.run_id and
+        .outcome==$recovered.producer_outcome and .execution==$recovered.execution
+    ' <<< "$content" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    content=$(jq -c --argjson recovered "$observed" '
+        .outcome=$recovered.outcome | .output_observation=$recovered.answer |
+        .trust=((.trust // {})+$recovered.trust)
+    ' <<< "$content") || return "$EXIT_CONFIG_ERROR"
+    integration_review_selection "$content"
 }
 
 # A receipt pins one paid answer even if the round is rerun or a queued request
@@ -10549,6 +10585,7 @@ integration_exact_selection() {
         return "$EXIT_DEPENDENCY_ERROR"
     fi
     case "$reference" in
+        recovery:*) integration_recovery_selection "$reference"; return $? ;;
         run:*) observed=$(apr_run_status_data "$reference" true | jq -c "$observation_fields") || result=$? ;;
         queue:*) observed=$(apr_queue_result_data "$reference" | jq -c "$observation_fields") || result=$? ;;
         *) return "$EXIT_USAGE_ERROR" ;;
@@ -10592,7 +10629,7 @@ prepare_integration() {
     integration_round="$round_num"
     integration_problem=workflow_config
     apr_validate_redaction_policy || return $?
-    if [[ "$round_num" == run:* || "$round_num" == queue:* ]]; then
+    if [[ "$round_num" == run:* || "$round_num" == queue:* || "$round_num" == recovery:* ]]; then
         workflow="${round_num#*:}"; workflow="${workflow%%:*}"
         integration_workflow="$workflow"
         integration_problem=review_evidence
@@ -13379,15 +13416,15 @@ robot_integrate() {
     local target="${1:-}" round_num='' workflow="${WORKFLOW:-default}" result_target=''
 
     if [[ -z "$target" ]]; then
-        robot_fail "usage_error" '{"argument":"round"}' "Round number or exact run/queue target required"
+        robot_fail "usage_error" '{"argument":"round"}' "Round number or exact run/queue/recovery target required"
         return $?
     fi
     if ! integration_target_valid "$target"; then
         robot_fail "usage_error" "$(jq -nc --arg round "$target" '{argument: "round", value: $round}')" \
-            "Use a non-negative round number or an exact run:<workflow>:<run_id> or queue:<workflow>:<entry_id> target"
+            "Use a non-negative round number or an exact run:<workflow>:<run_id>, queue:<workflow>:<entry_id>, or recovery:<workflow>:<run_id> target"
         return $?
     fi
-    [[ "$target" != run:* && "$target" != queue:* ]] || result_target="$target"
+    [[ "$target" != run:* && "$target" != queue:* && "$target" != recovery:* ]] || result_target="$target"
 
     local spec_path readme_path round_file prompt round_chars provenance integration_problem integration_workflow integration_round result=0
     prepare_integration "$workflow" "$target" || result=$?
@@ -13449,7 +13486,7 @@ robot_help() {
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",
-            integrate: "Get Claude integration prompt for a round or exact run/queue result target (apr robot integrate <round|target>)",
+            integrate: "Get Claude integration prompt for a round or exact run/queue/recovery result target (apr robot integrate <round|target>)",
             history: "List revision rounds for workflow",
             stats: "Show analytics metrics summary",
             help: "This help"
@@ -13739,7 +13776,7 @@ show_help() {
         echo "" >&2
         gum style --foreground 39 "  Analysis" >&2
         echo "    $(gum style --foreground 82 'diff <N> [M]')       Compare round outputs (N vs M or N vs N-1)" >&2
-        echo "    $(gum style --foreground 82 'integrate <round|target>')  Generate Claude Code integration prompt" >&2
+        echo "    $(gum style --foreground 82 'integrate <round|target>')  Integrate a round or exact run/queue/recovery result" >&2
         echo "    $(gum style --foreground 82 'stats')              Show round analytics & convergence signals" >&2
         echo "    $(gum style --foreground 82 'dashboard')          Interactive analytics dashboard" >&2
         echo "" >&2
@@ -13868,7 +13905,7 @@ show_help() {
         echo "" >&2
         echo -e "  ${CYAN}Analysis${NC}" >&2
         echo -e "    ${GREEN}diff <N> [M]${NC}       Compare round outputs (N vs M or N vs N-1)" >&2
-        echo -e "    ${GREEN}integrate <round|target>${NC}  Generate Claude Code integration prompt" >&2
+        echo -e "    ${GREEN}integrate <round|target>${NC}  Integrate a round or exact run/queue/recovery result" >&2
         echo -e "    ${GREEN}stats${NC}              Show round analytics & convergence signals" >&2
         echo -e "    ${GREEN}dashboard${NC}          Interactive analytics dashboard" >&2
         echo "" >&2
@@ -14386,12 +14423,12 @@ main() {
             ;;
         integrate)
             if [[ ${#positional_args[@]} -lt 1 ]]; then
-                print_error "Round number or exact run/queue target required"
-                print_info "Usage: apr integrate <round|run:workflow:run_id|queue:workflow:entry_id> [--copy] [--output FILE]"
+                print_error "Round number or exact run/queue/recovery target required"
+                print_info "Usage: apr integrate <round|run:workflow:run_id|queue:workflow:entry_id|recovery:workflow:run_id> [--copy] [--output FILE]"
                 exit $EXIT_USAGE_ERROR
             fi
             if ! integration_target_valid "${positional_args[0]}"; then
-                print_error "Use a non-negative round number or an exact run/queue target returned by APR"
+                print_error "Use a non-negative round number or an exact run/queue/recovery target returned by APR"
                 exit $EXIT_USAGE_ERROR
             fi
             generate_integration "${positional_args[0]}"

@@ -1584,3 +1584,158 @@ terminal_salvage_original_unchanged() {
     terminal_salvage_original_unchanged
     [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 3 ]]
 }
+
+
+@test "recovered integration: historical offline prompts retain the reviewed documents model and recovered answer" {
+    terminal_salvage_fixture
+    local token='ghp_0123456789abcdef0123456789abcdef' reviewed_hash newer_output newer_id
+    reviewed_hash=$(jq -er '.inputs.files[]|select(.role=="spec" and .included)|.sha256' "$TEST_DIR/salvage-original-terminal.json")
+    printf '\nPrivate example token %s must be removed from a redacted integration prompt.\n' "$token" >> "$APR_SALVAGE_EXPECTED"
+    bash "$APR_SCRIPT" recover "$APR_SALVAGE_REFERENCE" --json > "$TEST_DIR/integration-recovery.json"
+    cp README.md future-readme.md
+    cp SPECIFICATION.md future-spec.md
+    sed -e 's/readme: README.md/readme: future-readme.md/' \
+        -e 's/spec: SPECIFICATION.md/spec: future-spec.md/' \
+        -e 's/5.2 Thinking/Future Reviewer/' .apr/workflows/default.yaml > "$TEST_DIR/future-workflow.yaml"
+    cp "$TEST_DIR/future-workflow.yaml" .apr/workflows/default.yaml
+    export APR_CLI_MODE=success
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 2 ]]
+    newer_id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    newer_output=$(jq -er .outcome.output_path .apr/rounds/default/round_1.meta.json)
+    [[ "$newer_id" != "$APR_SALVAGE_ID" ]]
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/integration-newer-terminal.json"
+    cp "$newer_output" "$TEST_DIR/integration-newer-answer.md"
+    printf 'A revision made after the recovered review.\n' >> SPECIFICATION.md
+    # Exact recovery references do not depend on a still-installed workflow or
+    # live Oracle metadata, even when a newer generation used different inputs.
+    mv .apr/workflows/default.yaml "$TEST_DIR/integration-newer-workflow.yaml"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions.pruned"
+    export APR_SALVAGE_MODE=blocked
+    capture_streams bash "$APR_SCRIPT" robot integrate "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR"; return 1; }
+    jq -e --arg target "$APR_SALVAGE_TARGET" --arg id "$APR_SALVAGE_ID" --arg hash "$reviewed_hash" \
+        --rawfile answer "$APR_SALVAGE_EXPECTED" '
+        .ok and .data.workflow=="default" and .data.round==1 and .data.result_target==$target and
+        .data.spec_path=="SPECIFICATION.md" and
+        (.data.provenance|.source=="run_ledger" and .run_id==$id and .reviewer_model=="5.2 Thinking" and
+            .spec_status=="changed" and .reviewed_spec_sha256==$hash and .current_spec_sha256!=$hash) and
+        (.data.prompt|contains("AGENTS.md file and README.md") and contains("specification document at: SPECIFICATION.md") and
+            contains("specification has changed since this review") and contains($answer|sub("\\s+\\z";""))) and
+        (.data.prompt|contains("Future Reviewer") or contains("future-spec.md") or contains("future-readme.md") or
+            contains("A complete deterministic useful review response.")|not)
+    ' <<< "$CAPTURED_STDOUT"
+    local robot_prompt
+    robot_prompt=$(jq -r .data.prompt <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" integrate "$APR_SALVAGE_TARGET" --quiet
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == "$robot_prompt" &&
+        "$CAPTURED_STDERR" == *"have changed since run"* ]]
+    capture_streams env APR_REDACT=1 bash "$APR_SCRIPT" robot integrate "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e '.ok and (.data.prompt|contains("Recovered architecture recommendation"))' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_SALVAGE_EXPECTED" "$(jq -er .output_file "$TEST_DIR/integration-recovery.json")"
+    cmp "$TEST_DIR/integration-newer-terminal.json" .apr/rounds/default/round_1.meta.json
+    cmp "$TEST_DIR/integration-newer-answer.md" "$newer_output"
+    terminal_salvage_original_unchanged
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 && ! -e "$APR_SALVAGE_NETWORK" ]]
+}
+
+@test "recovered integration: changed recovered bytes or retained evidence refuse before emitting or exporting a prompt" {
+    terminal_salvage_fixture
+    bash "$APR_SCRIPT" recover "$APR_SALVAGE_REFERENCE" --json > "$TEST_DIR/integration-recovery.json"
+    local receipt="$APR_SALVAGE_DIRECTORY/recovery.json" answer path saved index=0
+    answer=$(jq -er .output_file "$receipt")
+    capture_streams bash "$APR_SCRIPT" robot integrate "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local expected_prompt
+    expected_prompt=$(jq -er .data.prompt <<< "$CAPTURED_STDOUT")
+    for path in "$answer" "$APR_SALVAGE_DIRECTORY/inputs/spec/SPECIFICATION.md" "$receipt"; do
+        index=$((index+1)); saved="$TEST_DIR/integration-proof-$index"
+        mv "$path" "$saved"
+        if [[ "$path" == "$receipt" ]]; then
+            jq '.output.sha256=("0"*64)' "$saved" > "$path"
+        else
+            cp "$saved" "$path"
+            chmod u+w "$path"
+            printf '\nChanged evidence after recovery.\n' >> "$path"
+        fi
+        capture_streams bash "$APR_SCRIPT" integrate "$APR_SALVAGE_TARGET" --quiet
+        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+        capture_streams bash "$APR_SCRIPT" robot integrate "$APR_SALVAGE_TARGET" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e '.ok==false and .code=="config_error" and .data.prompt==null' <<< "$CAPTURED_STDOUT"
+        capture_streams bash "$APR_SCRIPT" integrate "$APR_SALVAGE_TARGET" --output "$TEST_DIR/refused-integration.md"
+        [[ "$CAPTURED_STATUS" -eq 4 && ! -e "$TEST_DIR/refused-integration.md" ]]
+        mv "$path" "$saved.changed"
+        mv "$saved" "$path"
+    done
+    capture_streams bash "$APR_SCRIPT" robot integrate "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(jq -r .data.prompt <<< "$CAPTURED_STDOUT") == "$expected_prompt" ]]
+    terminal_salvage_original_unchanged
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 ]]
+}
+
+@test "recovered integration: a mismatch observed during salvage blocks integration while preserving the collectible answer" {
+    terminal_salvage_fixture
+    local directory="$APR_SALVAGE_DIRECTORY" terminal="$APR_SALVAGE_DIRECTORY/terminal.meta.json"
+    local readme="$directory/inputs/readme/README.md" spec="$directory/inputs/spec/SPECIFICATION.md"
+    local preview="$TEST_DIR/integration-preview.json" report composer_hash path
+    # Build the fixture's preview observation from its actual retained inputs.
+    # The production comparator establishes the expected composer bytes.
+    {
+        jq -jRs 'sub("\\s+\\z";"")' < "$directory/inputs/prompt.txt"
+        printf '\n'
+        for path in "$readme" "$spec"; do
+            printf '\n### File: %s\n\140\140\140\140md\n' "$path"
+            cat "$path"
+            printf '\140\140\140\140\n'
+        done
+    } | jq -Rs '{engine:"browser",attachments:[],inlineFileCount:2,composerText:rtrimstr("\n")}' > "$preview"
+    APR_REPLAY_FILE_ARGS=(--file "$readme" --file "$spec")
+    report=$(apr_compare_composer "$directory/inputs/prompt.txt" 200000 < "$preview")
+    jq -e '.status=="matched"' <<< "$report"
+    composer_hash=$(jq -j .composerText "$preview" | document_sha256_stdin)
+    jq --argjson preview "$report" --arg hash "$composer_hash" \
+        '.trust.composer_preview=($preview+{composer_sha256:$hash})' "$terminal" > "$TEST_DIR/integration-preview-terminal.json"
+    ledger_validate < "$TEST_DIR/integration-preview-terminal.json"
+    chmod u+w "$terminal"
+    cp "$TEST_DIR/integration-preview-terminal.json" "$terminal"
+    cp "$TEST_DIR/integration-preview-terminal.json" .apr/rounds/default/round_1.meta.json
+    local session_dir="$ORACLE_HOME_DIR/sessions/$APR_SALVAGE_SESSION" transcript transcript_hash transcript_bytes
+    mkdir -p "$session_dir/artifacts"
+    transcript="$session_dir/artifacts/transcript.md"
+    {
+        printf '# Oracle Browser Transcript\n\nConversation: https://chatgpt.com/c/salvage\n\n## Prompt\n\n'
+        jq -j .composerText "$preview"
+        printf '\nInstructions added after the verified preview.'
+        printf '\n\n## Answer\n\n'
+        jq -jRs 'sub("\\s+\\z";"")' < "$APR_SALVAGE_EXPECTED"
+        printf '\n'
+    } > "$transcript"
+    transcript_hash=$(document_sha256_stdin < "$transcript")
+    transcript_bytes=$(wc -c < "$transcript")
+    jq --arg path "$transcript" --arg hash "$transcript_hash" --argjson bytes "$transcript_bytes" '
+        .status="completed" | .artifacts=[{kind:"transcript",path:$path,sizeBytes:$bytes,sha256:$hash,
+            mimeType:"text/markdown",sourceUrl:"https://chatgpt.com/c/salvage",validation:{ok:true}}]
+    ' "$session_dir/meta.json" > "$TEST_DIR/integration-transcript-session.json"
+    cp "$TEST_DIR/integration-transcript-session.json" "$session_dir/meta.json"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR"; return 1; }
+    jq -e --arg hash "$transcript_hash" '.ok and .data.trust.composer_transcript.status=="mismatch" and
+        .data.trust.composer_transcript.artifact_sha256==$hash' <<< "$CAPTURED_STDOUT"
+    jq -e '.trust.composer_transcript==null' "$terminal"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions.pruned"
+    export APR_SALVAGE_MODE=blocked
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --rawfile answer "$APR_SALVAGE_EXPECTED" '.ok and .data.answer.content==$answer and
+        .data.trust.composer_transcript.status=="mismatch"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" integrate "$APR_SALVAGE_TARGET" --quiet
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    capture_streams bash "$APR_SCRIPT" robot integrate "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.prompt==null' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/integration-preview-terminal.json" "$terminal"
+    cmp "$TEST_DIR/integration-preview-terminal.json" .apr/rounds/default/round_1.meta.json
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 && ! -e "$APR_SALVAGE_NETWORK" ]]
+}
