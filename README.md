@@ -858,16 +858,51 @@ a run without this check has a null preview. These figures describe inputs
 prepared before submission. The document acknowledgement is a separate
 observation from the returned review.
 
-Human reports show failures and contention prominently. Malformed, conflicting,
+Each execution also retains `composer_transcript`, `ack_requested`, `ack`, and
+`ack_status`. `execution.summary.composer_transcripts` counts `matched`,
+`mismatch`, `unavailable`, `unverifiable`, and `unrecorded` observations.
+An unavailable transcript could not be obtained; an unverifiable one could not
+be validated and compared with the retained prompt; a null, unrecorded value
+means no observation was retained. Neither is a confirmed mismatch. Matched and mismatched
+transcripts retain their artifact and observed prompt digests in JSON and CSV.
+
+`execution.summary.acknowledgements` distinguishes these states:
+
+| State | Meaning |
+|---|---|
+| `matched` | The answer's acknowledgement matches the selected document manifest |
+| `missing` | The answer was checked and contained no acknowledgement block |
+| `mismatch` | A block was present but incomplete or different from the manifest |
+| `unrecorded` | An acknowledgement was requested, but no answer check was retained, such as a failed execution |
+| `not_requested` | The run explicitly recorded that acknowledgement was disabled |
+| `unknown` | The retained record does not establish whether acknowledgement was requested |
+
+Human stats and the dashboard identify confirmed transcript mismatches and
+missing or incorrect acknowledgements by round and exact run ID. A successful
+rerun does not hide its predecessor's trust warnings. When a cached round's
+run ID and round number match a validated terminal record, reporting refreshes
+its ACK and transcript fields before calculating convergence. A stale trust
+observation for that same execution cannot conceal its recorded failed check.
+This does not replace an older generation still selected by the cache after a
+rerun; use `apr backfill --force` to rebuild the selected-round metrics from
+retained review evidence. Reporting leaves the cache and run records unchanged.
+These checks
+compare locally retained prompts and returned acknowledgements; they do not
+establish provider receipt or model understanding.
+
+Human reports also show failures and contention prominently. Malformed, conflicting,
 symlinked, or incomplete evidence produces warnings and marks execution totals
 as incomplete. The report describes available local records, not remote service
 liveness. Convergence continues to use successful review-round metrics only.
 
-CSV preserves its original columns and appends runtime fields. Its
+CSV preserves its original columns and appends runtime and trust fields. Its
 `record_type` distinguishes `execution`, `queue_request`, and historical
 `round` rows. Queue request rows leave producer counters empty so summing
-those columns does not count reused work twice. Round and time export filters
-also filter execution/request history and recompute execution totals.
+those columns does not count reused work twice. Execution rows use their own
+acknowledgement and transcript observations even when a later run replaced the
+selected round. Markdown includes both checks in the execution table and
+highlights affected retained runs. Round and time export filters also filter
+execution/request history and recompute execution and trust totals.
 
 ### Interactive Dashboard
 

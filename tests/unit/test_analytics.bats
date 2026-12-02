@@ -1006,3 +1006,161 @@ analytics_terminal_fixture() {
     assert_success
     [[ "$output" == *'## Execution History'* && "$output" == *'| busy | 12 | 2 | 0 | 2 | 1000 |'* ]]
 }
+
+# Exercise reporting through real ledger writers and acknowledgement parsing.
+# Transcript descriptors are explicit local evidence fixtures, not observations
+# from a live browser or claims that a model read the submitted documents.
+analytics_trust_fixture() {
+    local round="$1" acknowledgement="$2" transcript="$3" outcome="${4:-ok}"
+    local manifest candidate line required=0
+    setup_test_workflow default
+    ledger_write_start default "$round" "apr-default-round-$round" "$CONFIG_DIR/workflows/default.yaml"
+    case "$acknowledgement" in matched|missing|mismatch|unrecorded) required=1 ;; esac
+    manifest=$(build_document_manifest README.md SPECIFICATION.md IMPLEMENTATION.md false)
+    APR_REQUIRE_ACK="$required" ledger_bind_inputs "$manifest" 'Review the attached documents.' \
+        '{"readme":"README.md","spec":"SPECIFICATION.md","implementation":"IMPLEMENTATION.md"}'
+    ledger_bind_invocation '5.2 Thinking' heavy --engine browser
+    candidate="$APR_LEDGER_DIR/trust-fixture.json"
+    jq --arg acknowledgement "$acknowledgement" --arg transcript "$transcript" '
+        (if $acknowledgement=="unknown" then del(.inputs.ack_requested) else . end) |
+        if $transcript=="unrecorded" then . else
+            .trust.composer_preview={status:"matched",composer_bytes:100,inline_file_count:2,
+                max_bundle_bytes:1000,composer_sha256:("a"*64)} |
+            .trust.composer_transcript={status:$transcript} |
+            if ($transcript|IN("matched","mismatch")) then
+                .trust.composer_transcript += {artifact_sha256:("c"*64),
+                    observed_composer_sha256:((if $transcript=="matched" then "a" else "b" end)*64)}
+            else . end
+        end' "$APR_LEDGER_RECORD" > "$candidate"
+    ledger_publish "$candidate"
+    APR_LEDGER_RECORD="$candidate"
+    APR_ATTEMPTS_COUNT=1; ORACLE_EXIT_CODE=0; ORACLE_FAILURE_KIND=ok
+    if [[ "$outcome" == ok ]]; then
+        {
+            if [[ "$acknowledgement" == matched || "$acknowledgement" == mismatch ]]; then
+                printf 'ACK\n'
+                if [[ "$acknowledgement" == matched ]]; then
+                    jq -r '.files[]|select(.included)|"- \(.role) sha256=\(.sha256) bytes=\(.bytes)"' <<< "$manifest"
+                else
+                    printf '%s\n' '- spec sha256=0000000000000000000000000000000000000000000000000000000000000000 bytes=1'
+                fi
+                printf 'END_ACK\n'
+            fi
+            for ((line=0;line<80;line++)); do
+                printf 'Review recommendation %s: clarify consistency, recovery and interface ownership.\n' "$line"
+            done
+        } > "$APR_LEDGER_DIR/answer.md"
+        ledger_write_finish_success "$APR_LEDGER_DIR/answer.md"
+    else
+        ledger_write_finish_error internal_error 1 '' 7
+    fi
+    ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json"
+}
+
+@test "execution trust: retained generations distinguish failed checks from absent observations" {
+    analytics_trust_fixture 1 missing mismatch
+    local prior="$APR_LEDGER_RUN_ID" report filtered
+    analytics_trust_fixture 1 matched matched
+    local current="$APR_LEDGER_RUN_ID"
+    analytics_trust_fixture 2 not_requested unavailable
+    analytics_trust_fixture 3 unknown unrecorded
+    analytics_trust_fixture 4 unrecorded unverifiable failed
+    analytics_trust_fixture 5 mismatch unrecorded
+    report=$(metrics_read_with_execution default)
+    jq -e --arg prior "$prior" --arg current "$current" '
+        .execution.summary.runs==6 and .execution.warnings==[] and
+        .execution.summary.acknowledgements=={matched:1,missing:1,mismatch:1,not_requested:1,unknown:1,unrecorded:1} and
+        .execution.summary.composer_transcripts=={matched:1,mismatch:1,unavailable:1,unverifiable:1,unrecorded:2} and
+        any(.execution.runs[]; .run_id==$prior and .ack_requested and .ack_status=="missing" and
+            .ack.ack_present==false and .composer_transcript.status=="mismatch" and
+            .composer_transcript.artifact_sha256==("c"*64)) and
+        any(.execution.runs[]; .run_id==$current and .ack_status=="matched") and
+        any(.execution.runs[]; .round==3 and .ack_requested==null and .ack==null and .composer_transcript==null) and
+        any(.execution.runs[]; .round==4 and .state=="failed" and .ack_requested and .ack==null and .ack_status=="unrecorded")
+    ' <<< "$report"
+    filtered=$(metrics_filter_for_export "$report" 1-1)
+    jq -e '.execution.summary.runs==2 and .execution.summary.acknowledgements.missing==1 and
+        .execution.summary.acknowledgements.matched==1 and .execution.summary.composer_transcripts.mismatch==1 and
+        .execution.summary.composer_transcripts.matched==1 and .execution.summary.acknowledgements.unknown==0' <<< "$filtered"
+    filtered=$(metrics_filter_for_export "$report" 2-4)
+    jq -e '.execution.summary.runs==3 and .execution.summary.acknowledgements.missing==0 and
+        .execution.summary.acknowledgements.mismatch==0 and .execution.summary.composer_transcripts.mismatch==0' <<< "$filtered"
+}
+
+@test "execution trust: validated run observations prevent stale cached convergence and warn in CLI and dashboard" {
+    local round payload report prior_cache run_id
+    for round in 1 2 3; do
+        if [[ "$round" -eq 3 ]]; then analytics_trust_fixture "$round" missing mismatch
+        else analytics_trust_fixture "$round" not_requested unrecorded; fi
+        payload=$(jq -nc --arg id "$APR_LEDGER_RUN_ID" --argjson round "$round" '
+            {round:$round,run_id:$id,output:{char_count:(1000/$round|floor)},
+             changes_from_previous:{diff_ratio:0,similarity_score:1,identical:true},
+             trust:{ack_requested:false,ack:null,composer_transcript:null}}')
+        metrics_write_round default "$round" "$payload"
+    done
+    run_id="$APR_LEDGER_RUN_ID"
+    prior_cache=$(cat "$(metrics_file_path default)")
+    report=$(metrics_read_with_execution default)
+    jq -e '.convergence.reason=="composer_transcript_mismatch" and .convergence.confidence==0 and
+        .convergence.unverified_round==3 and (.convergence.detected|not) and
+        .rounds[2].trust.composer_transcript.status=="mismatch" and .rounds[2].trust.ack_requested and
+        .rounds[2].trust.ack.ack_present==false' <<< "$report"
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.convergence.reason=="composer_transcript_mismatch" and
+        .data.execution.summary.acknowledgements.missing==1' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" &&
+        "$CAPTURED_STDERR" == *"run $run_id"* && "$CAPTURED_STDERR" == *'composer transcript mismatch'* &&
+        "$CAPTURED_STDERR" == *'document acknowledgement missing'* && "$CAPTURED_STDERR" != *'Consider stopping soon'* ]]
+    capture_streams show_execution_summary "$report" true
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" &&
+        "$CAPTURED_STDERR" == *'composer transcript mismatch'* && "$CAPTURED_STDERR" == *'document acknowledgement missing'* ]]
+    [[ "$(cat "$(metrics_file_path default)")" == "$prior_cache" ]]
+}
+
+@test "execution trust: exports retain superseded ACK and transcript failures without attaching them to a new run" {
+    analytics_trust_fixture 1 missing mismatch
+    local prior="$APR_LEDGER_RUN_ID" current
+    analytics_trust_fixture 1 matched matched
+    current="$APR_LEDGER_RUN_ID"
+    analytics_trust_fixture 2 unrecorded unverifiable failed
+    capture_streams "$APR_SCRIPT" stats --export csv
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    awk -F, -v prior="\"$prior\"" -v current="\"$current\"" '
+        NR==1 {for (i=1;i<=NF;i++) {key=$i; gsub(/"/,"",key); columns[key]=i}; next}
+        $(columns["run_id"])==prior {
+            old++; if ($(columns["ack_present"])!="false" || $(columns["ack_requested"])!="true" ||
+                $(columns["ack_status"])!="\"missing\"" || $(columns["composer_transcript_status"])!="\"mismatch\"") exit 1
+        }
+        $(columns["run_id"])==current {
+            latest++; if ($(columns["ack_present"])!="true" || $(columns["ack_status"])!="\"matched\"" ||
+                $(columns["composer_transcript_status"])!="\"matched\"") exit 1
+        }
+        $(columns["round"])==2 {
+            failed++; if ($(columns["ack_present"])!="" || $(columns["ack_status"])!="\"unrecorded\"" ||
+                $(columns["composer_transcript_status"])!="\"unverifiable\"") exit 1
+        }
+        END {if (old!=1 || latest!=1 || failed!=1) exit 1}' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" stats --export md
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *"$prior"* &&
+        "$CAPTURED_STDOUT" == *'**Review evidence requires attention.**'* &&
+        "$CAPTURED_STDOUT" == *'| mismatch | missing |'* && "$CAPTURED_STDOUT" == *'| matched | matched |'* &&
+        "$CAPTURED_STDOUT" == *'| unverifiable | unrecorded |'* ]]
+    capture_streams "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"run $prior"* &&
+        "$CAPTURED_STDERR" == *'composer transcript mismatch'* ]]
+    [[ ! -e "$(metrics_file_path default)" ]]
+}
+
+@test "execution trust: archived metrics warn without pretending an absent transcript was mismatched" {
+    local report='{"rounds":[
+        {"round":1,"trust":{"ack_requested":true}},
+        {"round":2,"trust":{"composer_transcript":{"status":"mismatch"}}},
+        {"round":3,"trust":{"composer_transcript":{"status":"unavailable"}}}]}'
+    capture_streams show_execution_summary "$report" true
+    [[ "$CAPTURED_STATUS" -eq 0 && -z "$CAPTURED_STDOUT" &&
+        "$CAPTURED_STDERR" == *'Round 1 (archived metrics): document acknowledgement unrecorded'* &&
+        "$CAPTURED_STDERR" == *'Round 2 (archived metrics): composer transcript mismatch'* &&
+        "$CAPTURED_STDERR" != *'Round 3'* && "$CAPTURED_STDERR" != *'document acknowledgement missing'* ]]
+}

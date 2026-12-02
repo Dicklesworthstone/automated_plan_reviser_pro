@@ -1063,8 +1063,11 @@ EOF
         {ack_present:false,ack_complete:false,ack_matches_manifest:false}' .apr/rounds/default/round_1.meta.json
     local metrics=.apr/analytics/default/metrics.json
     jq -e '.rounds[0] | .trust.prompt_sha256 != null and .trust.ack.ack_present==false and .trust.ack_requested and (.trust.files|length==2)' "$metrics"
+    local run_id
+    run_id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
     capture_streams bash "$APR_SCRIPT" stats
-    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"incorrect document acknowledgement in rounds: 1"* ]]
+    [[ "$CAPTURED_STATUS" -eq 0 &&
+        "$CAPTURED_STDERR" == *"Round 1 (run $run_id): document acknowledgement missing"* ]]
     capture_streams bash "$APR_SCRIPT" stats --export csv
     [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *",false,false,false"* ]]
     capture_streams bash "$APR_SCRIPT" stats --export md

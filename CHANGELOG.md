@@ -24,6 +24,13 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
   result and stable collection target instead of being reported as a generic
   failure to start Oracle.
 
+- **Trust evidence in reports and convergence**: Stats, the dashboard, and exports
+  now report each retained run's document ACK and composer transcript evidence,
+  including superseded runs, while distinguishing failed checks from absent
+  observations. CSV rows no longer inherit another generation's ACK fields.
+  Validated terminal evidence for the same run and round refreshes cached trust
+  before convergence is calculated, without rewriting the metrics cache.
+
 ---
 
 ## [v1.4.2](https://github.com/Dicklesworthstone/automated_plan_reviser_pro/releases/tag/v1.4.2) -- 2026-11-21

@@ -6883,6 +6883,19 @@ metrics_execution_warning() {
         '{kind:"warning",data:{code:$code,path:$path}}'
 }
 
+# A missing observation is not a mismatched acknowledgement. Failed executions
+# may never have produced an answer, and old ledgers may not record the policy.
+# Share the classification across summaries, warnings and export formats.
+METRICS_TRUST_JQ='
+    def ack_status($requested; $ack):
+        if $ack.ack_matches_manifest==true then "matched"
+        elif $ack.ack_present==false then "missing"
+        elif $ack.ack_matches_manifest==false then "mismatch"
+        elif $requested==false then "not_requested"
+        elif $requested==true then "unrecorded"
+        else "unknown" end;
+'
+
 metrics_execution_records() {
     local workflow="$1" file record run_id round digest parent
     for file in "$CONFIG_DIR/runs/$workflow"/round_*.*/terminal.meta.json \
@@ -6928,6 +6941,9 @@ metrics_execution_records() {
              queue_entry_id:(.queue_entry_id // null),remote_pool:(.invocation.remote_pool // null),
              composer_preview:(.trust.composer_preview | if .==null then null else
                 with_entries(select(.key|IN("status","reason","role","composer_bytes","inline_file_count","max_bundle_bytes"))) end),
+             composer_transcript:(.trust.composer_transcript // null),
+             ack_requested:.inputs.ack_requested,
+             ack:(.trust.ack | if .==null then null else {ack_present,ack_complete,ack_matches_manifest} end),
              size_policy:(.inputs.size_policy // .validation.size_policy // null)}}' <<< "$record" || return 1
     done
 }
@@ -6988,13 +7004,13 @@ metrics_execution_snapshot() {
 # Recalculate after export filters too. Queue requests and producer executions
 # have separate counts: reuse is useful work but never another Oracle attempt.
 metrics_execution_summarize() {
-    jq -c '
+    jq -c "$METRICS_TRUST_JQ"'
         .queue as $queue |
         (reduce $queue[] as $entry ({};
             if $entry.run_id!=null then .[$entry.run_id]+=[
                 $entry|{entry_id,status,execution_status,reused,queue_run_id,queued_at,started_at,finished_at,canceled_at,waiting_code}]
             else . end)) as $requests |
-        .runs |= map(. + {queue:($requests[.run_id] // [])}) |
+        .runs |= map(. + {queue:($requests[.run_id] // []),ack_status:ack_status(.ack_requested;.ack)}) |
         .summary={observations_complete:((.warnings|length)==0),
             runs:(.runs|length),successful_runs:([.runs[]|select(.outcome.ok)]|length),
             failed_runs:([.runs[]|select(.state=="failed")]|length),canceled_runs:([.runs[]|select(.state=="canceled")]|length),
@@ -7006,6 +7022,10 @@ metrics_execution_summarize() {
             outcomes:(reduce .runs[] as $run ({};.[$run.outcome.code]+=1)),
             composer_previews:(reduce .runs[] as $run ({matched:0,mismatch:0,unverifiable:0,unrecorded:0};
                 .[$run.composer_preview.status // "unrecorded"]+=1)),
+            composer_transcripts:(reduce .runs[] as $run ({matched:0,mismatch:0,unavailable:0,unverifiable:0,unrecorded:0};
+                .[$run.composer_transcript.status // "unrecorded"]+=1)),
+            acknowledgements:(reduce .runs[] as $run ({matched:0,missing:0,mismatch:0,unrecorded:0,not_requested:0,unknown:0};
+                .[$run.ack_status]+=1)),
             queue_requests:($queue|length),reused_requests:([$queue[]|select(.reused)]|length),
             queue_waiting:([$queue[]|select(.status=="running" and .waiting_code=="busy")]|length),
             queue_counts:(reduce $queue[] as $entry ({queued:0,running:0,done:0,failed:0,canceled:0};.[$entry.status]+=1))}
@@ -7026,21 +7046,26 @@ metrics_read_with_execution() {
     local workflow="$1" metrics convergence
     if metrics_exists "$workflow"; then metrics=$(metrics_read "$workflow") || return 1
     else metrics=$(metrics_default_json "$workflow") || return 1; fi
-    # Convergence is derived from retained observations, not trusted cache
-    # evidence. Recompute without rewriting history or rereading review files
-    # so older faulty comparisons cannot preserve a false stopping signal.
-    convergence=$(calculate_convergence_from_metrics "$metrics") || return 1
-    {
+    # The validated terminal record owns its trust observations. Refresh them
+    # before calculating convergence: an interrupted metrics write must not
+    # hide a known transcript mismatch or failed requested acknowledgement.
+    metrics=$({
         printf '%s\n' "$metrics"
         metrics_execution_snapshot "$workflow" || return 1
-        printf '%s\n' "$convergence"
     } | jq -sc '
-        .[0] as $metrics | .[1] as $execution | .[2] as $convergence |
+        .[0] as $metrics | .[1] as $execution |
         (reduce $execution.runs[] as $run ({};.[$run.run_id]=$run)) as $runs |
-        $metrics + {execution:$execution,convergence:$convergence} |
-        .rounds |= map(if .run_id!=null and $runs[.run_id]!=null then
-            . + ($runs[.run_id]|{execution,outcome,duration_ms,queue}) else . end)
-    '
+        $metrics + {execution:$execution} |
+        .rounds |= map(if .run_id!=null and $runs[.run_id]!=null and .round==$runs[.run_id].round then
+            $runs[.run_id] as $run |
+            . + ($run|{execution,outcome,duration_ms,queue}) |
+            .trust=((.trust // {}) + {ack_requested:$run.ack_requested,ack:$run.ack,
+                composer_transcript:$run.composer_transcript}) else . end)
+    ') || return 1
+    # Recompute without rewriting history or rereading review files so older
+    # faulty comparisons cannot preserve a false stopping signal either.
+    convergence=$(calculate_convergence_from_metrics "$metrics") || return 1
+    jq -c --argjson convergence "$convergence" '.convergence=$convergence' <<< "$metrics"
 }
 
 metrics_validate() {
@@ -10194,17 +10219,37 @@ format_changes() {
     echo "+${added}-${deleted}"
 }
 
-show_ack_warnings() {
-    local rounds
-    rounds=$(jq -r '[.rounds[] | select(.trust.ack.ack_matches_manifest==false or
-        (.trust.ack_requested==true and .trust.ack.ack_matches_manifest!=true)) | (.round | tostring)] | join(", ")' <<< "$1") || return 1
-    if [[ -n "$rounds" ]]; then
-        print_warning "Missing or incorrect document acknowledgement in rounds: $rounds"
+show_trust_warnings() {
+    local metrics="$1" compact="${2:-false}" findings count limit=5
+    [[ "$compact" != true ]] || limit=2
+    findings=$(jq -c "$METRICS_TRUST_JQ"'
+        (.execution.runs // []) as $runs |
+        (reduce $runs[] as $run ({}; .[$run.run_id]=true)) as $known |
+        ([$runs[] | {round,run_id,source:"execution",ack:ack_status(.ack_requested;.ack),
+            transcript:.composer_transcript.status}] +
+         [.rounds[] | select(.run_id==null or $known[.run_id]!=true) |
+            {round,run_id,source:"round",ack:ack_status(.trust.ack_requested;.trust.ack),
+             transcript:.trust.composer_transcript.status}]) |
+        map(select(.transcript=="mismatch" or (.ack|IN("missing","mismatch")) or
+            (.source=="round" and .ack=="unrecorded"))) | sort_by(.round,.run_id)
+    ' <<< "$metrics") || return 1
+    count=$(jq 'length' <<< "$findings") || return 1
+    [[ "$count" -gt 0 ]] || return 0
+    print_warning "Review trust checks need attention in $count retained execution(s) or archived round(s)"
+    jq -r --argjson limit "$limit" '.[:$limit][] |
+        "  Round \(.round)" + (if .run_id then " (run \(.run_id))" else " (archived metrics)" end) + ": " +
+        ([if .transcript=="mismatch" then "composer transcript mismatch" else empty end,
+          if (.ack|IN("missing","mismatch","unrecorded")) then "document acknowledgement "+.ack else empty end] | join("; "))' \
+        <<< "$findings" >&2 || return 1
+    if [[ "$count" -gt "$limit" ]]; then
+        print_info "$((count-limit)) more affected record(s); inspect stats --json for the full history"
     fi
+    print_info "Inspect the exact retained run before integrating its review; matched hashes do not establish model understanding"
 }
 
 show_execution_summary() {
     local metrics="$1" compact="${2:-false}" summary failures retries busy_ms requests warnings
+    show_trust_warnings "$metrics" "$compact" || return 1
     summary=$(jq -c '.execution.summary // {}' <<< "$metrics") || return 1
     if ! jq -e '(.runs // 0)>0 or (.queue_requests // 0)>0' <<< "$summary" >/dev/null &&
         ! jq -e '(.execution.warnings // []|length)>0' <<< "$metrics" >/dev/null; then return 0; fi
@@ -10218,6 +10263,12 @@ show_execution_summary() {
     requests=$(jq -r '.queue_requests // 0' <<< "$summary")
     jq -r '.composer_previews | select(.matched+.mismatch+.unverifiable>0) |
         "  Composer previews: \(.matched) matched, \(.mismatch) mismatched, \(.unverifiable) unverifiable, \(.unrecorded) unrecorded"' \
+        <<< "$summary" >&2 || return 1
+    jq -r '.composer_transcripts | select(.matched+.mismatch+.unavailable+.unverifiable>0) |
+        "  Composer transcripts: \(.matched) matched, \(.mismatch) mismatched, \(.unavailable) unavailable, \(.unverifiable) unverifiable, \(.unrecorded) unrecorded"' \
+        <<< "$summary" >&2 || return 1
+    jq -r '.acknowledgements | select(.matched+.missing+.mismatch+.unrecorded>0) |
+        "  Document acknowledgements: \(.matched) matched, \(.missing) missing, \(.mismatch) mismatched, \(.unrecorded) unrecorded, \(.not_requested) not requested, \(.unknown) unknown policy"' \
         <<< "$summary" >&2 || return 1
     if (( requests > 0 )); then
         jq -r '"  Queue: \(.queue_counts.queued) queued, \(.queue_counts.running) running, \(.queue_counts.failed) failed, \(.queue_counts.canceled) canceled, \(.reused_requests) reused",
@@ -10288,7 +10339,6 @@ show_stats_full() {
 
     print_banner
     print_header "REVISION STATISTICS: $workflow"
-    show_ack_warnings "$metrics"
     show_execution_summary "$metrics"
     echo "" >&2
     if [[ "$has_backfilled" == "true" ]]; then
@@ -10515,15 +10565,21 @@ export_csv() {
     local output_file="${2:-}"
 
     local csv_output
-    csv_output=$(echo "$metrics" | jq -r '
+    csv_output=$(echo "$metrics" | jq -r "$METRICS_TRUST_JQ"'
         (.convergence.confidence // "") as $conv |
-        def row($round;$run;$queue;$type): [
+        def row($round;$run;$queue;$type):
+            (if $type=="execution" then $run
+             elif $type=="round" then
+                {ack_requested:$round.trust.ack_requested,ack:$round.trust.ack,
+                 ack_status:ack_status($round.trust.ack_requested;$round.trust.ack),
+                 composer_preview:$round.trust.composer_preview,composer_transcript:$round.trust.composer_transcript}
+             else {} end) as $evidence | [
             ($run.round // $queue.round // $round.round),
             ($run.finished_at // $queue.finished_at // $queue.queued_at // $round.timestamp),
             $round.output.char_count,$round.output.word_count,$round.output.line_count,
             $round.changes_from_previous.lines_added,$round.changes_from_previous.lines_deleted,
             $round.changes_from_previous.similarity_score,$conv,
-            $round.trust.ack.ack_present,$round.trust.ack.ack_complete,$round.trust.ack.ack_matches_manifest,
+            $evidence.ack.ack_present,$evidence.ack.ack_complete,$evidence.ack.ack_matches_manifest,
             $type,($run.run_id // $queue.run_id // $round.run_id),($run.state // $queue.status),
             ($run.outcome.code // $queue.outcome.code),($run.outcome.exit_code // $queue.outcome.exit_code),
             $run.outcome.oracle_exit_code,$run.execution.attempts_count,$run.execution.retries_count,
@@ -10531,8 +10587,10 @@ export_csv() {
             (($run.execution.retry_reasons // [])|join(";")),
             ($queue.entry_id // $run.queue_entry_id),$queue.queue_run_id,$queue.queued_at,
             $queue.started_at,$queue.finished_at,$queue.reused,$queue.waiting_code,
-            $run.composer_preview.status,$run.composer_preview.reason,$run.composer_preview.role,
-            $run.composer_preview.composer_bytes,$run.composer_preview.inline_file_count,$run.composer_preview.max_bundle_bytes];
+            $evidence.composer_preview.status,$evidence.composer_preview.reason,$evidence.composer_preview.role,
+            $evidence.composer_preview.composer_bytes,$evidence.composer_preview.inline_file_count,$evidence.composer_preview.max_bundle_bytes,
+            $evidence.ack_requested,$evidence.ack_status,$evidence.composer_transcript.status,
+            $evidence.composer_transcript.artifact_sha256,$evidence.composer_transcript.observed_composer_sha256];
         (.execution.runs // []) as $runs |
         (reduce $runs[] as $run ({};.[$run.run_id]=true)) as $known |
         (reduce .rounds[] as $round ({};if $round.run_id!=null then .[$round.run_id]=$round else . end)) as $rounds |
@@ -10540,7 +10598,8 @@ export_csv() {
           "record_type","run_id","state","code","exit_code","oracle_exit_code","attempts_count","retries_count",
           "busy_wait_count","busy_wait_total_ms","duration_ms","retry_reasons","queue_entry_id","queue_run_id",
           "queued_at","started_at","finished_at","reused","waiting_code","composer_status","composer_reason","composer_role",
-          "composer_bytes","composer_inline_file_count","composer_max_bundle_bytes"]|@csv),
+          "composer_bytes","composer_inline_file_count","composer_max_bundle_bytes","ack_requested","ack_status",
+          "composer_transcript_status","composer_transcript_artifact_sha256","composer_transcript_observed_composer_sha256"]|@csv),
         (.rounds[]|select(.run_id==null or $known[.run_id]!=true)|row(.;{};{};"round")|@csv),
         ($runs[]|. as $run|([.queue[]|select(.entry_id==$run.queue_entry_id)][0] // {}) as $queue|
             row(($rounds[.run_id] // {});.;$queue;"execution")|@csv),
@@ -10579,12 +10638,12 @@ export_markdown() {
     convergence_pct=$(awk -v c="$convergence" 'BEGIN { printf "%.0f", c * 100 }')
 
     local rounds_md
-    rounds_md=$(echo "$metrics" | jq -r '
+    rounds_md=$(echo "$metrics" | jq -r "$METRICS_TRUST_JQ"'
         .rounds | sort_by(.round) | .[] |
         "### Round \(.round) - \(.timestamp // "N/A")\n" +
         "- Output: \(.output.char_count // "N/A") chars, \(.output.line_count // "N/A") lines\n" +
-        (if .trust.ack == null then "" elif .trust.ack.ack_matches_manifest then "- Document acknowledgement: matched\n"
-         elif .trust.ack.ack_present then "- Document acknowledgement: mismatch\n" else "- Document acknowledgement: missing\n" end) +
+        "- Document acknowledgement: \(ack_status(.trust.ack_requested;.trust.ack))\n" +
+        "- Composer transcript: \(.trust.composer_transcript.status // "unrecorded")\n" +
         (if .changes_from_previous == null then
             "- Changes: N/A\n- Similarity: N/A\n"
          else
@@ -10600,11 +10659,17 @@ export_markdown() {
         "## Execution History\n\n" +
         "Observed executions: \($summary.runs); successful: \($summary.successful_runs); failed: \($summary.failed_runs); canceled: \($summary.canceled_runs).\n\n" +
         "Producer attempts: \($summary.attempts_count); retries: \($summary.retries_count); busy waits: \($summary.busy_wait_count) (\($summary.busy_wait_total_ms) ms).\n\n" +
+        ($summary.composer_transcripts | "Composer transcripts: \(.matched) matched; \(.mismatch) mismatched; \(.unavailable) unavailable; \(.unverifiable) unverifiable; \(.unrecorded) unrecorded.\n\n") +
+        ($summary.acknowledgements | "Document acknowledgements: \(.matched) matched; \(.missing) missing; \(.mismatch) mismatched; \(.unrecorded) unrecorded; \(.not_requested) not requested; \(.unknown) unknown policy.\n\n") +
+        (if any($execution.runs[]; .composer_transcript.status=="mismatch" or (.ack_status|IN("missing","mismatch"))) then
+            "**Review evidence requires attention.** Inspect the affected run before integrating its review, including superseded executions listed below.\n\n"
+         else "" end) +
         (if ($execution.warnings|length)>0 then "Execution history is incomplete; inspect execution.warnings in the JSON export.\n\n" else "" end) +
-        "| Round | Run | Outcome | Exit | Attempts | Retries | Busy waits | Wait ms | Duration ms | Composer preview |\n|---|---|---|---|---|---|---|---|---|---|\n" +
+        "| Round | Run | Outcome | Exit | Attempts | Retries | Busy waits | Wait ms | Duration ms | Composer preview | Composer transcript | Document ACK |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n" +
         ([$execution.runs[]|(.composer_preview | (.status // "unrecorded") +
           (if .reason then ": "+.reason else "" end) + (if .role then " ("+.role+")" else "" end)) as $preview |
-          "| \(.round) | \(.run_id) | \(.outcome.code) | \(.outcome.exit_code) | \(.execution.attempts_count) | \(.execution.retries_count) | \(.execution.busy_wait_count) | \(.execution.busy_wait_total_ms) | \(.duration_ms) | \($preview) |"]|join("\n")) +
+          "| \(.round) | \(.run_id) | \(.outcome.code) | \(.outcome.exit_code) | \(.execution.attempts_count) | \(.execution.retries_count) | \(.execution.busy_wait_count) | \(.execution.busy_wait_total_ms) | \(.duration_ms) | \($preview) | \(.composer_transcript.status // "unrecorded") | \(.ack_status) |"]|join("\n")) +
+        "\n\nThese observations compare locally retained prompts and returned document acknowledgements. They do not establish provider receipt or model understanding.\n" +
         "\n\n## Queue Requests\n\n" +
         "Requests: \($summary.queue_requests); reused: \($summary.reused_requests); waiting for Oracle: \($summary.queue_waiting). Reuse does not add producer attempts.\n\n" +
         "| Entry | Round | State | Run | Reused | Queued | Started | Finished |\n|---|---|---|---|---|---|---|---|\n" +
@@ -11184,7 +11249,6 @@ dashboard_render() {
 
     dashboard_clear
     dashboard_render_header "$workflow"
-    show_ack_warnings "$metrics"
     show_execution_summary "$metrics" true
     dashboard_render_convergence "$metrics"
     dashboard_render_quick_stats "$metrics"
