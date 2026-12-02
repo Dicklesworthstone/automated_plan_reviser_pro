@@ -1853,6 +1853,9 @@ run_oracle_once() {
         print_error "Cannot capture Oracle diagnostics; Oracle was not started"
         return 1
     fi
+    if [[ -n "${queue_retry_history:-}" ]]; then
+        queue_verify_retry_history "$queue_retry_history" || return "$EXIT_CONFIG_ERROR"
+    fi
     apr_preserve_retry_output || return 1
 
     local pipeline_status=()
@@ -4465,6 +4468,17 @@ queue_validate_events() {
              elif .event=="bind" then (.run_id|type=="string" and length>0) and
                 (.ledger_path|type=="string" and length>0) and (.run_record_path|type=="string" and length>0)
              elif .event=="wait" then .waiting_code=="busy" and (.waiting_since|stamp) and (.execution|type=="object")
+             elif .event=="retry" then (.retried_at|stamp) and
+                (.prior_run | (.run_id|type=="string" and length>0) and
+                    (.run_record_path|type=="string" and length>0) and (.ledger_path|type=="string" and length>0) and
+                    (.record_sha256|digest) and (.finished_at|stamp) and .code=="busy" and .exit_code==12 and
+                    (.execution|type=="object")) and
+                (.strict_lint|type=="boolean") and (.redact|type=="boolean") and
+                (.accepted_inputs | (.sources_sha256|digest) and (.prompt_sha256|digest) and (.redacted|type=="boolean")) and
+                (.deferred_policy | (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
+                    (.mode|IN("strict","warn-only","auto-trim")) and
+                    (.max_prompt_bytes|natural and .>0 and .<1000000000) and
+                    (.max_bundle_bytes|natural and .>0 and .<1000000000))
              elif .event=="reuse" then .ok==true and .code=="ok" and .exit_code==0 and
                 (.output_path|type=="string" and length>0) and (.slug|type=="string" and length>0) and (.finished_at|stamp) and
                 (.run_id|type=="string" and length>0) and (.run_record_path|type=="string" and length>0) and
@@ -4530,6 +4544,17 @@ queue_fold() {
                     .[$index] |= (. + $event | if .status=="running" then .status="queued" else . end |
                         del(.started_at,.runner_pid,.runner_id,.bind_before_submit))
                 else error("cannot release a dispatched or unverified queue claim") end
+            elif $event.event=="retry" then
+                if (.[$index] | .status=="running" and .waiting_code=="busy" and .run_id!=null and
+                    .run_record_path!=null and .ledger_path!=null and .execution_status==null) and
+                    same_binding(.[$index];$event.prior_run) and
+                    all(.[$index].retry_history[]?; .run_id!=$event.prior_run.run_id) then
+                    .[$index] |= (.retry_history=((.retry_history // [])+[$event.prior_run]) |
+                        .+$event | .status="queued" | .run_id=null | .run_record_path=null | .ledger_path=null |
+                        del(.prior_run,.started_at,.runner_id,.runner_pid,.bind_before_submit,
+                            .waiting_code,.waiting_since,.execution,.execution_status,.reused,
+                            .output_path,.slug,.finished_at,.ok,.code,.exit_code,.stderr_sha256))
+                else error("retry requires the current refused busy execution") end
             elif $event.event=="reuse" then
                 if .[$index].status!="queued" then error("reuse requires queued entry")
                 else .[$index]+=$event+{status:"done",execution_status:"done",reused:true} end
@@ -4588,6 +4613,7 @@ queue_append_event() (
     case "$event" in
         enqueue) [[ -z "$current" ]] || return "$EXIT_BUSY_ERROR" ;;
         start|reuse) [[ "$current" == queued ]] || return "$EXIT_BUSY_ERROR" ;;
+        retry) [[ "$current" == running ]] || return "$EXIT_BUSY_ERROR" ;;
         bind|finish|fail|wait|release)
             [[ "$current" == running ]] || jq -e --arg id "$entry_id" 'any(.[];.entry_id==$id and .status=="canceled" and .started_at!=null and .execution_status==null)' <<< "$state" >/dev/null || return "$EXIT_BUSY_ERROR" ;;
         cancel) [[ "$current" == queued || "$current" == running ]] || return "$EXIT_BUSY_ERROR" ;;
@@ -4601,6 +4627,7 @@ queue_append_event() (
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
         elif $event=="wait" then {waiting_code,waiting_since,execution}
+        elif $event=="retry" then {retried_at,prior_run,strict_lint,redact,accepted_inputs,deferred_policy}
         elif $event=="finish" or $event=="reuse" then {ok,code,exit_code,output_path,slug,finished_at,run_id,run_record_path,ledger_path,execution,stderr_sha256}
         elif $event=="fail" then {ok,code,exit_code,finished_at,run_id,run_record_path,ledger_path,execution,stderr_sha256}
         else {canceled_at,reason} end | with_entries(select(.value!=null))
@@ -4677,10 +4704,15 @@ queue_enqueue_accepted_run() {
 # Compare retained source observations across optional redaction and trimming.
 # A configured pool remains the requested route after a host has been selected.
 queue_input_proof() {
-    local record="$1" pool sources
-    pool=$(jq -er '.invocation.remote_pool.hosts // empty | @json' "$record") ||
-        pool=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
-    sources=$(jq -ceS --argjson pool "$pool" --arg host "${ORACLE_REMOTE_HOST:-}" '
+    local record="$1" pool sources host="${ORACLE_REMOTE_HOST:-}"
+    if [[ "${2:-current}" == recorded ]]; then
+        pool=$(jq -ce '.invocation.remote_pool.hosts // []' "$record") || return "$EXIT_CONFIG_ERROR"
+        host=$(jq -r '.invocation.remote_host // ""' "$record") || return "$EXIT_CONFIG_ERROR"
+    else
+        pool=$(jq -er '.invocation.remote_pool.hosts // empty | @json' "$record") ||
+            pool=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
+    fi
+    sources=$(jq -ceS --argjson pool "$pool" --arg host "$host" '
         select(.inputs.status=="complete") |
         {workflow,round,route:(if ($pool|length)>0 then $pool else $host end),config:.config.sha256,
          ack:.inputs.ack_requested,size:(.inputs.size_policy|{mode,max_prompt_bytes,max_bundle_bytes}),
@@ -4696,12 +4728,15 @@ queue_input_proof() {
 # redaction to identical sources, which legitimately changes the final prompt.
 queue_match_input_proof() {
     local proof
+    if [[ -n "${queue_retry_history:-}" ]]; then
+        queue_verify_retry_history "$queue_retry_history" || return "$EXIT_CONFIG_ERROR"
+    fi
     [[ -n "${queue_expected_proof:-}" ]] || return 0
     proof=$(queue_input_proof "$1") || return "$EXIT_CONFIG_ERROR"
     if ! jq -e --argjson accepted "$queue_expected_proof" '.sources_sha256==$accepted.sources_sha256 and
         (if .redacted==$accepted.redacted then .prompt_sha256==$accepted.prompt_sha256
          else .redacted and ($accepted.redacted|not) end)' <<< "$proof" >/dev/null; then
-        print_error "Captured review inputs or Oracle route changed after the busy handoff"
+        print_error "Captured review inputs or Oracle route changed after the accepted queue request"
         return "$EXIT_CONFIG_ERROR"
     fi
 }
@@ -4761,6 +4796,7 @@ robot_queue_receipt() {
 # An exact run may stop at its match; a queue lookup requires a unique binding.
 apr_round_record_in_lineage() {
     local workflow="$1" round="$2" selector="$3" identity="$4"
+    local excluded="${5:-[]}"
     local file content run_id found='' predecessor=false matches=false
     local -A seen=()
     is_valid_workflow_name "$workflow" && [[ "$round" =~ ^(0|[1-9][0-9]{0,8})$ ]] || return "$EXIT_CONFIG_ERROR"
@@ -4782,7 +4818,8 @@ apr_round_record_in_lineage() {
         matches=false
         if [[ "$selector" == run && "$run_id" == "$identity" ]]; then
             matches=true
-        elif [[ "$selector" == queue ]] && jq -e --arg id "$identity" '.queue_entry_id==$id' <<< "$content" >/dev/null; then
+        elif [[ "$selector" == queue ]] && jq -e --arg id "$identity" --argjson excluded "$excluded" \
+            '.run_id as $run | .queue_entry_id==$id and ($excluded|index($run))==null' <<< "$content" >/dev/null; then
             matches=true
         fi
         if [[ "$matches" == true ]]; then
@@ -4798,16 +4835,21 @@ apr_round_record_in_lineage() {
 
 queue_find_run() {
     local workflow="$1" entry_id="$2" round="$3" file found='' count=0
+    local entry="${4:-}" excluded='[]'
+    if [[ -n "$entry" ]]; then
+        excluded=$(jq -ce '[.retry_history[]?.run_id]' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+    fi
     for file in "$CONFIG_DIR/runs/$workflow"/*/terminal.meta.json; do
         [[ -f "$file" && ! -L "$file" ]] || continue
-        if jq -e --arg id "$entry_id" --arg wf "$workflow" --argjson round "$round" \
-            '.queue_entry_id==$id and .workflow==$wf and .round==$round' "$file" >/dev/null; then
+        if jq -e --arg id "$entry_id" --arg wf "$workflow" --argjson round "$round" --argjson excluded "$excluded" \
+            '.run_id as $run | .queue_entry_id==$id and .workflow==$wf and .round==$round and
+                ($excluded|index($run))==null' "$file" >/dev/null; then
             found="$file"; count=$((count+1))
         fi
     done
     [[ "$count" -le 1 ]] || return "$EXIT_CONFIG_ERROR"
     if [[ "$count" -eq 0 ]]; then
-        found=$(apr_round_record_in_lineage "$workflow" "$round" queue "$entry_id") || return $?
+        found=$(apr_round_record_in_lineage "$workflow" "$round" queue "$entry_id" "$excluded") || return $?
     fi
     printf '%s' "$found"
 }
@@ -4851,7 +4893,7 @@ queue_observe_run() {
     id=$(jq -r .entry_id <<< "$entry"); round=$(jq -r .round <<< "$entry")
     bound=$(jq -r '.run_id // empty' <<< "$entry")
     while :; do
-        file=$(queue_find_run "$workflow" "$id" "$round") || return $?
+        file=$(queue_find_run "$workflow" "$id" "$round" "$entry") || return $?
         [[ -n "$file" ]] || { print_error "Queue entry $id has an unresolved execution; inspect retained state before retrying"; return "$EXIT_BUSY_ERROR"; }
         record=$(cat "$file") || return "$EXIT_CONFIG_ERROR"
         ledger_validate <<< "$record" || return "$EXIT_CONFIG_ERROR"
@@ -5128,9 +5170,11 @@ queue_try_reuse() (
 # Apply one request's accepted policy to both resume proof and new execution.
 # A subshell isolates the following FIFO entry from these scoped overrides.
 queue_with_request_policy() (
-    local entry="$1" policy verify queue_expected_proof
+    local entry="$1" policy verify queue_expected_proof queue_retry_history queue_retry_workflow
     shift
     queue_expected_proof=$(jq -c '.accepted_inputs // empty' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+    queue_retry_history=$(jq -c '.retry_history // []' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+    queue_retry_workflow=$(jq -r .workflow <<< "$entry") || return "$EXIT_CONFIG_ERROR"
     if jq -e '.strict_lint==true' <<< "$entry" >/dev/null; then export APR_FAIL_ON_WARN=1; fi
     if jq -e '.redact==true' <<< "$entry" >/dev/null; then export APR_REDACT=1; fi
     if jq -e 'has("deferred_policy")' <<< "$entry" >/dev/null; then
@@ -5141,6 +5185,89 @@ queue_with_request_policy() (
         if [[ "$verify" == 1 ]]; then export APR_VERIFY_COMPOSER=1; fi
     fi
     "$@"
+)
+
+# A retry can wait in the queue while delayed Oracle metadata arrives. Recheck
+# all earlier refusals before another producer, not only when retry is requested.
+# The history contains exact private records and their observed byte digests.
+queue_verify_retry_history() {
+    local history="$1" workflow="${2:-${queue_retry_workflow:-${WORKFLOW:-default}}}" row run_id round record digest rows
+    is_valid_workflow_name "$workflow" || return "$EXIT_CONFIG_ERROR"
+    jq -e 'type=="array"' <<< "$history" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    rows=$(jq -c '.[]' <<< "$history") || return "$EXIT_CONFIG_ERROR"
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        run_id=$(jq -er .run_id <<< "$row") || return "$EXIT_CONFIG_ERROR"
+        [[ "$run_id" =~ ^round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] || return "$EXIT_CONFIG_ERROR"
+        round=${BASH_REMATCH[1]}
+        record="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
+        jq -e --arg record "$record" --arg ledger "$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json" \
+            '.run_record_path==$record and .ledger_path==$ledger' <<< "$row" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        [[ -f "$record" && -r "$record" ]] && metrics_execution_path_safe "$record" || return "$EXIT_CONFIG_ERROR"
+        digest=$(document_sha256_stdin < "$record") || return "$EXIT_CONFIG_ERROR"
+        [[ "$digest" == "$(jq -r .record_sha256 <<< "$row")" ]] || return "$EXIT_CONFIG_ERROR"
+        apr_verify_busy_refusal_run "$record" || return "$EXIT_CONFIG_ERROR"
+    done <<< "$rows"
+}
+
+# Requeue only a fully observed provider refusal. This operation never invokes
+# Oracle. Runner and round ownership exclude producers while the short event
+# mutation lock resolves concurrent cancellation without rewriting history.
+queue_retry_refused_run() (
+    trap - EXIT INT TERM
+    local workflow="$1" id="$2" status entry round run_id canonical private record owner digest proof payload history
+    is_valid_workflow_name "$workflow" && [[ "$id" =~ ^[A-Za-z0-9_.-]+$ ]] || return "$EXIT_USAGE_ERROR"
+    metrics_execution_path_safe "$CONFIG_DIR/.locks/queue-runner.$workflow.lock" &&
+        metrics_execution_path_safe "$CONFIG_DIR/queue/$workflow.events.jsonl" || return "$EXIT_CONFIG_ERROR"
+    [[ -d "$CONFIG_DIR/.locks" ]] || return "$EXIT_CONFIG_ERROR"
+    exec 9>>"$CONFIG_DIR/.locks/queue-runner.$workflow.lock" || return "$EXIT_CONFIG_ERROR"
+    apr_kernel_lock 9 || return $?
+    status=$(queue_status_data "$workflow") || return $?
+    entry=$(jq -ce --arg id "$id" '.entries[]|select(.entry_id==$id)' <<< "$status") || return "$EXIT_CONFIG_ERROR"
+    if ! jq -e '.status=="running" and .waiting_code=="busy" and .execution_status==null and .run_id!=null' <<< "$entry" >/dev/null; then
+        print_error "Only a held queue entry with a verified Oracle busy refusal can be retried"
+        return "$EXIT_BUSY_ERROR"
+    fi
+    round=$(jq -r .round <<< "$entry"); run_id=$(jq -r .run_id <<< "$entry")
+    [[ "$round" =~ ^(0|[1-9][0-9]{0,8})$ && "$run_id" =~ ^round_${round}\.[A-Za-z0-9]+$ ]] || return "$EXIT_CONFIG_ERROR"
+    metrics_execution_path_safe "$CONFIG_DIR/.locks/${workflow}_round_${round}.lock" || return "$EXIT_CONFIG_ERROR"
+    acquire_lock "$workflow" "$round" || return $?
+    canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+    private="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
+    [[ -f "$canonical" && -f "$private" ]] && metrics_execution_path_safe "$canonical" &&
+        metrics_execution_path_safe "$private" && cmp -s "$canonical" "$private" || return "$EXIT_CONFIG_ERROR"
+    jq -e --arg canonical "$canonical" --arg private "$private" \
+        '.ledger_path==$canonical and .run_record_path==$private' <<< "$entry" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    record=$(cat "$private") && ledger_validate <<< "$record" || return "$EXIT_CONFIG_ERROR"
+    jq -e --arg id "$id" --arg workflow "$workflow" --arg run "$run_id" --argjson round "$round" '
+        .queue_entry_id==$id and .workflow==$workflow and .run_id==$run and .round==$round and
+        .state=="failed" and .outcome.code=="busy" and .outcome.exit_code==12 and .oracle_failure_kind=="busy" and
+        .retry_guard==null and .inputs.status=="complete"
+    ' <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    owner=$(jq -r '.owner_pid // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+    case "$(apr_owner_state "$owner" "$record")" in absent|reused) ;; *) return "$EXIT_BUSY_ERROR" ;; esac
+    apr_replay_data "$private" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    proof=$(queue_input_proof "$private" recorded) || return "$EXIT_CONFIG_ERROR"
+    digest=$(document_sha256_stdin < "$private") || return "$EXIT_CONFIG_ERROR"
+    payload=$(jq -ce --argjson proof "$proof" --arg hash "$digest" --arg stamp "$(iso_timestamp)" \
+        --arg private "$private" --arg canonical "$canonical" '
+        {retried_at:$stamp,
+         prior_run:{run_id,run_record_path:$private,ledger_path:$canonical,record_sha256:$hash,
+             finished_at,execution,code:.outcome.code,exit_code:.outcome.exit_code},
+         accepted_inputs:$proof,strict_lint:(.validation.strict==true),
+         redact:any(.inputs.manifest.files[];.redaction!=null),
+         deferred_policy:{verify_composer:(.trust.composer_preview.status=="matched"),
+             require_ack:(.inputs.ack_requested==true),mode:.inputs.size_policy.mode,
+             max_prompt_bytes:.inputs.size_policy.max_prompt_bytes,max_bundle_bytes:.inputs.size_policy.max_bundle_bytes}}
+    ' "$private") || return "$EXIT_CONFIG_ERROR"
+    history=$(jq -c --argjson prior "$(jq -c .prior_run <<< "$payload")" '(.retry_history // [])+[$prior]' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+    # Verification is repeated immediately before the append and again by the
+    # eventual worker. Late sessions and edited proof bytes cannot be waived.
+    queue_verify_retry_history "$history" "$workflow" || return "$EXIT_CONFIG_ERROR"
+    cmp -s "$canonical" "$private" && [[ $(document_sha256_stdin < "$private") == "$digest" ]] || return "$EXIT_CONFIG_ERROR"
+    queue_mutate "$workflow" retry "$id" "$payload" >/dev/null || return $?
+    queue_status_data "$workflow" | jq -ce --arg id "$id" '.entries[]|select(.entry_id==$id)|
+        .+{result_target:("queue:"+.workflow+":"+.entry_id)}' || return "$EXIT_CONFIG_ERROR"
 )
 
 queue_run_data() (
@@ -5175,7 +5302,7 @@ queue_run_data() (
             # We own the workflow runner lock, including all inherited worker
             # descriptors. This protocol binds before *any* producer. Preserve
             # a ledger published just before binding, including early failures.
-            claimed_record=$(queue_find_run "$workflow" "$id" "$round") || return $?
+            claimed_record=$(queue_find_run "$workflow" "$id" "$round" "$entry") || return $?
             if [[ -z "$claimed_record" ]]; then
                 queue_mutate "$workflow" release "$id" "$(jq -c '{runner_id}' <<< "$entry")" >/dev/null || return $?
                 continue
@@ -5304,6 +5431,10 @@ cmd_queue() {
                 id="${1:-}"
                 if [[ "$#" -ne 1 || ! "$id" =~ ^[A-Za-z0-9_.-]+$ ]]; then result=$EXIT_USAGE_ERROR
                 else data=$(queue_mutate "$workflow" cancel "$id" "$(jq -nc --arg stamp "$(iso_timestamp)" '{canceled_at:$stamp,reason:"Canceled by operator; any active worker is preserved"}')") || result=$?; fi ;;
+            retry)
+                id="${1:-}"
+                if [[ "$#" -ne 1 || ! "$id" =~ ^[A-Za-z0-9_.-]+$ ]]; then result=$EXIT_USAGE_ERROR
+                else data=$(queue_retry_refused_run "$workflow" "$id") || result=$?; fi ;;
             run)
                 while [[ "$#" -gt 0 ]]; do
                     case "$1" in
@@ -5338,6 +5469,7 @@ cmd_queue() {
         print_error "Queue $action: $code (status $result)"; apr_emit_error_code_tag "$code"
     elif [[ "$action" == add ]]; then print_success "Queued $(jq -r .entry_id <<< "$data") for $workflow round $(jq -r .round <<< "$data"). Collect it with apr result $(jq -r .result_target <<< "$data")"
     elif [[ "$action" == cancel ]]; then print_success "Canceled $id; history and any active worker retained"
+    elif [[ "$action" == retry ]]; then print_success "Requeued $id after verified refusal; run apr queue run and collect the same result target: $(jq -r .result_target <<< "$data")"
     else
         jq -r '"Queue \(.workflow): queued=\(.counts.queued) running=\(.counts.running) done=\(.counts.done) failed=\(.counts.failed) canceled=\(.counts.canceled)",
             (.warnings[]?.message),(.entries[]|"\(.entry_id)  round \(.round)  \(.status)" )' <<< "$data" >&2
@@ -9622,7 +9754,7 @@ apr_queue_result_data() {
     if [[ -z "$run_id" ]]; then
         # Legacy terminal events can omit the run ID. A paid answer still
         # requires one retained ledger that explicitly names the queue entry.
-        file=$(queue_find_run "$workflow" "$id" "$round") || return $?
+        file=$(queue_find_run "$workflow" "$id" "$round" "$entry") || return $?
         if [[ -z "$file" && "$status" == failed ]]; then
             jq -c --argjson queue "$summary" '$queue+{status:"failed",outcome:{ok,code,exit_code}}' <<< "$entry"
             return
@@ -12886,7 +13018,7 @@ robot_help() {
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             result: "Retrieve the verified answer for one run reference, optionally waiting for its completion",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
-            queue: "Persistent FIFO queue: add <round>, status, cancel <id>, run [--recover] [--once|--until-empty|--max N], doctor",
+            queue: "Persistent FIFO queue: add <round>, status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",
@@ -13164,7 +13296,7 @@ show_help() {
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
-        echo "    queue <action>       Add/status/cancel/run/doctor persistent work" >&2
+        echo "    queue <action>       Add/status/cancel/retry/run/doctor persistent work" >&2
         echo "    $(gum style --foreground 82 'run <round>')        Run a revision round" >&2
         echo "    $(gum style --foreground 82 'setup')              Interactive workflow setup wizard" >&2
         echo "    $(gum style --foreground 82 'status')             Check Oracle session status" >&2
@@ -13293,7 +13425,7 @@ show_help() {
         echo "    lint [round]         Validate local workflow without Oracle" >&2
         echo "    workflow explain     Show this round's documents, template, model and output" >&2
         echo "    workflow migrate     Preview legacy-template migration; --yes applies with backups" >&2
-        echo "    queue <action>       Add/status/cancel/run/doctor persistent work" >&2
+        echo "    queue <action>       Add/status/cancel/retry/run/doctor persistent work" >&2
         echo -e "    ${GREEN}run <round>${NC}        Run a revision round" >&2
         echo -e "    ${GREEN}setup${NC}              Interactive workflow setup wizard" >&2
         echo -e "    ${GREEN}status${NC}             Check Oracle session status" >&2

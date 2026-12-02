@@ -1895,6 +1895,7 @@ apr queue run --once                # Process one request
 apr queue run --recover             # Harvest verified orphaned reviews and continue draining
 apr queue run --max 5               # Bound the number processed
 apr queue cancel <entry-id>         # Retain history and any active worker
+apr queue retry <entry-id>          # Requeue a verified busy refusal; keeps its result target
 apr queue doctor --json             # Inspect state and trailing-record warnings
 apr robot queue add 3 --compact     # Same operations in the robot JSON envelope
 apr robot queue run --until-empty --compact
@@ -2036,6 +2037,9 @@ monotonic sequence, event ID, workflow and entry ID on every whole-line event.
 `enqueue` records round and implementation selection; `start` records controller
 identity/time; `bind` pins run identity and private terminal record; `finish`
 and `fail` retain observed outcome, execution counters and diagnostic digest.
+An explicit `retry` records the refused run's identity, terminal-record digest,
+execution counters and accepted input policy. Folded queue status retains each
+earlier binding in `retry_history` while the same entry returns to `queued`.
 `bind_before_submit` on a start means the controller must persist its run ID
 before submitting to Oracle. If that controller stops before allocating a run,
 the next runner checks for a ledger or binding and records `release` when both
@@ -2090,8 +2094,24 @@ Admission and Oracle each use the configured wait budget. If an Oracle
 attempt exhausts an explicit finite `APR_BUSY_WAIT_SECONDS`, APR records a
 `wait` event and keeps the request pending (`running`, `waiting_code: "busy"`),
 stopping later jobs with exit 12. It never silently replays that attempt. Inspect
-its ledger and cancel the held entry before intentionally adding another
-request. An output-publication conflict is a terminal failure rather than an
+its ledger, then use `apr queue retry <entry-id>` or
+`apr robot queue retry <entry-id> --compact` to requeue an explicitly refused
+request. Retry preserves its original FIFO position and `result_target`; a later
+`queue run` performs the review and `apr result` follows that same receipt.
+
+Retry itself is offline and starts no review. It requires every producer
+attempt to have retained a verifiable explicit busy refusal, with no output,
+ordinary failed attempt, related or ambiguous Oracle session, active owner,
+or conflicting run generation. Older runs without refusal evidence remain
+held. Cancellation, completed work and uncertain submissions cannot be retried.
+The retained input bundle must still verify. Retry pins those accepted sources,
+Oracle route, ACK and size settings, plus enabled strict lint, composer
+verification and redaction. Changed sources or routing fail before submission;
+create a fresh request when intentionally changing the review. The next worker
+rechecks prior refusal evidence for late-arriving sessions before launching.
+All refused generations remain inspectable through `retry_history` and their
+original `run:` references, including after repeated retries or a controller
+restart. An output-publication conflict is a terminal failure rather than an
 Oracle-busy deferral. Batch failures are audited and processing continues; the
 batch returns the first failed exit/code. These are local filesystem/process
 guarantees, not model correctness, live-service or power-loss qualification.

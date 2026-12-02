@@ -1327,3 +1327,148 @@ queue_history_assert_refused() {
     cmp .apr/queue/default.events.jsonl "$TEST_DIR/history"
     [[ ! -e "$APR_QUEUE_PROBES" ]]
 }
+
+# Exercise retry with real CLI workers and retained producer evidence. The
+# mock is only the provider boundary; queue/ledger/locks run unchanged.
+queue_retry_test_hold() {
+    queue_test_producer "${1:-always_busy}"
+    export APR_BUSY_WAIT_SECONDS=0
+    mkdir -p "$HOME/.oracle/sessions"
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/retry-enqueue.json"
+    APR_TEST_RETRY_ID=$(jq -er .data.entry_id "$TEST_DIR/retry-enqueue.json")
+    APR_TEST_RETRY_TARGET=$(jq -er .data.result_target "$TEST_DIR/retry-enqueue.json")
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e '.code=="busy" and .data.entries[0].waiting_code=="busy"' <<< "$CAPTURED_STDOUT"
+    APR_TEST_REFUSED_RUN=$(jq -er .data.entries[0].run_id <<< "$CAPTURED_STDOUT")
+    APR_TEST_REFUSED_RECORD=$(jq -er .data.entries[0].run_record_path <<< "$CAPTURED_STDOUT")
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+}
+
+@test "queue retry: the same receipt and FIFO position collect a later successful attempt" {
+    queue_retry_test_hold
+    local old_run="$APR_TEST_REFUSED_RUN" target="$APR_TEST_RETRY_TARGET" id="$APR_TEST_RETRY_ID"
+    cp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before.json"
+    bash "$APR_SCRIPT" robot queue add 2 --compact > "$TEST_DIR/next-enqueue.json"
+    capture_streams bash "$APR_SCRIPT" queue retry "$id" --json
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e --arg id "$id" --arg target "$target" --arg old "$old_run" '
+        .entry_id==$id and .result_target==$target and .status=="queued" and .run_id==null and
+        .waiting_code==null and .started_at==null and (.retry_history|length)==1 and .retry_history[0].run_id==$old
+    ' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before.json"
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e '.data.status=="queued" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e --arg id "$id" --arg old "$old_run" '.data.counts.done==1 and .data.counts.queued==1 and
+        (.data.entries[0]|.entry_id==$id and .status=="done" and .run_id!=$old and .retry_history[0].run_id==$old)' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" robot result "$target" --compact | jq -e --arg target "$target" --arg old "$old_run" '
+        .ok and .data.result_target==$target and .data.run_id!=$old and .data.output_verified and .data.answer.bytes>0'
+    bash "$APR_SCRIPT" robot run-status "run:default:$old_run" --compact | jq -e '.ok and .data.status=="failed" and .data.outcome.code=="busy"'
+    cmp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before.json"
+}
+
+@test "queue retry: repeated refusals survive an unbound controller restart without selecting older attempts" {
+    queue_retry_test_hold
+    local id="$APR_TEST_RETRY_ID" first="$APR_TEST_REFUSED_RUN" second
+    bash "$APR_SCRIPT" robot queue retry "$id" --compact > "$TEST_DIR/retry-one.json"
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 12 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    second=$(jq -er .data.entries[0].run_id <<< "$CAPTURED_STDOUT")
+    [[ "$first" != "$second" ]]
+    bash "$APR_SCRIPT" robot queue retry "$id" --compact > "$TEST_DIR/retry-two.json"
+    jq -e --arg first "$first" --arg second "$second" '.ok and .data.status=="queued" and
+        [.data.retry_history[].run_id]==[$first,$second]' "$TEST_DIR/retry-two.json"
+    queue_append_event default start "$id" "$(jq -nc --arg ts "$(iso_timestamp)" \
+        '{runner_id:"interrupted-before-allocation",started_at:$ts,bind_before_submit:true}')" >/dev/null
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 3 ]]
+    jq -e --arg first "$first" --arg second "$second" '.data.entries[0]|
+        .status=="done" and .run_id!=$first and .run_id!=$second and [.retry_history[].run_id]==[$first,$second]' <<< "$CAPTURED_STDOUT"
+    jq -se 'map(select(.event=="release"))|length==1' .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" robot result "$APR_TEST_RETRY_TARGET" --compact | jq -e '.ok and .data.output_verified'
+}
+
+@test "queue retry: refused input policies persist across different retry and worker environments" {
+    export APR_VERIFY_COMPOSER=1 APR_REQUIRE_ACK=1 APR_FAIL_ON_WARN=1 APR_REDACT=1
+    export APR_SIZE_POLICY=warn-only APR_MAX_PROMPT_BYTES=7000 APR_MAX_BUNDLE_BYTES=30000
+    queue_retry_test_hold
+    export APR_VERIFY_COMPOSER=0 APR_REQUIRE_ACK=0 APR_FAIL_ON_WARN=0 APR_REDACT=0
+    export APR_SIZE_POLICY=strict APR_MAX_PROMPT_BYTES=8000 APR_MAX_BUNDLE_BYTES=40000
+    capture_streams bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    jq -e '.data.strict_lint and .data.redact and .data.accepted_inputs.redacted and
+        .data.deferred_policy=={verify_composer:true,require_ack:true,mode:"warn-only",max_prompt_bytes:7000,max_bundle_bytes:30000}' <<< "$CAPTURED_STDOUT"
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e '.validation.strict and .inputs.ack_requested and .trust.composer_preview.status=="matched" and
+        (.inputs.manifest.files|any(.[];.redaction!=null)) and
+        (.inputs.size_policy|.mode=="warn-only" and .max_prompt_bytes==7000 and .max_bundle_bytes==30000)' .apr/rounds/default/round_1.meta.json
+}
+
+@test "queue retry: changed approved sources cannot reach another producer" {
+    queue_retry_test_hold
+    bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact > "$TEST_DIR/retried.json"
+    printf '\nA different architecture that was never approved.\n' >> SPECIFICATION.md
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.failed==1 and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+    [[ ! -e .apr/rounds/default/round_1.md ]]
+}
+
+@test "queue retry: a different Oracle route cannot receive the approved inputs" {
+    queue_retry_test_hold
+    bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact > "$TEST_DIR/retried.json"
+    export APR_QUEUE_MODE=success ORACLE_REMOTE_HOST=other-host:9020 ORACLE_REMOTE_TOKEN=fixture-token
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.failed==1 and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "queue retry: late related sessions prevent a resubmission after an earlier successful retry command" {
+    queue_retry_test_hold
+    bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact > "$TEST_DIR/retried.json"
+    local sink
+    sink="$(cd "${APR_TEST_REFUSED_RECORD%/*}" && pwd -P)/output.md"
+    mkdir "$HOME/.oracle/sessions/delayed-accepted-review"
+    jq -nc --arg output "$sink" --arg at "$(iso_timestamp)" \
+        '{id:"delayed-accepted-review",createdAt:$at,status:"running",mode:"browser",options:{writeOutputPath:$output}}' \
+        > "$HOME/.oracle/sessions/delayed-accepted-review/meta.json"
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.failed==1 and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "queue retry: active controller and cancellation preserve the existing request without another submission" {
+    queue_retry_test_hold
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/retry-before.jsonl"
+    exec 6>>.apr/.locks/queue-runner.default.lock
+    apr_kernel_lock 6
+    capture_streams bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    exec 6>&-
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/retry-before.jsonl"
+    bash "$APR_SCRIPT" robot queue cancel "$APR_TEST_RETRY_ID" --compact > "$TEST_DIR/canceled.json"
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/canceled-before.jsonl"
+    capture_streams bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact
+    [[ "$CAPTURED_STATUS" == 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/canceled-before.jsonl"
+    bash "$APR_SCRIPT" queue status --json | jq -e '.counts.canceled==1 and .entries[0].retry_history==null'
+}
+
+@test "queue retry: output appearing after refusal leaves the queue and evidence unchanged" {
+    queue_retry_test_hold
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/retry-before.jsonl"
+    printf 'A late partial answer from the original review.\n' > "${APR_TEST_REFUSED_RECORD%/*}/output.md"
+    capture_streams bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact
+    [[ "$CAPTURED_STATUS" == 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/retry-before.jsonl"
+    [[ $(cat "${APR_TEST_REFUSED_RECORD%/*}/output.md") == 'A late partial answer from the original review.' ]]
+}
