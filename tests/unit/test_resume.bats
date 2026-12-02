@@ -1163,3 +1163,285 @@ resume_stats_without_jq_path() {
     [[ ! -e .apr/analytics/default/metrics.json && ! -e .apr/rounds/default/round_1.meta.json ]]
     [[ ! -e "$APR_RESUME_CALLS" && ! -e "$APR_RESUME_REVIEWS" && ! -e "$APR_RESUME_NETWORK" ]]
 }
+
+
+# Three actual published reviews establish a complete, converged baseline.
+# Deliberately restoring their cache models interrupted analytics publication.
+report_reconciliation_fixture() {
+    local round
+    export APR_RESUME_BLOCK=0
+    for round in 1 2 3; do
+        capture_streams bash "$APR_SCRIPT" run "$round" --wait --no-preflight --no-retry
+        [[ "$CAPTURED_STATUS" -eq 0 ]]
+    done
+    REPORT_RECONCILIATION_CACHE=.apr/analytics/default/metrics.json
+    cp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-original-metrics"
+    jq -e '.convergence.detected and (.rounds|length)==3' "$REPORT_RECONCILIATION_CACHE"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    export APR_RESUME_BLOCK=1
+}
+
+report_reconciliation_force() {
+    local round="$1"
+    export APR_RESUME_BLOCK=0 APR_RESUME_REVIEW_TEXT="$2"
+    capture_streams bash "$APR_SCRIPT" run "$round" --force --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    REPORT_RECONCILIATION_ID=$(jq -r .run_id ".apr/rounds/default/round_${round}.meta.json")
+    REPORT_RECONCILIATION_OUTPUT=$(jq -r .outcome.output_path ".apr/rounds/default/round_${round}.meta.json")
+    cp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-published-metrics"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    export APR_RESUME_BLOCK=1
+}
+
+@test "report reconciliation: a completed force repairs stale generation and successor without cache writes" {
+    report_reconciliation_fixture
+    report_reconciliation_force 2 'Reconsider the entire transaction architecture and replace the obsolete consistency assumptions.'
+    local timestamp
+    timestamp=$(jq -r .finished_at .apr/rounds/default/round_2.meta.json)
+    cp "$TEST_DIR/report-original-metrics" "$REPORT_RECONCILIATION_CACHE"
+    capture_streams bash "$APR_SCRIPT" robot stats --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$REPORT_RECONCILIATION_ID" --arg path "$REPORT_RECONCILIATION_OUTPUT" --arg timestamp "$timestamp" '
+        .data as $d | $d.round_count==3 and $d.review_evidence.refreshed_rounds==[2] and
+        $d.review_evidence.barriers==[] and ($d.convergence.detected|not) and
+        $d.rounds[1].run_id==$id and $d.rounds[1].output.path==$path and $d.rounds[1].timestamp==$timestamp and
+        $d.rounds[1].changes_from_previous.total_changes>0 and $d.rounds[2].changes_from_previous.total_changes>0
+    ' <<< "$CAPTURED_STDOUT"
+    jq -e --slurpfile old "$TEST_DIR/report-original-metrics" '
+        [.data.rounds[0],.data.rounds[2]] | map({round,run_id,timestamp,documents,output}) ==
+        ([$old[0].rounds[0],$old[0].rounds[2]] | map({round,run_id,timestamp,documents,output}))
+    ' <<< "$CAPTURED_STDOUT"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-original-metrics"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "report reconciliation: a new predecessor row cannot preserve an old successor comparison" {
+    report_reconciliation_fixture
+    report_reconciliation_force 1 'This much longer replacement review identifies fundamental transaction durability problems that demand a different architecture.'
+    jq --slurpfile old "$TEST_DIR/report-original-metrics" \
+        '.rounds[1].changes_from_previous=$old[0].rounds[1].changes_from_previous' \
+        "$TEST_DIR/report-published-metrics" > "$REPORT_RECONCILIATION_CACHE"
+    cp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-partial-metrics"
+    local report
+    report=$(calculate_convergence_from_metrics "$(cat "$REPORT_RECONCILIATION_CACHE")")
+    jq -e '.detected' <<< "$report"
+    report=$(metrics_read_with_execution default)
+    jq -e '.review_evidence.refreshed_rounds==[] and .review_evidence.barriers==[] and
+        (.convergence.detected|not) and .rounds[1].changes_from_previous.total_changes>0' <<< "$report"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-partial-metrics"
+
+    # Without comparison generation metadata, a pruned rerun's old delta
+    # cannot be distinguished from a fully published one. Keep its rows and
+    # make the unavailable comparison explicit, even for a current cache.
+    cp "$TEST_DIR/report-published-metrics" "$REPORT_RECONCILIATION_CACHE"
+    mkdir "$TEST_DIR/pruned-rerun-outputs"
+    local output
+    for output in .apr/rounds/default/round_*.md; do mv "$output" "$TEST_DIR/pruned-rerun-outputs/"; done
+    report=$(metrics_read_with_execution default)
+    jq -e --slurpfile cached "$TEST_DIR/report-published-metrics" '
+        (.rounds | map({round,run_id,timestamp,documents,output})) ==
+        ($cached[0].rounds | map({round,run_id,timestamp,documents,output})) and
+        any(.review_evidence.barriers[]; .reason=="comparison_unavailable") and
+        (.convergence.detected|not)' <<< "$report"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-published-metrics"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+}
+
+@test "report reconciliation: failed and started successors retain the latest successful generation" {
+    report_reconciliation_fixture
+    report_reconciliation_force 1 'The selected successful replacement supplies different interface and recovery recommendations.'
+    local successful="$REPORT_RECONCILIATION_ID" selected_output="$REPORT_RECONCILIATION_OUTPUT" report
+    export APR_RESUME_BLOCK=0 APR_RESUME_EXIT=19
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.state=="failed"' .apr/rounds/default/round_1.meta.json
+    export APR_RESUME_BLOCK=1
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    cp "$TEST_DIR/report-original-metrics" "$REPORT_RECONCILIATION_CACHE"
+    report=$(metrics_read_with_execution default)
+    jq -e --arg id "$successful" --arg path "$selected_output" '.rounds[0].run_id==$id and
+        .rounds[0].output.path==$path and .review_evidence.barriers==[]' <<< "$report"
+    ledger_write_start default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    cp "$APR_LEDGER_FILE" "$TEST_DIR/report-started-ledger"
+    report=$(metrics_read_with_execution default)
+    jq -e --arg id "$successful" '.rounds[0].run_id==$id and .review_evidence.barriers==[]' <<< "$report"
+    cmp "$APR_LEDGER_FILE" "$TEST_DIR/report-started-ledger"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-original-metrics"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+}
+
+@test "report reconciliation: unchanged pruned archives retain observations and legacy timestamps" {
+    report_reconciliation_fixture
+    jq 'del(.schema_version) | .created_at="2018-01-02T03:04:05Z" | .updated_at="2019-02-03T04:05:06Z"' \
+        "$TEST_DIR/report-original-metrics" > "$REPORT_RECONCILIATION_CACHE"
+    cp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-legacy-cache"
+    mkdir "$TEST_DIR/pruned-inputs" "$TEST_DIR/pruned-outputs"
+    local inputs output run
+    for inputs in .apr/runs/default/round_*.*/inputs; do
+        run=${inputs%/inputs}; run=${run##*/}
+        mv "$inputs" "$TEST_DIR/pruned-inputs/$run"
+    done
+    for output in .apr/rounds/default/round_*.md; do mv "$output" "$TEST_DIR/pruned-outputs/"; done
+    sed 's@output_dir: .apr/rounds/default@output_dir: moved-output@' .apr/workflows/default.yaml > "$TEST_DIR/report-moved.yaml"
+    cp "$TEST_DIR/report-moved.yaml" .apr/workflows/default.yaml
+    local report
+    report=$(metrics_read_with_execution default)
+    jq -e --slurpfile cached "$TEST_DIR/report-legacy-cache" '
+        .created_at==$cached[0].created_at and .updated_at==$cached[0].updated_at and
+        .review_evidence=={refreshed_rounds:[],barriers:[]} and .convergence.detected and
+        (.rounds | map({round,run_id,timestamp,documents,output,changes_from_previous})) ==
+        ($cached[0].rounds | map({round,run_id,timestamp,documents,output,changes_from_previous}))
+    ' <<< "$report"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-legacy-cache"
+
+    # A structurally valid older schema still needs its top-level defaults.
+    # Normalize only the returned report; the archived file stays unchanged.
+    jq '.schema_version="0.1.0" | del(.created_at,.updated_at)' "$TEST_DIR/report-legacy-cache" > "$REPORT_RECONCILIATION_CACHE"
+    cp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-older-cache"
+    metrics_validate_json "$(cat "$REPORT_RECONCILIATION_CACHE")"
+    report=$(metrics_read_with_execution default)
+    jq -e --arg schema "$METRICS_SCHEMA_VERSION" '.schema_version==$schema and
+        (.created_at|type)=="string" and (.updated_at|type)=="string" and
+        .review_evidence.barriers==[] and .convergence.detected' <<< "$report"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-older-cache"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    [[ ! -e moved-output && ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "report reconciliation: unchanged identities cannot hide altered unsafe or conflicting evidence" {
+    report_reconciliation_fixture
+    cp .apr/rounds/default/round_3.md "$TEST_DIR/report-original-answer"
+    printf 'A mutation after successful publication.\n' >> .apr/rounds/default/round_3.md
+    local report id
+    id=$(jq -r .run_id .apr/rounds/default/round_3.meta.json)
+    report=$(metrics_read_with_execution default)
+    jq -e '.convergence.reason=="unavailable_review_evidence" and .convergence.unverified_round==3 and
+        (.convergence.detected|not) and any(.review_evidence.barriers[]; .round==3)' <<< "$report"
+    capture_streams bash "$APR_SCRIPT" stats
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *'Review metrics need attention'* &&
+       "$CAPTURED_STDERR" != *'Consider stopping soon'* ]]
+    capture_streams show_execution_summary "$report" true
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *'Review metrics need attention'* ]]
+    capture_streams export_markdown "$report"
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *'## Review Evidence'* ]]
+    mv .apr/rounds/default/round_3.md "$TEST_DIR/report-mutated-answer"
+    ln -s "$TEST_DIR/report-original-answer" .apr/rounds/default/round_3.md
+    report=$(metrics_read_with_execution default)
+    jq -e '.convergence.reason=="unavailable_review_evidence" and (.convergence.detected|not)' <<< "$report"
+    mv .apr/rounds/default/round_3.md "$TEST_DIR/report-answer-alias"
+    cp "$TEST_DIR/report-original-answer" .apr/rounds/default/round_3.md
+    jq '.duration_ms+=1' ".apr/runs/default/$id/terminal.meta.json" > "$TEST_DIR/report-conflicting-terminal"
+    ledger_validate < "$TEST_DIR/report-conflicting-terminal"
+    mv "$TEST_DIR/report-conflicting-terminal" ".apr/runs/default/$id/terminal.meta.json"
+    report=$(metrics_read_with_execution default)
+    jq -e '.convergence.reason=="unavailable_review_evidence" and
+        any(.review_evidence.barriers[]; .reason=="conflicting_selected_record")' <<< "$report"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-original-metrics"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+}
+
+@test "report reconciliation: a missing-cache successful generation is reconstructed without creating a cache" {
+    resume_completed_fixture
+    local id report cache=.apr/analytics/default/metrics.json
+    id=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    mv "$cache" "$TEST_DIR/report-missing-cache"
+    mv ".apr/runs/default/$id/inputs" "$TEST_DIR/report-missing-snapshots"
+    report=$(metrics_read_with_execution default)
+    jq -e --arg id "$id" '.rounds|length==1 and .[0].run_id==$id and .[0].documents==null and
+        .[0].output.char_count>0 and .[0].trust.files[0].sha256!=null' <<< "$report"
+    jq -e '.review_evidence=={refreshed_rounds:[1],barriers:[]}' <<< "$report"
+    [[ ! -e "$cache" ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "report reconciliation: unavailable new successes block whole reports and survive intervening export filters" {
+    report_reconciliation_fixture
+    export APR_RESUME_BLOCK=0
+    capture_streams bash "$APR_SCRIPT" run 4 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_RESUME_BLOCK=1
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    cp "$TEST_DIR/report-original-metrics" "$REPORT_RECONCILIATION_CACHE"
+    mv .apr/rounds/default/round_4.md "$TEST_DIR/report-unavailable-four"
+    local report filtered
+    report=$(metrics_read_with_execution default)
+    jq -e '(.rounds|length)==3 and .convergence.reason=="unavailable_review_evidence" and
+        .convergence.unverified_round==4 and .convergence.eligible_rounds==0 and
+        any(.review_evidence.barriers[]; .round==4)' <<< "$report"
+    filtered=$(metrics_filter_for_export "$report" 1-3)
+    jq -e '.convergence.detected' <<< "$filtered"
+    capture_streams export_csv "$report"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    awk -F, '
+        NR==1 { for(i=1;i<=NF;i++) { gsub(/^"|"$/,"",$i); col[$i]=i }
+            if(!col["review_evidence_status"] || !col["review_evidence_reasons"] ||
+               !col["convergence_reason"] || !col["convergence_unverified_round"]) exit 1
+            next }
+        $1==4 {
+            if($(col["review_evidence_status"])!="\"unavailable\"" ||
+               $(col["review_evidence_reasons"])!~/selected_review_unavailable/ ||
+               $(col["convergence_reason"])!="\"unavailable_review_evidence\"" ||
+               $(col["convergence_unverified_round"])!=4) exit 1
+            found=1
+        }
+        END { if(!found) exit 1 }
+    ' <<< "$CAPTURED_STDOUT"
+
+    export APR_RESUME_BLOCK=0
+    capture_streams bash "$APR_SCRIPT" run 5 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_RESUME_BLOCK=1
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    cp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-with-five"
+    report=$(metrics_read_with_execution default)
+    filtered=$(metrics_filter_for_export "$report" 1,2,3,5)
+    jq -e '(.rounds|map(.round))==[1,2,3,5] and .convergence.reason=="unavailable_review_evidence" and
+        .convergence.unverified_round==4 and .convergence.eligible_rounds==1 and
+        (.convergence.detected|not)' <<< "$filtered"
+    capture_streams export_csv "$filtered"
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    awk -F, '
+        NR==1 { for(i=1;i<=NF;i++) { gsub(/^"|"$/,"",$i); col[$i]=i }
+            if(!col["convergence_reason"] || !col["convergence_unverified_round"]) exit 1
+            next }
+        { if($1==4 || $(col["convergence_reason"])!="\"unavailable_review_evidence\"" ||
+             $(col["convergence_unverified_round"])!=4) exit 1
+          found=1 }
+        END { if(!found) exit 1 }
+    ' <<< "$CAPTURED_STDOUT"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-with-five"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+}
+
+@test "report reconciliation: a success published during the scan cannot be hidden by the initial roster" {
+    report_reconciliation_fixture
+    export APR_RESUME_BLOCK=0
+    capture_streams bash "$APR_SCRIPT" run 4 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_RESUME_BLOCK=1
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+    cp "$TEST_DIR/report-original-metrics" "$REPORT_RECONCILIATION_CACHE"
+    mv .apr/rounds/default/round_4.meta.json "$TEST_DIR/report-late-four"
+    ledger_write_start default 5 apr-default-round-5 .apr/workflows/default.yaml .apr/rounds/default/round_5.md
+    mv "$APR_LEDGER_FILE" "$TEST_DIR/report-late-five"
+    ledger_write_start default 6 apr-default-round-6 .apr/workflows/default.yaml .apr/rounds/default/round_6.md
+    ledger_write_finish_error internal_error 1 '' 7
+    mv "$APR_LEDGER_FILE" "$TEST_DIR/report-late-six"
+    # Deterministically publish during the comparison phase. The three original
+    # answers are identical, so this fixture returns their actual zero delta.
+    calculate_change_metrics() {
+        cp "$TEST_DIR/report-late-four" .apr/rounds/default/round_4.meta.json
+        cp "$TEST_DIR/report-late-five" .apr/rounds/default/round_5.meta.json
+        cp "$TEST_DIR/report-late-six" .apr/rounds/default/round_6.meta.json
+        printf '{"lines_added":0,"lines_deleted":0,"lines_modified":0,"total_changes":0,"diff_ratio":0,"similarity_score":1,"identical":true}\n'
+    }
+    local report
+    report=$(metrics_read_with_execution default)
+    jq -e '(.rounds|map(.round))==[1,2,3] and .convergence.reason=="unavailable_review_evidence" and
+        .convergence.unverified_round==4 and (.convergence.detected|not) and
+        any(.review_evidence.barriers[]; .round==4 and .reason=="review_changed_during_report") and
+        all(.review_evidence.barriers[]; .round!=5 and .round!=6)' <<< "$report"
+    cmp "$REPORT_RECONCILIATION_CACHE" "$TEST_DIR/report-original-metrics"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/report-calls"
+}

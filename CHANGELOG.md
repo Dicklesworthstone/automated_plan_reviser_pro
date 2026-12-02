@@ -12,6 +12,13 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ### Fixed
 
+- **Reconcile stale review reports**: Stats, dashboards, and exports select the
+  latest retained successful review, reconstruct missing metrics from verified
+  evidence, and refresh comparisons affected by reruns. Unavailable or conflicting
+  current evidence blocks convergence instead of endorsing an older cached answer.
+  Reports preserve archived observations, expose evidence warnings in JSON, CSV,
+  Markdown, and human output, and leave the metrics cache and ledgers unchanged.
+
 - **Hold uncertain submitted reviews**: Fresh Oracle session evidence with missing,
   conflicting, or changing conversation identity now retains the run instead of
   starting another paid producer. Status exposes the original observations, and

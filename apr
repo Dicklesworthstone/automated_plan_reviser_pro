@@ -3282,8 +3282,10 @@ round_review_path() {
         return $?
     fi
     while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
-    [[ -n "$output_dir" ]] || output_dir=$(workflow_output_dir "$workflow") || return $?
-    base=$(round_output_path "$output_dir" "$round")
+    if [[ "$view" != identity ]]; then
+        [[ -n "$output_dir" ]] || output_dir=$(workflow_output_dir "$workflow") || return $?
+        base=$(round_output_path "$output_dir" "$round")
+    fi
     record="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
     while [[ -e "$record" || -L "$record" ]]; do
         if [[ ! -f "$record" ]] || ! metrics_execution_path_safe "$record" ||
@@ -3300,6 +3302,17 @@ round_review_path() {
         seen[$run_id]=1
         retained=true
         if [[ $(jq -r .state <<< "$content") == finished ]]; then
+            # Reporting uses this structural prefilter to preserve unchanged
+            # cached observations after old bundles have been pruned. Adopting
+            # a different answer still requires the ordinary verified selector.
+            if [[ "$view" == identity ]]; then
+                local record_digest
+                record_digest=$(printf '%s' "$content" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+                jq -c --arg record "$record" --arg digest "$record_digest" '
+                    {run_id,round,path:.outcome.output_path,record:$record,record_sha256:$digest,
+                     sha256:.output_observation.sha256,bytes:.output_observation.bytes,finished_at}' <<< "$content"
+                return $?
+            fi
             output=$(jq -r .outcome.output_path <<< "$content") || return "$EXIT_CONFIG_ERROR"
             if [[ "$output" != "$base" && "$output" != "${base%.md}.${run_id}.md" ]]; then
                 # A workflow's output directory can change after publication.
@@ -3339,7 +3352,8 @@ round_review_path() {
         return $?
     fi
     # Archives created before run ledgers retain the original round path.
-    if [[ "$view" == record ]]; then jq -nc --arg path "$base" '{path:$path,record:null,run_id:null}'
+    if [[ "$view" == identity ]]; then printf '{"path":null,"record":null,"run_id":null}\n'
+    elif [[ "$view" == record ]]; then jq -nc --arg path "$base" '{path:$path,record:null,run_id:null}'
     elif [[ "$view" == integration ]]; then jq -nc --arg path "$base" '{path:$path,run_id:null}'
     else printf '%s' "$base"; fi
 }
@@ -7446,9 +7460,232 @@ metrics_report_available() {
     return 1
 }
 
+# Observe only the answer, without requiring an old replay bundle. Missing
+# archived files differ from an existing answer that contradicts its ledger.
+metrics_report_output_observation() {
+    local row="$1" selected="$2" path metadata
+    path=$(jq -r --argjson selected "$selected" '($selected.path // .output.path // "")+"."' <<< "$row") || return 1
+    path=${path%.}
+    if [[ -z "$path" || ( ! -e "$path" && ! -L "$path" ) ]]; then
+        printf '{"status":"missing"}\n'; return 0
+    fi
+    if ! metrics_execution_path_safe "$path" || [[ ! -f "$path" || ! -r "$path" ]] ||
+        ! metadata=$(document_file_metadata "$path" readme required); then
+        printf '{"status":"unsafe"}\n'; return 0
+    fi
+    printf '%s\n%s\n%s\n' "$row" "$selected" "$metadata" | jq -sc '
+        .[0] as $row | .[1] as $selected | .[2] |
+        {path,sha256,bytes} + {status:(
+            if $selected.run_id!=null then
+                if $selected.sha256==null then "unrecorded"
+                elif .sha256==$selected.sha256 and .bytes==$selected.bytes then "verified" else "changed" end
+            elif $row.run_id!=null then "unrecorded"
+            elif .bytes==$row.output.char_count then "verified" else "changed" end)}'
+}
+
+metrics_report_barrier() {
+    local round="$1" reason="$2" row="$3" selected="$4"
+    printf '%s\n%s\n' "$row" "$selected" | jq -sc --argjson round "$round" --arg reason "$reason" '
+        {round:$round,reason:$reason,cached_run_id:(.[0].run_id // null),selected_run_id:(.[1].run_id // null),
+         path:(.[1].path // .[0].output.path // null)}'
+}
+
+# Refresh one changed generation only. Older cached document observations must
+# not be attributed to the replacement run; unavailable snapshots remain null.
+metrics_report_rebuild_round() {
+    local workflow="$1" round="$2" selected="$3" cached="$4"
+    local verified record content digest output documents=null provenance path id
+    verified=$(round_review_path "$workflow" "$round" '' false record) || return 1
+    jq -e --argjson expected "$selected" '.run_id==$expected.run_id and .path==$expected.path' <<< "$verified" >/dev/null || return 1
+    record=$(jq -r .record <<< "$verified") || return 1
+    content=$(cat "$record") || return 1
+    ledger_validate <<< "$content" || return 1
+    digest=$(printf '%s' "$content" | document_sha256_stdin) || return 1
+    [[ "$digest" == "$(jq -r .record_sha256 <<< "$selected")" ]] || return 1
+    path=$(jq -r '.path+"."' <<< "$selected") || return 1; path=${path%.}
+    output=$(collect_document_metrics "$path" output) || return 1
+    jq -e --argjson selected "$selected" 'type=="object" and .char_count==$selected.bytes' <<< "$output" >/dev/null || return 1
+    id=$(jq -r .run_id <<< "$selected") || return 1
+    if [[ "$(jq -r '.run_id // empty' <<< "$cached")" == "$id" ]]; then
+        documents=$(jq -c '.documents // null' <<< "$cached") || return 1
+    elif jq -e '.replay!=null' <<< "$content" >/dev/null; then
+        documents=$(backfill_input_metrics "$record" "$id" 2>/dev/null) || documents=null
+    fi
+    provenance=$(metrics_run_provenance /dev/stdin <<< "$content") || return 1
+    printf '%s\n%s\n%s\n%s\n' "$content" "$provenance" "$output" "$documents" | jq -sc '
+        .[0] as $record | .[1] + {round:$record.round,timestamp:$record.finished_at,
+            output:.[2],documents:.[3],changes_from_previous:null,reconciled:true}'
+}
+
+# Repair the report snapshot, not its cache. Keep unchanged archived rows while
+# reconciling selected generations and the comparisons that depend on them.
+metrics_reconcile_report() {
+    local workflow="$1" metrics="$2" roster round file row candidate current observation entry status
+    local prior='' prior_blocked=false changes barriers='' refreshed='' selected_id cached_id empty='{}'
+    local -A rows=() selections=() observations=() changed=() blocked=() rerun=()
+    roster=$({
+        jq -r '.rounds[].round' <<< "$metrics" || return 1
+        for file in "$CONFIG_DIR/rounds/$workflow"/round_*.meta.json; do
+            [[ -e "$file" || -L "$file" ]] || continue
+            round=${file##*/round_}; round=${round%.meta.json}
+            [[ "$round" =~ ^[0-9]{1,9}$ ]] || continue
+            while [[ ${#round} -gt 1 && "$round" == 0* ]]; do round=${round#0}; done
+            printf '%s\n' "$round"
+        done
+    } | sort -nu) || return 1
+    while IFS= read -r round; do
+        [[ -n "$round" ]] || continue
+        rerun[$round]=true
+    done < <(jq -r '[.execution.runs[]? | select(.state=="finished")] | group_by(.round)[] | select(length>1) | .[0].round' <<< "$metrics")
+
+    while IFS= read -r round; do
+        [[ -n "$round" ]] || continue
+        [[ "$round" =~ ^(0|[1-9][0-9]{0,8})$ ]] || return 1
+        row=$(jq -c --argjson round "$round" '[.rounds[] | select(.round==$round)][0] // null' <<< "$metrics") || return 1
+        [[ "$row" == null ]] || rows[$round]="$row"
+        candidate='{}'
+        file="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
+        if [[ -e "$file" || -L "$file" ]]; then
+            if ! candidate=$(round_review_path "$workflow" "$round" '' true identity 2>/dev/null); then
+                candidate='{}'; status=invalid_run_lineage
+            elif [[ -z "$candidate" ]]; then
+                candidate='{}'; status=no_retained_success
+            else status=''; fi
+            if [[ -n "$status" ]]; then
+                if [[ "$row" != null || "$status" != no_retained_success ]]; then
+                    entry=$(metrics_report_barrier "$round" "$status" "$row" "$candidate") || return 1
+                    barriers+="${barriers:+$'\n'}$entry"; blocked[$round]=true
+                fi
+                continue
+            fi
+            selections[$round]="$candidate"
+            selected_id=$(jq -r .run_id <<< "$candidate") || return 1
+            cached_id=$(jq -r '.run_id // empty' <<< "$row") || return 1
+            if jq -e --arg id "$selected_id" --arg private "$CONFIG_DIR/runs/$workflow/$selected_id/terminal.meta.json" '
+                any(.execution.warnings[]?; .run_id==$id or .path==$private)' <<< "$metrics" >/dev/null; then
+                entry=$(metrics_report_barrier "$round" conflicting_selected_record "$row" "$candidate") || return 1
+                barriers+="${barriers:+$'\n'}$entry"; blocked[$round]=true
+                continue
+            fi
+            if [[ "$cached_id" != "$selected_id" ]] ||
+                jq -e --argjson selected "$candidate" '.output.path!=null and .output.path!=$selected.path' <<< "$row" >/dev/null; then
+                if ! current=$(metrics_report_rebuild_round "$workflow" "$round" "$candidate" "$row" 2>/dev/null); then
+                    entry=$(metrics_report_barrier "$round" selected_review_unavailable "$row" "$candidate") || return 1
+                    barriers+="${barriers:+$'\n'}$entry"; blocked[$round]=true
+                    continue
+                fi
+                row="$current"; rows[$round]="$row"; changed[$round]=true
+                refreshed+="${refreshed:+$'\n'}$round"
+            fi
+        fi
+        [[ "$row" != null ]] || continue
+        observation=$(metrics_report_output_observation "$row" "$candidate") || return 1
+        observations[$round]="$observation"
+        status=$(jq -r .status <<< "$observation") || return 1
+        if [[ "$status" == changed || "$status" == unsafe || ( "${changed[$round]:-}" == true && "$status" != verified ) ]]; then
+            entry=$(metrics_report_barrier "$round" selected_answer_unavailable "$row" "$candidate") || return 1
+            barriers+="${barriers:+$'\n'}$entry"; blocked[$round]=true
+        fi
+    done <<< "$roster"
+
+    # A row may already name the new run while its successor still contains
+    # the old delta. Recalculate available live pairs regardless of row IDs.
+    while IFS= read -r round; do
+        [[ -n "$round" ]] || continue
+        if [[ -z "${rows[$round]:-}" ]]; then
+            [[ "${blocked[$round]:-}" != true ]] || { prior=''; prior_blocked=true; }
+            continue
+        fi
+        row=${rows[$round]}
+        if [[ "${blocked[$round]:-}" == true || "$prior_blocked" == true ]]; then
+            rows[$round]=$(jq -c '.changes_from_previous=null' <<< "$row") || return 1
+        elif [[ -n "$prior" ]]; then
+            if [[ $(jq -r '.status // empty' <<< "${observations[$prior]:-$empty}") == verified &&
+                  $(jq -r '.status // empty' <<< "${observations[$round]:-$empty}") == verified ]]; then
+                local old_path new_path
+                old_path=$(jq -r '.path+"."' <<< "${observations[$prior]}"); old_path=${old_path%.}
+                new_path=$(jq -r '.path+"."' <<< "${observations[$round]}"); new_path=${new_path%.}
+                if changes=$(calculate_change_metrics "$old_path" "$new_path") && [[ "$changes" != null ]]; then
+                    rows[$round]=$(jq -c --argjson changes "$changes" '.changes_from_previous=$changes' <<< "$row") || return 1
+                else
+                    entry=$(metrics_report_barrier "$round" comparison_unavailable "$row" "${selections[$round]:-$empty}") || return 1
+                    barriers+="${barriers:+$'\n'}$entry"; blocked[$round]=true
+                fi
+            elif [[ "${changed[$prior]:-}" == true || "${changed[$round]:-}" == true ||
+                    "${rerun[$prior]:-}" == true || "${rerun[$round]:-}" == true ]]; then
+                entry=$(metrics_report_barrier "$round" comparison_unavailable "$row" "${selections[$round]:-$empty}") || return 1
+                barriers+="${barriers:+$'\n'}$entry"; blocked[$round]=true
+            fi
+        elif [[ "${changed[$round]:-}" == true ]]; then
+            rows[$round]=$(jq -c '.changes_from_previous=null' <<< "$row") || return 1
+        fi
+        prior="$round"; prior_blocked=${blocked[$round]:-false}
+    done <<< "$roster"
+
+    # Publication or external edits can race a read-only report. Preserve its
+    # historical rows, but never present a mixed snapshot as a stopping signal.
+    while IFS= read -r round; do
+        [[ -n "$round" ]] || continue
+        candidate=${selections[$round]:-}
+        if [[ -n "$candidate" ]]; then
+            if ! current=$(round_review_path "$workflow" "$round" '' true identity 2>/dev/null) ||
+                ! jq -e --argjson prior "$candidate" 'del(.record)==($prior|del(.record))' <<< "$current" >/dev/null; then
+                entry=$(metrics_report_barrier "$round" review_changed_during_report "${rows[$round]:-null}" "$candidate") || return 1
+                barriers+="${barriers:+$'\n'}$entry"
+            fi
+        fi
+        [[ $(jq -r '.status // empty' <<< "${observations[$round]:-$empty}") == verified ]] || continue
+        current=$(metrics_report_output_observation "${rows[$round]}" "${candidate:-$empty}") || return 1
+        if [[ "$current" != "${observations[$round]}" ]]; then
+            entry=$(metrics_report_barrier "$round" answer_changed_during_report "${rows[$round]}" "${candidate:-$empty}") || return 1
+            barriers+="${barriers:+$'\n'}$entry"
+        fi
+    done <<< "$roster"
+    # A previously absent or unfinished logical round can publish while the
+    # other rows are being observed. It must not be hidden by the old roster.
+    for file in "$CONFIG_DIR/rounds/$workflow"/round_*.meta.json; do
+        [[ -e "$file" || -L "$file" ]] || continue
+        round=${file##*/round_}; round=${round%.meta.json}
+        [[ "$round" =~ ^[0-9]{1,9}$ ]] || continue
+        while [[ ${#round} -gt 1 && "$round" == 0* ]]; do round=${round#0}; done
+        [[ -z "${selections[$round]:-}" ]] || continue
+        if ! candidate=$(round_review_path "$workflow" "$round" '' true identity 2>/dev/null); then
+            candidate='{}'; status=invalid_run_lineage
+        elif [[ -n "$candidate" ]] && jq -e '.run_id!=null' <<< "$candidate" >/dev/null; then
+            status=review_changed_during_report
+        else
+            continue
+        fi
+        entry=$(metrics_report_barrier "$round" "$status" "${rows[$round]:-null}" "$candidate") || return 1
+        barriers+="${barriers:+$'\n'}$entry"
+    done
+    {
+        printf '%s\n' "$metrics"
+        printf '%s\n' "$barriers" | jq -sc 'unique_by(.round,.reason)' || return 1
+        printf '%s\n' "$refreshed" | jq -Rsc 'split("\n") | map(select(length>0)|tonumber)' || return 1
+        while IFS= read -r round; do
+            [[ -z "$round" || -z "${rows[$round]:-}" ]] || printf '%s\n' "${rows[$round]}"
+        done <<< "$roster"
+    } | jq -sc '
+        .[0] as $base | .[1] as $barriers | .[2] as $refreshed | .[3:] as $rows |
+        $base + {review_evidence:{refreshed_rounds:$refreshed,barriers:$barriers},rounds:(
+            $rows | to_entries | map(.key as $i | .value |
+                .round as $round | ([$barriers[] | select(.round==$round)]) as $affected |
+                if ($affected|length)>0 then .review_evidence={status:"unavailable",reasons:($affected|map(.reason))} else del(.review_evidence) end |
+                if any($barriers[]; .round<=$round and ($i==0 or .round>=$rows[$i-1].round))
+                then .changes_from_previous=null else . end))}'
+}
+
 metrics_read_with_execution() {
-    local workflow="$1" metrics convergence
-    if metrics_exists "$workflow"; then metrics=$(metrics_read "$workflow") || return 1
+    local workflow="$1" metrics convergence cached
+    if metrics_exists "$workflow"; then
+        cached=$(cat "$(metrics_file_path "$workflow")") || return 1
+        metrics=$(metrics_migrate_json "$cached" "$workflow") || return 1
+        metrics=$(printf '%s\n%s\n' "$cached" "$metrics" | jq -sc '
+            .[0] as $cached | .[1] |
+            if ($cached|has("created_at")) then .created_at=$cached.created_at else . end |
+            if ($cached|has("updated_at")) then .updated_at=$cached.updated_at else . end') || return 1
+        metrics_validate_json "$metrics" || return 1
     else metrics=$(metrics_default_json "$workflow") || return 1; fi
     # The validated terminal record owns its trust observations. Refresh them
     # before calculating convergence: an interrupted metrics write must not
@@ -7466,8 +7703,8 @@ metrics_read_with_execution() {
             .trust=((.trust // {}) + {ack_requested:$run.ack_requested,ack:$run.ack,
                 composer_transcript:$run.composer_transcript}) else . end)
     ') || return 1
-    # Recompute without rewriting history or rereading review files so older
-    # faulty comparisons cannot preserve a false stopping signal either.
+    metrics=$(metrics_reconcile_report "$workflow" "$metrics") || return 1
+    # Calculate from the reconciled observation without rewriting its cache.
     convergence=$(calculate_convergence_from_metrics "$metrics") || return 1
     jq -c --argjson convergence "$convergence" '.convergence=$convergence' <<< "$metrics"
 }
@@ -8343,15 +8580,22 @@ calculate_convergence_from_metrics() {
             (.trust.ack_requested==true and .trust.ack.ack_matches_manifest!=true);
         (.[0].rounds | sort_by(.round) | .[-6:]) as $window |
         ($window[-1]|target) as $target |
-        ((.[1] // .[0]).rounds | map(select(.round <= $window[-1].round)) | sort_by(.round)) as $history |
+        (.[1] // .[0]) as $source |
+        (if length>1 then $window[-1].round else
+            ([$window[-1].round, $source.review_evidence.barriers[]?.round] | map(select(.!=null)) | max) end) as $last |
+        ($source.rounds | map(select(.round <= $last)) | sort_by(.round)) as $history |
         ([$history[] | select(target != $target) | .round] | last) as $prior_target |
         ([$history[] | select(($prior_target==null or .round > $prior_target) and
             (failed_ack or .trust.composer_transcript.status=="mismatch"))] | last) as $broken |
-        ($broken.round) as $failed |
+        ([$source.review_evidence.barriers[]? | select(.round<=$last and
+            ($prior_target==null or .round>$prior_target))] | sort_by(.round) | last) as $barrier |
+        ([$broken.round,$barrier.round] | map(select(.!=null)) | max) as $failed |
         {rounds:[$window[] | select(($prior_target==null or .round > $prior_target) and
                                     ($failed==null or .round > $failed)) | {output,changes_from_previous}],
          prior_target_round:$prior_target, unverified_round:$failed,
-         transcript_mismatch:($broken.trust.composer_transcript.status=="mismatch")}
+         transcript_mismatch:($broken.round==$failed and $broken.trust.composer_transcript.status=="mismatch"),
+         failed_ack:($broken.round==$failed and ($broken|failed_ack)),
+         unavailable_review_evidence:($barrier!=null and $barrier.round==$failed)}
     ') || return 1
     local round_count
     round_count=$(printf '%s' "$metrics_json" | jq -er '.rounds | length') || return 1
@@ -8360,7 +8604,8 @@ calculate_convergence_from_metrics() {
         verbose "Insufficient rounds for convergence analysis (need >= 3)"
         jq -c '{
             reason: (if .transcript_mismatch then "composer_transcript_mismatch"
-                     elif .unverified_round!=null then "unverified_document_ack"
+                     elif .failed_ack then "unverified_document_ack"
+                     elif .unavailable_review_evidence then "unavailable_review_evidence"
                      elif .prior_target_round!=null then "specification_changed" else "insufficient_rounds" end),
             detected: false,
             confidence: 0.0,
@@ -11141,8 +11386,22 @@ show_trust_warnings() {
     print_info "Inspect the exact retained run before integrating its review; matched hashes do not establish model understanding"
 }
 
+show_review_evidence_warnings() {
+    local metrics="$1" compact="${2:-false}" count limit=5
+    [[ "$compact" != true ]] || limit=2
+    count=$(jq '[.review_evidence.barriers[]?.round] | unique | length' <<< "$metrics") || return 1
+    [[ "$count" -gt 0 ]] || return 0
+    print_warning "Review metrics need attention in $count round(s); unavailable evidence limits convergence"
+    jq -r --argjson limit "$limit" '
+        (.review_evidence.barriers // []) | group_by(.round) | .[:$limit][] |
+        "  Round \(.[0].round)" + (if .[0].selected_run_id then " (run "+.[0].selected_run_id+")" else "" end) +
+        ": " + (map(.reason)|unique|join(", "))' <<< "$metrics" >&2 || return 1
+    print_info "Inspect the selected run with apr result, restore missing retained evidence, then retry stats or apr backfill --force"
+}
+
 show_execution_summary() {
     local metrics="$1" compact="${2:-false}" summary failures retries busy_ms requests warnings
+    show_review_evidence_warnings "$metrics" "$compact" || return 1
     show_trust_warnings "$metrics" "$compact" || return 1
     summary=$(jq -c '.execution.summary // {}' <<< "$metrics") || return 1
     if ! jq -e '(.runs // 0)>0 or (.queue_requests // 0)>0' <<< "$summary" >/dev/null &&
@@ -11359,6 +11618,7 @@ show_stats_full() {
         *) confidence_msg="Significant changes still occurring." ;;
     esac
     case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
+        unavailable_review_evidence) confidence_msg="Convergence unavailable while selected review evidence or comparisons need repair. Inspect review_evidence in stats --json." ;;
         unverified_document_ack) confidence_msg="Convergence unavailable. Check the document acknowledgement and collect three subsequent eligible reviews." ;;
         composer_transcript_mismatch) confidence_msg="Convergence unavailable after a confirmed Oracle transcript mismatch. Inspect the affected review." ;;
         specification_changed) confidence_msg="The reviewed specification changed. Convergence needs three reviews of the current specification." ;;
@@ -11461,14 +11721,19 @@ export_csv() {
     local csv_output
     csv_output=$(echo "$metrics" | jq -r "$METRICS_TRUST_JQ"'
         (.convergence.confidence // "") as $conv |
+        (.convergence.reason // "") as $convergence_reason |
+        (.convergence.unverified_round // null) as $unverified_round |
+        (.review_evidence.barriers // []) as $barriers |
         def row($round;$run;$queue;$type):
             (if $type=="execution" then $run
              elif $type=="round" then
                 {ack_requested:$round.trust.ack_requested,ack:$round.trust.ack,
                  ack_status:ack_status($round.trust.ack_requested;$round.trust.ack),
                  composer_preview:$round.trust.composer_preview,composer_transcript:$round.trust.composer_transcript}
-             else {} end) as $evidence | [
-            ($run.round // $queue.round // $round.round),
+             else {} end) as $evidence |
+            ($run.round // $queue.round // $round.round) as $number |
+            ([$barriers[] | select(.round==$number)]) as $review_evidence | [
+            $number,
             ($run.finished_at // $queue.finished_at // $queue.queued_at // $round.timestamp),
             $round.output.char_count,$round.output.word_count,$round.output.line_count,
             $round.changes_from_previous.lines_added,$round.changes_from_previous.lines_deleted,
@@ -11484,7 +11749,9 @@ export_csv() {
             $evidence.composer_preview.status,$evidence.composer_preview.reason,$evidence.composer_preview.role,
             $evidence.composer_preview.composer_bytes,$evidence.composer_preview.inline_file_count,$evidence.composer_preview.max_bundle_bytes,
             $evidence.ack_requested,$evidence.ack_status,$evidence.composer_transcript.status,
-            $evidence.composer_transcript.artifact_sha256,$evidence.composer_transcript.observed_composer_sha256];
+            $evidence.composer_transcript.artifact_sha256,$evidence.composer_transcript.observed_composer_sha256,
+            (if ($review_evidence|length)>0 then "unavailable" else null end),
+            ($review_evidence|map(.reason)|unique|join(";")),$convergence_reason,$unverified_round];
         (.execution.runs // []) as $runs |
         (reduce $runs[] as $run ({};.[$run.run_id]=true)) as $known |
         (reduce .rounds[] as $round ({};if $round.run_id!=null then .[$round.run_id]=$round else . end)) as $rounds |
@@ -11493,7 +11760,8 @@ export_csv() {
           "busy_wait_count","busy_wait_total_ms","duration_ms","retry_reasons","queue_entry_id","queue_run_id",
           "queued_at","started_at","finished_at","reused","waiting_code","composer_status","composer_reason","composer_role",
           "composer_bytes","composer_inline_file_count","composer_max_bundle_bytes","ack_requested","ack_status",
-          "composer_transcript_status","composer_transcript_artifact_sha256","composer_transcript_observed_composer_sha256"]|@csv),
+          "composer_transcript_status","composer_transcript_artifact_sha256","composer_transcript_observed_composer_sha256",
+          "review_evidence_status","review_evidence_reasons","convergence_reason","convergence_unverified_round"]|@csv),
         (.rounds[]|select(.run_id==null or $known[.run_id]!=true)|row(.;{};{};"round")|@csv),
         ($runs[]|. as $run|([.queue[]|select(.entry_id==$run.queue_entry_id)][0] // {}) as $queue|
             row(($rounds[.run_id] // {});.;$queue;"execution")|@csv),
@@ -11546,6 +11814,14 @@ export_markdown() {
          end) + "\n"
     ')
 
+    local review_evidence_md
+    review_evidence_md=$(jq -r '
+        if (.review_evidence.barriers // [] | length)==0 then "" else
+        "## Review Evidence\n\nSelected review evidence or comparisons need repair. Historical cached statistics remain available; incomplete evidence limits convergence.\n\n" +
+        ([.review_evidence.barriers[] | "- Round \(.round): \(.reason)" +
+            (if .selected_run_id then " (run "+.selected_run_id+")" else "" end)] | join("\n")) +
+        "\n\nInspect the selected run with apr result and restore missing evidence before rebuilding metrics.\n" end' <<< "$metrics") || return 1
+
     local execution_md
     execution_md=$(jq -r '
         if .execution==null then "" else
@@ -11583,6 +11859,8 @@ Generated: $generated
 | Total Rounds | $round_count |
 | Convergence | ${convergence_pct}% |
 | Average Output Size | $avg_human |
+
+$review_evidence_md
 
 ## Round Details
 
@@ -11942,6 +12220,7 @@ dashboard_render_convergence() {
         status="Approaching Convergence"
     fi
     case "$(jq -r '.convergence.reason // empty' <<< "$metrics")" in
+        unavailable_review_evidence) status="Selected review evidence or comparisons need repair" ;;
         unverified_document_ack) status="Insufficient reviews after an unverified document acknowledgement" ;;
         composer_transcript_mismatch) status="Insufficient reviews after a mismatched Oracle transcript" ;;
         specification_changed) status="Insufficient reviews since the specification changed" ;;
@@ -13380,7 +13659,7 @@ robot_stats() {
     # placing it in an argument subject to the OS per-argument size limit.
     data=$(jq -c '{workflow,round_count:(.rounds|length),
         average_output_size:([.rounds[].output.char_count // 0]|if length>0 then add/length else 0 end),
-        convergence:(.convergence // {}),rounds,execution}' <<< "$metrics") || return "$EXIT_CONFIG_ERROR"
+        convergence:(.convergence // {}),rounds,execution,review_evidence}' <<< "$metrics") || return "$EXIT_CONFIG_ERROR"
 
     robot_json true "ok" "$data"
 }

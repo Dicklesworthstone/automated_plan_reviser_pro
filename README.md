@@ -912,16 +912,44 @@ transcripts retain their artifact and observed prompt digests in JSON and CSV.
 
 Human stats and the dashboard identify confirmed transcript mismatches and
 missing or incorrect acknowledgements by round and exact run ID. A successful
-rerun does not hide its predecessor's trust warnings. When a cached round's
-run ID and round number match a validated terminal record, reporting refreshes
-its ACK and transcript fields before calculating convergence. A stale trust
-observation for that same execution cannot conceal its recorded failed check.
-This does not replace an older generation still selected by the cache after a
-rerun; use `apr backfill --force` to rebuild the selected-round metrics from
-retained review evidence. Reporting leaves the cache and run records unchanged.
-These checks
-compare locally retained prompts and returned acknowledgements; they do not
-establish provider receipt or model understanding.
+rerun does not hide its predecessor's trust warnings. Reporting refreshes a
+cached round's ACK and transcript fields from its validated terminal record
+before calculating convergence. These checks compare locally retained prompts
+and returned acknowledgements; they do not establish provider receipt or model
+understanding.
+
+Stats, the dashboard, and exports also reconcile interrupted metrics updates in
+memory. They follow each round's retained lineage to its latest successful
+generation; a started or failed rerun does not displace that success. A newer
+validated answer replaces a stale cached row, and a successful round missing
+from the cache is reconstructed when its answer can be verified. Adjacent
+comparisons are recalculated from available verified answers, including when
+the cache already contains a new predecessor row but its successor still has
+an older comparison. Newly reconstructed document counts require that
+generation's retained input snapshots; unavailable snapshots yield
+`documents: null`, never another generation's counts.
+
+JSON reports include `review_evidence.refreshed_rounds` and
+`review_evidence.barriers`. A barrier identifies the affected round, selected
+and cached run IDs, and the reason current review evidence or a comparison
+cannot be used. Human reports and Markdown exports show these warnings. Missing,
+altered, conflicting, or unsafe evidence for a newly selected success prevents
+the old cache from recommending convergence. A successful round whose answer
+is unavailable still creates a barrier even if it has no cached row. Whole
+reports include these later barriers; filtered historical exports consider
+barriers through their last selected round, including intervening rounds
+excluded from the export. When too few trustworthy subsequent reviews remain,
+convergence reports `reason: "unavailable_review_evidence"`.
+
+Unchanged archived observations and their timestamps remain usable after old
+answers or input snapshots have been pruned. Existing evidence that contradicts
+the recorded answer is reported as a barrier. When a round has retained
+successful reruns and an adjacent comparison can no longer be verified, the
+report conservatively withholds convergence even if its cached rows appear
+current: old caches do not record which predecessor generation produced that
+comparison. Restore the retained evidence and retry the report, or use
+`apr backfill --force` to deliberately rebuild the persisted cache. Reporting
+itself leaves both the metrics cache and run records unchanged.
 
 Human reports also show failures and contention prominently. Malformed, conflicting,
 symlinked, or incomplete evidence produces warnings and marks execution totals
@@ -934,8 +962,14 @@ CSV preserves its original columns and appends runtime and trust fields. Its
 those columns does not count reused work twice. Execution rows use their own
 acknowledgement and transcript observations even when a later run replaced the
 selected round. Markdown includes both checks in the execution table and
-highlights affected retained runs. Round and time export filters also filter
-execution/request history and recompute execution and trust totals.
+highlights affected retained runs. CSV also appends `review_evidence_status`
+and `review_evidence_reasons` for unavailable evidence affecting the selected
+logical round, including when the row describes a retained older execution.
+Blank evidence fields make no additional verification claim. Its
+`convergence_reason` and `convergence_unverified_round` columns preserve the
+reason for an unavailable stopping signal when a filter excludes the affected
+round. Round and time export filters also filter execution/request history and
+recompute execution and trust totals.
 
 ### Interactive Dashboard
 
