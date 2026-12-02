@@ -556,7 +556,8 @@ EOF
     [[ $(cat "$APR_CLI_COUNT") -eq 2 ]]
     jq -e '.state=="finished" and .execution.attempts_count==2 and .execution.retries_count==1' .apr/rounds/default/round_1.meta.json
     grep -q 'complete deterministic useful review' .apr/rounds/default/round_1.md
-    ! grep -q 'FAILED producer attempt' .apr/rounds/default/round_1.md
+    run grep -q 'FAILED producer attempt' .apr/rounds/default/round_1.md
+    [[ "$status" -eq 1 ]]
     local retained
     retained=(.apr/runs/default/round_1.*/attempt_1.*/output.md)
     [[ ${#retained[@]} -eq 1 && -f "${retained[0]}" ]]
@@ -1319,4 +1320,267 @@ EOF
     ledger_validate < "$REFUSAL_RECORD"
     capture_streams apr_verify_busy_refusal_run "$REFUSAL_RECORD"
     [[ "$CAPTURED_STATUS" -ne 0 && $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
+
+# These cases start the real foreground producer. The provider boundary can
+# subsequently harvest that same conversation, but never starts another review.
+terminal_salvage_fixture() {
+    runtime_cli_fixture harvest_partial
+    export ORACLE_HOME_DIR="$TEST_DIR/salvage-oracle-home"
+    export APR_SALVAGE_CALLS="$TEST_DIR/salvage-harvest-calls"
+    export APR_SALVAGE_NETWORK="$TEST_DIR/salvage-network-calls"
+    export APR_SALVAGE_MODE=auto_failed
+    export APR_SALVAGE_EXPECTED="$TEST_DIR/salvage-complete-answer.md"
+    mkdir -p "$ORACLE_HOME_DIR/sessions"
+    local line
+    for ((line=0;line<100;line++)); do
+        printf 'Recovered architecture recommendation %s from the originally submitted conversation.\n' "$line"
+    done > "$APR_SALVAGE_EXPECTED"
+    mv "$TEST_DIR/oracle-bin/oracle" "$TEST_DIR/oracle-bin/oracle-producer"
+    cat > "$TEST_DIR/oracle-bin/oracle" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" != session ]]; then
+    exec "${0%/*}/oracle-producer" "$@"
+fi
+jq -nc --args '$ARGS.positional' -- "$@" >> "$APR_SALVAGE_CALLS"
+if [[ "$APR_SALVAGE_MODE" == auto_failed ]]; then
+    exec "${0%/*}/oracle-producer" "$@"
+fi
+[[ "$APR_SALVAGE_MODE" != blocked ]] || exit 91
+[[ "$#" -eq 5 && "$1" == session && "$2" == "$APR_SALVAGE_SESSION" &&
+    "$3" == --harvest && "$4" == --write-output ]] || exit 92
+printf 'Session: %s\nState: completed\nCapture identity: matched\n---\n' "$2"
+if [[ "$APR_SALVAGE_MODE" == failed ]]; then
+    printf 'Retained partial from the later failed harvest.\n' > "$5"
+    printf 'The later harvest transport was interrupted.\n' >&2
+    exit 23
+fi
+cp "$APR_SALVAGE_EXPECTED" "$5"
+EOF
+    cat > "$TEST_DIR/oracle-bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$APR_SALVAGE_NETWORK"
+exit 94
+EOF
+    chmod +x "$TEST_DIR/oracle-bin/oracle" "$TEST_DIR/oracle-bin/curl"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 1 ]] || { printf '%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR"; return 1; }
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 1 ]]
+    export APR_SALVAGE_ID APR_SALVAGE_DIRECTORY APR_SALVAGE_REFERENCE APR_SALVAGE_TARGET APR_SALVAGE_SESSION
+    APR_SALVAGE_ID=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    APR_SALVAGE_DIRECTORY="$PWD/.apr/runs/default/$APR_SALVAGE_ID"
+    APR_SALVAGE_REFERENCE="run:default:$APR_SALVAGE_ID"
+    APR_SALVAGE_TARGET="recovery:default:$APR_SALVAGE_ID"
+    APR_SALVAGE_SESSION=$(jq -er .recovery.session_id "$APR_SALVAGE_DIRECTORY/terminal.meta.json")
+    jq -e '.state=="failed" and .outcome.oracle_exit_code==0 and .outcome.exit_code==1 and
+        .execution.attempts_count==1 and .recovery.status=="harvest_failed" and .recovery.oracle_exit_code==19' \
+        "$APR_SALVAGE_DIRECTORY/terminal.meta.json"
+    cp "$APR_SALVAGE_DIRECTORY/terminal.meta.json" "$TEST_DIR/salvage-original-terminal.json"
+    cp "$APR_SALVAGE_DIRECTORY/output.md" "$TEST_DIR/salvage-original-producer.md"
+    cp "$APR_SALVAGE_DIRECTORY/oracle-session-start" "$TEST_DIR/salvage-original-marker"
+    export APR_SALVAGE_MODE=complete
+}
+
+terminal_salvage_original_unchanged() {
+    cmp "$TEST_DIR/salvage-original-terminal.json" "$APR_SALVAGE_DIRECTORY/terminal.meta.json"
+    cmp "$TEST_DIR/salvage-original-producer.md" "$APR_SALVAGE_DIRECTORY/output.md"
+    cmp "$TEST_DIR/salvage-original-marker" "$APR_SALVAGE_DIRECTORY/oracle-session-start"
+    local original_attempt
+    original_attempt=$(jq -er .recovery.attempt_path "$TEST_DIR/salvage-original-terminal.json")
+    [[ $(cat "$original_attempt/harvest.md") == 'Useful separately harvested partial answer.' ]]
+    [[ $(cat "$original_attempt/oracle.stderr.log") == 'Retained harvest failure diagnostics.' ]]
+}
+
+@test "terminal salvage: a failed automatic harvest can later return the same review without changing its original outcome" {
+    terminal_salvage_fixture
+    local public=.apr/rounds/default/round_1.md public_present=false
+    if [[ -f "$public" ]]; then
+        public_present=true
+        cp "$public" "$TEST_DIR/salvage-original-public.md"
+    fi
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]] || { printf '%s\n' "$CAPTURED_STDOUT" "$CAPTURED_STDERR"; return 1; }
+    jq -e --arg target "$APR_SALVAGE_TARGET" --arg original "$APR_SALVAGE_REFERENCE" \
+        --slurpfile before "$TEST_DIR/salvage-original-terminal.json" '
+        .ok and .code=="ok" and .data.status=="completed" and .data.recovered and (.data.reused|not) and
+        .data.result_target==$target and .data.original_result_target==$original and .data.new_producer_attempts==0 and
+        .data.producer_outcome==$before[0].outcome and .data.execution==$before[0].execution
+    ' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$APR_SALVAGE_TARGET" > "$TEST_DIR/salvage-answer.md"
+    cmp "$APR_SALVAGE_EXPECTED" "$TEST_DIR/salvage-answer.md"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --rawfile answer "$APR_SALVAGE_EXPECTED" '.ok and .data.status=="completed" and
+        .data.output_verified and .data.outcome.ok and .data.answer.content==$answer and
+        .data.execution.attempts_count==1 and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e --slurpfile before "$TEST_DIR/salvage-original-terminal.json" '
+        .ok==false and .data.status=="failed" and .data.answer==null and .data.outcome==$before[0].outcome
+    ' <<< "$CAPTURED_STDOUT"
+    terminal_salvage_original_unchanged
+    cmp "$TEST_DIR/salvage-original-terminal.json" .apr/rounds/default/round_1.meta.json
+    if [[ "$public_present" == true ]]; then cmp "$TEST_DIR/salvage-original-public.md" "$public"
+    else [[ ! -e "$public" ]]; fi
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 && ! -e "$APR_SALVAGE_NETWORK" ]]
+    jq -se --arg session "$APR_SALVAGE_SESSION" 'all(.[];length==5 and .[0]=="session" and .[1]==$session and .[2]=="--harvest")' "$APR_SALVAGE_CALLS"
+}
+
+@test "terminal salvage: the explicit recovered result and repeated recovery remain usable offline" {
+    terminal_salvage_fixture
+    bash "$APR_SCRIPT" recover "$APR_SALVAGE_REFERENCE" --json > "$TEST_DIR/salvage-first.json"
+    jq -e --arg target "$APR_SALVAGE_TARGET" '.result_target==$target and .recovered and (.reused|not)' "$TEST_DIR/salvage-first.json"
+    cp "$APR_SALVAGE_DIRECTORY/recovery.json" "$TEST_DIR/salvage-first-receipt.json"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions.pruned"
+    export APR_SALVAGE_MODE=blocked APR_CHECK_UPDATES=1
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg target "$APR_SALVAGE_TARGET" '.ok and .data.reused and .data.recovered and
+        .data.result_target==$target and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$APR_SALVAGE_TARGET" --wait > "$TEST_DIR/salvage-offline-answer.md"
+    cmp "$APR_SALVAGE_EXPECTED" "$TEST_DIR/salvage-offline-answer.md"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --rawfile answer "$APR_SALVAGE_EXPECTED" '.ok and .data.answer.content==$answer' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/salvage-first-receipt.json" "$APR_SALVAGE_DIRECTORY/recovery.json"
+    terminal_salvage_original_unchanged
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 && ! -e "$APR_SALVAGE_NETWORK" ]]
+}
+
+@test "terminal salvage: a historical failed generation is recovered without replacing a newer round" {
+    terminal_salvage_fixture
+    export APR_CLI_MODE=success
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_CLI_COUNT") -eq 2 ]]
+    local newer_id newer_output
+    newer_id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    newer_output=$(jq -er .outcome.output_path .apr/rounds/default/round_1.meta.json)
+    [[ "$newer_id" != "$APR_SALVAGE_ID" ]]
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/salvage-newer-terminal.json"
+    cp "$newer_output" "$TEST_DIR/salvage-newer-answer.md"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg target "$APR_SALVAGE_TARGET" '.ok and .data.result_target==$target and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$APR_SALVAGE_TARGET" > "$TEST_DIR/salvage-historical-answer.md"
+    cmp "$APR_SALVAGE_EXPECTED" "$TEST_DIR/salvage-historical-answer.md"
+    bash "$APR_SCRIPT" result "run:default:$newer_id" > "$TEST_DIR/salvage-newer-collected.md"
+    cmp "$TEST_DIR/salvage-newer-answer.md" "$TEST_DIR/salvage-newer-collected.md"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 1 ]]
+    jq -e '.data.current==false and .data.status=="failed" and .data.answer==null' <<< "$CAPTURED_STDOUT"
+    cmp "$TEST_DIR/salvage-newer-terminal.json" .apr/rounds/default/round_1.meta.json
+    cmp "$TEST_DIR/salvage-newer-answer.md" "$newer_output"
+    terminal_salvage_original_unchanged
+    [[ $(cat "$APR_CLI_COUNT") -eq 2 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 ]]
+}
+
+@test "terminal salvage: missing changed or symlinked retained evidence never releases an answer" {
+    terminal_salvage_fixture
+    bash "$APR_SCRIPT" recover "$APR_SALVAGE_REFERENCE" --json > "$TEST_DIR/salvage-first.json"
+    local receipt="$APR_SALVAGE_DIRECTORY/recovery.json" answer session prior path retained index=0
+    answer=$(jq -er .output_file "$receipt")
+    session="$(jq -er .attempt_path "$receipt")/session.before.json"
+    prior=$(jq -er .prior_recovery_evidence.path "$receipt")
+    for path in "$receipt" "$APR_SALVAGE_DIRECTORY/inputs/readme/README.md" "$answer" "$session" "$prior"; do
+        index=$((index+1)); retained="$TEST_DIR/salvage-evidence-$index"
+        mv "$path" "$retained"
+        capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e '.ok==false and .code=="config_error" and .data.answer==null' <<< "$CAPTURED_STDOUT"
+        ln -s "$retained" "$path"
+        capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e '.ok==false and .data.answer==null' <<< "$CAPTURED_STDOUT"
+        mv "$path" "$retained.symlink"
+        cp "$retained" "$path"
+        chmod u+w "$path"
+        printf '\nChanged retained evidence after recovery.\n' >> "$path"
+        capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e '.ok==false and .data.answer==null' <<< "$CAPTURED_STDOUT"
+        capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 ]]
+        mv "$path" "$retained.changed"
+        mv "$retained" "$path"
+        capture_streams bash "$APR_SCRIPT" robot result "$APR_SALVAGE_TARGET" --compact
+        [[ "$CAPTURED_STATUS" -eq 0 ]]
+        jq -e --rawfile expected "$APR_SALVAGE_EXPECTED" '.ok and .data.answer.content==$expected' <<< "$CAPTURED_STDOUT"
+    done
+    terminal_salvage_original_unchanged
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 ]]
+}
+
+@test "terminal salvage: wrong routing contradictory guards and replaced sessions fail before harvesting" {
+    terminal_salvage_fixture
+    local terminal="$APR_SALVAGE_DIRECTORY/terminal.meta.json"
+    local metadata="$ORACLE_HOME_DIR/sessions/$APR_SALVAGE_SESSION/meta.json" prior
+    cp "$metadata" "$TEST_DIR/salvage-original-session.json"
+    capture_streams env ORACLE_REMOTE_HOST=unrelated-host:9222 bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 1 ]]
+    jq '.browser.runtime.conversationId="unrelated-conversation"' "$TEST_DIR/salvage-original-session.json" > "$metadata"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 1 ]]
+    cp "$TEST_DIR/salvage-original-session.json" "$metadata"
+    mkdir -p "$ORACLE_HOME_DIR/sessions/salvage-ambiguous"
+    jq '.id="salvage-ambiguous"' "$metadata" > "$ORACLE_HOME_DIR/sessions/salvage-ambiguous/meta.json"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 1 ]]
+    mv "$ORACLE_HOME_DIR/sessions/salvage-ambiguous" "$ORACLE_HOME_DIR/ambiguous-session-retained"
+    jq --arg created "$(jq -r .createdAt "$metadata")" '
+        .retry_guard={status:"running",session_id:"unrelated-held-session",created_at:$created,observed_at:$created}
+    ' "$TEST_DIR/salvage-original-terminal.json" > "$TEST_DIR/salvage-contradictory-guard.json"
+    ledger_validate < "$TEST_DIR/salvage-contradictory-guard.json"
+    chmod u+w "$terminal"
+    cp "$TEST_DIR/salvage-contradictory-guard.json" "$terminal"
+    cp "$TEST_DIR/salvage-contradictory-guard.json" .apr/rounds/default/round_1.meta.json
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 1 ]]
+    cp "$TEST_DIR/salvage-original-terminal.json" "$terminal"
+    cp "$TEST_DIR/salvage-original-terminal.json" .apr/rounds/default/round_1.meta.json
+    prior="$(jq -er .recovery.attempt_path "$terminal")/session.before.json"
+    mv "$prior" "$TEST_DIR/salvage-original-pin.json"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 1 ]]
+    mv "$TEST_DIR/salvage-original-pin.json" "$prior"
+    [[ ! -e "$APR_SALVAGE_DIRECTORY/recovery.json" && ! -e "$APR_SALVAGE_NETWORK" ]]
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 ]]
+    terminal_salvage_original_unchanged
+    cmp "$TEST_DIR/salvage-original-terminal.json" .apr/rounds/default/round_1.meta.json
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 ]]
+}
+
+@test "terminal salvage: an interrupted explicit harvest retains diagnostics and can retry only that conversation" {
+    terminal_salvage_fixture
+    export APR_SALVAGE_MODE=failed
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -ne 0 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 2 ]]
+    jq -e '.ok==false and .data.answer==null' <<< "$CAPTURED_STDOUT"
+    [[ ! -e "$APR_SALVAGE_DIRECTORY/recovery.json" ]]
+    local attempts=("$APR_SALVAGE_DIRECTORY"/recovery.*) failed_attempt partial_hash stderr_hash
+    [[ ${#attempts[@]} -eq 1 && -d "${attempts[0]}" ]]
+    failed_attempt="${attempts[0]}"
+    [[ $(cat "$failed_attempt/harvest.md") == 'Retained partial from the later failed harvest.' ]]
+    [[ $(cat "$failed_attempt/oracle.stderr.log") == 'The later harvest transport was interrupted.' ]]
+    partial_hash=$(document_sha256_stdin < "$failed_attempt/harvest.md")
+    stderr_hash=$(document_sha256_stdin < "$failed_attempt/oracle.stderr.log")
+    terminal_salvage_original_unchanged
+    export APR_SALVAGE_MODE=complete
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 3 ]]
+    jq -e --arg failed "$failed_attempt" --arg target "$APR_SALVAGE_TARGET" '
+        .ok and .data.result_target==$target and (.data.reused|not) and
+        .data.output_file!=($failed+"/output.md") and .data.new_producer_attempts==0
+    ' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$APR_SALVAGE_TARGET" > "$TEST_DIR/salvage-retried-answer.md"
+    cmp "$APR_SALVAGE_EXPECTED" "$TEST_DIR/salvage-retried-answer.md"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_SALVAGE_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.reused and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    [[ $(document_sha256_stdin < "$failed_attempt/harvest.md") == "$partial_hash" ]]
+    [[ $(document_sha256_stdin < "$failed_attempt/oracle.stderr.log") == "$stderr_hash" ]]
+    terminal_salvage_original_unchanged
+    [[ $(cat "$APR_CLI_COUNT") -eq 1 && $(wc -l < "$APR_SALVAGE_CALLS") -eq 3 ]]
 }

@@ -1472,3 +1472,27 @@ queue_retry_test_hold() {
     cmp .apr/queue/default.events.jsonl "$TEST_DIR/retry-before.jsonl"
     [[ $(cat "${APR_TEST_REFUSED_RECORD%/*}/output.md") == 'A late partial answer from the original review.' ]]
 }
+
+@test "queue retry: refused recovery inspection cannot invalidate a verified busy refusal" {
+    queue_retry_test_hold
+    local id="$APR_TEST_RETRY_ID" target="$APR_TEST_RETRY_TARGET" old="$APR_TEST_REFUSED_RUN"
+    cp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before-recovery.json"
+
+    capture_streams bash "$APR_SCRIPT" robot recover "run:default:$old" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && $(cat "$APR_QUEUE_COUNT") -eq 1 ]]
+    jq -e '.ok==false and .code=="validation_failed" and .data.kind=="recovery_unavailable"' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before-recovery.json"
+
+    capture_streams bash "$APR_SCRIPT" robot queue retry "$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") -eq 1 ]]
+    jq -e --arg target "$target" '.ok and .data.status=="queued" and .data.result_target==$target' <<< "$CAPTURED_STDOUT"
+    export APR_QUEUE_MODE=success
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$APR_QUEUE_COUNT") -eq 2 ]]
+    jq -e --arg id "$id" --arg old "$old" '.ok and .data.counts.done==1 and
+        (.data.entries[0]|.entry_id==$id and .run_id!=$old)' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot result "$target" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg target "$target" '.ok and .data.result_target==$target and .data.output_verified and .data.answer.bytes>0' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before-recovery.json"
+}

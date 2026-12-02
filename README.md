@@ -1924,6 +1924,46 @@ client-disconnect failure; an unobserved exit remains `null`. The harvest's
 successful exit is recorded separately under `recovery`.
 These checks establish local input/session/output identity, not review quality.
 
+#### Recovering an answer after a terminal failure
+
+A review can be retained as failed after its first automatic harvest fails or
+returns incomplete output. Once the original conversation can be harvested,
+use the same installed command:
+
+```bash
+apr recover run:default:round_5.ABC123
+apr robot recover run:default:round_5.ABC123 --compact
+
+# Use the result_target returned by recovery:
+apr result recovery:default:round_5.ABC123 > recovered-review.md
+apr robot result recovery:default:round_5.ABC123 --compact
+
+```
+
+For a failed terminal run, recovery saves an independent answer and publishes
+a separate `recovery:<workflow>:<run-id>` receipt. The original producer's
+failure, its execution counters, public round output, and any failed queue entry
+keep their recorded state. The recovered result reports `new_producer_attempts: 0`
+and retains the original `producer_outcome` alongside the successful recovery.
+`run-status` and the original run's result expose `recovered_result_target`
+when that receipt verifies; collecting the original run still returns its
+recorded failure.
+
+Recovery requires intact saved inputs, the run's terminal record and creation
+evidence, the round lock, and a worker that is no longer active. It checks the
+original Oracle route and exact session/conversation, including the identity
+retained by a previous automatic recovery attempt. A later rerun does not
+prevent harvesting the older failed generation, and its newer answer and
+ledger stay intact.
+
+Repeated recovery and collection verify the receipt, retained input bundle,
+session evidence, harvest confirmation, and answer digest locally. They can
+reuse an existing successful recovery without contacting Oracle, even after
+the original session metadata is gone. Changed or redirected evidence is
+rejected. A failed harvest keeps its diagnostics and permits a later explicit
+attempt against the same verified conversation. No new model review is
+submitted.
+
 ### Persistent Queue and Local Lint
 
 ```bash
