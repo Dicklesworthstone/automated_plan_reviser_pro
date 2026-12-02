@@ -120,15 +120,227 @@ resume_completed_fixture() {
 @test "integration provenance: prompt exports preserve input files through aliases and hardlinks" {
     resume_completed_fixture
     cp SPECIFICATION.md "$TEST_DIR/expected-spec"
+    cp README.md "$TEST_DIR/expected-readme"
     ln SPECIFICATION.md spec-hardlink
+    ln README.md readme-hardlink
     ln -s .apr/rounds/default/round_1.md review-symlink
-    local path
-    for path in ./SPECIFICATION.md spec-hardlink review-symlink .apr/rounds/default/round_1.md; do
-        capture_streams bash "$APR_SCRIPT" integrate 1 --output "$path"
-        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    local path target reference
+    reference="run:default:$(jq -r .run_id "$TEST_DIR/original-ledger")"
+    for target in 1 "$reference"; do
+        for path in ./SPECIFICATION.md spec-hardlink ./README.md readme-hardlink review-symlink .apr/rounds/default/round_1.md; do
+            capture_streams bash "$APR_SCRIPT" integrate "$target" --output "$path"
+            [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+        done
     done
     cmp SPECIFICATION.md "$TEST_DIR/expected-spec"
+    cmp README.md "$TEST_DIR/expected-readme"
     cmp .apr/rounds/default/round_1.md "$TEST_DIR/original-answer"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+}
+
+@test "integration target: historical receipts retain the original review after a forced successor" {
+    resume_forced_reader_fixture
+    local original reference
+    original=$(jq -r .run_id ".apr/runs/default/$RESUME_READER_ID/prior.meta.json")
+    reference="run:default:$original"
+    # Receipt integration needs the recorded inputs, not today's configuration.
+    mv .apr/workflows/default.yaml "$TEST_DIR/reviewed-workflow.yaml"
+    capture_streams env APR_CHECK_UPDATES=1 bash "$APR_SCRIPT" integrate "$reference" --quiet
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *Original-generation* &&
+       "$CAPTURED_STDOUT" != *Revised-generation* ]]
+    local human="$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot integrate "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg target "$reference" --arg id "$original" --arg prompt "$human" '
+        .ok and .data.result_target==$target and .data.workflow=="default" and .data.round==1 and
+        .data.provenance.run_id==$id and .data.provenance.spec_status=="matched" and
+        .data.provenance.reviewer_model=="5.2 Thinking" and .data.spec_path=="SPECIFICATION.md" and
+        .data.prompt==$prompt' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" integrate "$reference" --output "$TEST_DIR/integration-prompt.md"
+    [[ "$CAPTURED_STATUS" -eq 0 && $(cat "$TEST_DIR/integration-prompt.md") == "$human" ]]
+    # The numeric selector deliberately continues to choose the newest success.
+    capture_streams bash "$APR_SCRIPT" robot integrate 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$RESUME_READER_ID" '.ok and .data.result_target==null and .data.provenance.run_id==$id and
+        (.data.prompt|contains("Revised-generation")) and (.data.prompt|contains("Original-generation")|not)' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/reader-provider-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "integration target: a queue reuse receipt stays bound to its paid run after a force" {
+    resume_completed_fixture
+    local reference original
+    original=$(jq -r .run_id "$TEST_DIR/original-ledger")
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    reference=$(jq -er .data.result_target <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    capture_streams bash "$APR_SCRIPT" robot result "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$original" '.ok and .data.reused and .data.run_id==$id and .data.run_queue_entry_id==null' <<< "$CAPTURED_STDOUT"
+    export APR_RESUME_BLOCK=0 APR_RESUME_REVIEW_TEXT='A newer paid review which this queue receipt must not integrate.'
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    export APR_RESUME_BLOCK=1
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/integration-target-calls"
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/integration-target-queue"
+    capture_streams bash "$APR_SCRIPT" robot integrate "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg id "$original" --arg target "$reference" '.ok and .data.result_target==$target and
+        .data.provenance.run_id==$id and (.data.prompt|contains("meaningful architecture")) and
+        (.data.prompt|contains("newer paid review")|not)' <<< "$CAPTURED_STDOUT"
+    local expected
+    expected=$(jq -r .data.prompt <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" integrate "$reference" --quiet
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == "$expected" ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/integration-target-calls"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/integration-target-queue"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "integration target: explicit workflow identity overrides ambient workflow selection" {
+    setup_test_workflow alternate
+    mv README.md alternate-readme.md
+    sed 's/README.md/alternate-readme.md/g' .apr/workflows/alternate.yaml > "$TEST_DIR/alternate-readme-workflow.yaml"
+    cp "$TEST_DIR/alternate-readme-workflow.yaml" .apr/workflows/alternate.yaml
+    capture_streams bash "$APR_SCRIPT" run 1 -w alternate --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    local id reference
+    id=$(jq -r .run_id .apr/rounds/alternate/round_1.meta.json)
+    reference="run:alternate:$id"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/alternate-calls"
+    export APR_RESUME_BLOCK=1
+    mv .apr/workflows/alternate.yaml "$TEST_DIR/alternate-workflow.yaml"
+    capture_streams bash "$APR_SCRIPT" robot integrate "$reference" -w default --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg target "$reference" --arg id "$id" '.ok and .data.workflow=="alternate" and
+        .data.round==1 and .data.result_target==$target and .data.provenance.run_id==$id' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" integrate "$reference" -w default
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDERR" == *"for workflow 'alternate'"* &&
+       "$CAPTURED_STDOUT" == *'alternate-readme.md file'* && "$CAPTURED_STDOUT" == *'meaningful architecture'* ]]
+    cp alternate-readme.md "$TEST_DIR/reviewed-readme"
+    ln alternate-readme.md alternate-readme-hardlink
+    local path
+    for path in ./alternate-readme.md alternate-readme-hardlink; do
+        capture_streams bash "$APR_SCRIPT" integrate "$reference" -w default --output "$path"
+        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    done
+    cmp alternate-readme.md "$TEST_DIR/reviewed-readme"
+    capture_streams bash "$APR_SCRIPT" robot integrate "run:default:$id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.prompt==null and .data.workflow=="default"' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/alternate-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "integration target: pending runs and queued requests return busy without starting work" {
+    ledger_write_start default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    local run_target="run:default:$APR_LEDGER_RUN_ID" queue_target reference
+    cp "$APR_LEDGER_FILE" "$TEST_DIR/pending-integration-ledger"
+    capture_streams bash "$APR_SCRIPT" robot queue add 2 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    queue_target=$(jq -er .data.result_target <<< "$CAPTURED_STDOUT")
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/pending-integration-queue"
+    export APR_RESUME_BLOCK=1
+    for reference in "$run_target" "$queue_target"; do
+        capture_streams bash "$APR_SCRIPT" robot integrate "$reference" --compact
+        [[ "$CAPTURED_STATUS" -eq 12 ]]
+        jq -e --arg target "$reference" '.ok==false and .code=="busy" and .data.kind=="review_pending" and
+            .data.result_target==$target and .data.prompt==null' <<< "$CAPTURED_STDOUT"
+        capture_streams env APR_CHECK_UPDATES=1 bash "$APR_SCRIPT" integrate "$reference" --quiet
+        [[ "$CAPTURED_STATUS" -eq 12 && -z "$CAPTURED_STDOUT" ]]
+    done
+    cmp "$APR_LEDGER_FILE" "$TEST_DIR/pending-integration-ledger"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/pending-integration-queue"
+    [[ ! -e "$APR_RESUME_CALLS" && ! -e "$APR_RESUME_REVIEWS" && ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "integration target: failed runs and canceled requests never fall back to an earlier success" {
+    resume_completed_fixture
+    export APR_RESUME_BLOCK=0 APR_RESUME_EXIT=19 APR_RESUME_REVIEW_TEXT='The unsuccessful successor output.'
+    capture_streams bash "$APR_SCRIPT" run 1 --force --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    local failed_target queue_target reference
+    failed_target="run:default:$(jq -r .run_id .apr/rounds/default/round_1.meta.json)"
+    cp "$APR_RESUME_CALLS" "$TEST_DIR/failed-integration-calls"
+    export APR_RESUME_BLOCK=1
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    queue_target=$(jq -er .data.result_target <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" robot queue cancel "${queue_target##*:}" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    for reference in "$failed_target" "$queue_target"; do
+        capture_streams bash "$APR_SCRIPT" robot integrate "$reference" --compact
+        [[ "$CAPTURED_STATUS" -eq 4 ]]
+        jq -e --arg target "$reference" '.ok==false and .code=="config_error" and
+            .data.result_target==$target and .data.prompt==null' <<< "$CAPTURED_STDOUT"
+        capture_streams bash "$APR_SCRIPT" integrate "$reference" --quiet
+        [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" ]]
+    done
+    capture_streams bash "$APR_SCRIPT" integrate 1 --quiet
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT" == *'meaningful architecture'* &&
+       "$CAPTURED_STDOUT" != *'unsuccessful successor'* ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/failed-integration-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "integration target: altered answers and recorded prompt mismatches refuse prompt generation" {
+    resume_completed_fixture
+    local id reference canonical=.apr/rounds/default/round_1.meta.json private
+    id=$(jq -r .run_id "$canonical"); reference="run:default:$id"
+    private=".apr/runs/default/$id/terminal.meta.json"
+    printf 'Unverified answer edit\n' >> .apr/rounds/default/round_1.md
+    capture_streams bash "$APR_SCRIPT" robot integrate "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq -e '.ok==false and .code=="config_error" and .data.prompt==null' <<< "$CAPTURED_STDOUT"
+    cp "$TEST_DIR/original-answer" .apr/rounds/default/round_1.md
+
+    # A structurally valid retained mismatch must not be confused with corrupt
+    # evidence. Result collection permits inspection; integration refuses it.
+    jq '(.inputs.files|map(select(.included))|length) as $count |
+        .trust.composer_preview={status:"matched",reason:null,role:null,composer_sha256:("a"*64),
+            composer_bytes:1,inline_file_count:$count,max_bundle_bytes:120000} |
+        .trust.composer_transcript={status:"mismatch",artifact_sha256:("b"*64),observed_composer_sha256:("c"*64)}
+    ' "$canonical" > "$TEST_DIR/integration-mismatch-ledger"
+    ledger_validate < "$TEST_DIR/integration-mismatch-ledger"
+    chmod u+w "$canonical" "$private"
+    cp "$TEST_DIR/integration-mismatch-ledger" "$canonical"
+    [[ "$canonical" -ef "$private" ]] || cp "$TEST_DIR/integration-mismatch-ledger" "$private"
+    capture_streams bash "$APR_SCRIPT" robot result "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.status=="completed" and .data.composer_transcript.status=="mismatch"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot integrate "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDERR" == *'different prompt'* ]]
+    jq -e '.ok==false and .data.kind=="review_evidence" and .data.prompt==null' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" integrate "$reference" --quiet
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" && "$CAPTURED_STDERR" == *'different prompt'* ]]
+    cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
+    [[ ! -e "$APR_RESUME_NETWORK" ]]
+}
+
+@test "integration target: the selected record must retain the digest verified by the result snapshot" {
+    resume_completed_fixture
+    local id reference private digest bytes
+    id=$(jq -r .run_id "$TEST_DIR/original-ledger"); reference="run:default:$id"
+    private=".apr/runs/default/$id/terminal.meta.json"
+    capture_streams bash "$APR_SCRIPT" robot result "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq .data <<< "$CAPTURED_STDOUT" > "$TEST_DIR/integration-observed-result"
+    printf 'Replacement bytes written after the result snapshot.\n' > .apr/rounds/default/round_1.md
+    digest=$(document_sha256_stdin < .apr/rounds/default/round_1.md)
+    bytes=$(wc -c < .apr/rounds/default/round_1.md)
+    jq --arg digest "$digest" --argjson bytes "$bytes" '.output_observation={sha256:$digest,bytes:$bytes}' \
+        "$private" > "$TEST_DIR/replaced-integration-ledger"
+    ledger_validate < "$TEST_DIR/replaced-integration-ledger"
+    chmod u+w "$private"
+    cp "$TEST_DIR/replaced-integration-ledger" "$private"
+    # Replay the genuine earlier result snapshot across the selection boundary.
+    apr_run_status_data() { cat "$TEST_DIR/integration-observed-result"; }
+    capture_streams integration_exact_selection "$reference"
+    [[ "$CAPTURED_STATUS" -eq 4 && -z "$CAPTURED_STDOUT" &&
+       "$CAPTURED_STDERR" == *'changed while selecting'* ]]
     cmp "$APR_RESUME_CALLS" "$TEST_DIR/original-calls"
 }
 

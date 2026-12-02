@@ -3162,6 +3162,21 @@ round_review_error() {
     return "$EXIT_CONFIG_ERROR"
 }
 
+# Share the recorded-review provenance and trust policy between numeric rounds
+# and exact run/queue receipts. Callers verify the record and answer first.
+integration_review_selection() {
+    local content="$1"
+    if jq -e '.trust.composer_transcript.status=="mismatch"' <<< "$content" >/dev/null; then
+        round_review_error "$(jq -r .workflow <<< "$content")" "$(jq -r .round <<< "$content")" \
+            "Oracle recorded a different prompt for this review. Inspect its answer with apr result."
+        return $?
+    fi
+    jq -ce '(.inputs.files[]|select(.role=="spec" and .included)) as $spec |
+        {workflow,round,path:.outcome.output_path,review_sha256:.output_observation.sha256,run_id,
+         spec_path:$spec.path,spec_sha256:($spec.redaction.original_sha256 // $spec.trim.original_sha256 // $spec.sha256),
+         readme_path:(.inputs.files[]|select(.role=="readme" and .included)|.path),model:.invocation.model}' <<< "$content"
+}
+
 round_review_path() {
     local workflow="$1" round="$2" output_dir="${3:-}" optional="${4:-false}"
     local view="${5:-path}"
@@ -3214,14 +3229,7 @@ round_review_path() {
             if [[ "$view" == record ]]; then
                 jq -nc --arg path "$output" --arg record "$record" --arg id "$run_id" '{path:$path,record:$record,run_id:$id}'
             elif [[ "$view" == integration ]]; then
-                if jq -e '.trust.composer_transcript.status=="mismatch"' <<< "$content" >/dev/null; then
-                    round_review_error "$workflow" "$round" "Oracle recorded a different prompt for this review. Inspect its answer with apr show."
-                    return $?
-                fi
-                jq -ce '(.inputs.files[]|select(.role=="spec" and .included)) as $spec |
-                    {path:.outcome.output_path,review_sha256:.output_observation.sha256,run_id,
-                     spec_path:$spec.path,spec_sha256:($spec.redaction.original_sha256 // $spec.trim.original_sha256 // $spec.sha256),
-                     readme_path:(.inputs.files[]|select(.role=="readme" and .included)|.path),model:.invocation.model}' <<< "$content"
+                integration_review_selection "$content" || return $?
             else printf '%s' "$output"; fi
             return 0
         fi
@@ -10192,16 +10200,84 @@ diff_rounds() {
 # Integrate - Generate Claude Code integration prompt
 # -----------------------------------------------------------------------------
 
+integration_target_valid() {
+    is_non_negative_int "${1:-}" ||
+        [[ "${1:-}" =~ ^run:[A-Za-z0-9_][A-Za-z0-9._-]*:round_(0|[1-9][0-9]{0,8})\.[A-Za-z0-9]+$ ]] ||
+        [[ "${1:-}" =~ ^queue:[A-Za-z0-9_][A-Za-z0-9._-]*:[A-Za-z0-9_.-]+$ ]]
+}
+
+# A receipt pins one paid answer even if the round is rerun or a queued request
+# reuses an earlier execution. Never substitute the current round's generation.
+integration_exact_selection() {
+    local reference="$1" observed record content result=0
+    # Keep the verified observation small even for large answers or retry logs.
+    local observation_fields='{workflow,round,run_id,status,terminal,record_path,composer_transcript,outcome,output_verified,
+        answer:(.answer|if .==null then null else {sha256,bytes} end)}'
+    if ! command -v jq >/dev/null 2>&1; then
+        print_error "Exact review integration requires jq"
+        return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    case "$reference" in
+        run:*) observed=$(apr_run_status_data "$reference" true | jq -c "$observation_fields") || result=$? ;;
+        queue:*) observed=$(apr_queue_result_data "$reference" | jq -c "$observation_fields") || result=$? ;;
+        *) return "$EXIT_USAGE_ERROR" ;;
+    esac
+    if [[ "$result" -ne 0 ]]; then
+        print_error "Cannot integrate $reference: retained review evidence is unavailable or changed"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    if ! jq -e '.terminal==true' <<< "$observed" >/dev/null; then
+        print_info "Review $reference is not ready; use apr result $reference --wait to collect it"
+        apr_emit_error_code_tag busy
+        return "$EXIT_BUSY_ERROR"
+    fi
+    if ! jq -e '.status=="completed" and .output_verified==true and .outcome.ok==true' <<< "$observed" >/dev/null; then
+        print_error "Cannot integrate $reference: the requested review did not complete successfully"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    record=$(jq -er .record_path <<< "$observed") || return "$EXIT_CONFIG_ERROR"
+    if ! metrics_execution_path_safe "$record" || [[ ! -f "$record" || ! -r "$record" ]] ||
+        ! content=$(cat "$record") || ! ledger_validate <<< "$content" ||
+        ! jq -e --argjson observed "$observed" '
+            .state=="finished" and .inputs.status=="complete" and
+            .workflow==$observed.workflow and .round==$observed.round and .run_id==$observed.run_id and
+            (.outcome|{ok,code,exit_code,oracle_exit_code,output_path})==$observed.outcome and
+            (.trust.composer_transcript // null)==$observed.composer_transcript and
+            .output_observation.sha256==$observed.answer.sha256 and .output_observation.bytes==$observed.answer.bytes
+        ' <<< "$content" >/dev/null; then
+        print_error "The retained run changed while selecting its integration prompt"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    integration_review_selection "$content"
+}
+
 # Shared by both integration entry points. The selector returns the output
 # and its own generation's inputs together, including after a failed rerun.
 prepare_integration() {
-    local workflow="$1" round_num="$2" config="$CONFIG_DIR/workflows/$1.yaml"
-    local rounds_dir selection run_id model reviewer readme=README.md expected actual digest sealed review warning=''
+    local workflow="$1" round_num="$2" config result=0
+    local rounds_dir selection run_id model reviewer expected actual digest sealed review warning=''
+    readme_path=README.md
+    integration_workflow="$workflow"
+    integration_round="$round_num"
     integration_problem=workflow_config
     apr_validate_redaction_policy || return $?
-    rounds_dir=$(workflow_output_dir "$workflow") || return "$EXIT_CONFIG_ERROR"
-    integration_problem=review_evidence
-    selection=$(round_review_path "$workflow" "$round_num" "$rounds_dir" false integration) || return "$EXIT_CONFIG_ERROR"
+    if [[ "$round_num" == run:* || "$round_num" == queue:* ]]; then
+        workflow="${round_num#*:}"; workflow="${workflow%%:*}"
+        integration_workflow="$workflow"
+        integration_problem=review_evidence
+        selection=$(integration_exact_selection "$round_num") || result=$?
+        if [[ "$result" -ne 0 ]]; then
+            [[ "$result" -ne "$EXIT_BUSY_ERROR" ]] || integration_problem=review_pending
+            return "$result"
+        fi
+        round_num=$(jq -er .round <<< "$selection") || return "$EXIT_CONFIG_ERROR"
+        integration_round="$round_num"
+    else
+        rounds_dir=$(workflow_output_dir "$workflow") || return "$EXIT_CONFIG_ERROR"
+        integration_problem=review_evidence
+        selection=$(round_review_path "$workflow" "$round_num" "$rounds_dir" false integration) || return "$EXIT_CONFIG_ERROR"
+    fi
+    config="$CONFIG_DIR/workflows/$workflow.yaml"
     round_file=$(jq -r '.path+"."' <<< "$selection"); round_file=${round_file%.}
     run_id=$(jq -r '.run_id // empty' <<< "$selection")
     if [[ -z "$run_id" && ! -f "$config" ]]; then
@@ -10229,7 +10305,7 @@ prepare_integration() {
             fi
         fi
         spec_path=$(jq -r '.spec_path+"."' <<< "$selection"); spec_path=${spec_path%.}
-        readme=$(jq -r '.readme_path+"."' <<< "$selection"); readme=${readme%.}
+        readme_path=$(jq -r '.readme_path+"."' <<< "$selection"); readme_path=${readme_path%.}
         model=$(jq -r '.model // empty' <<< "$selection")
         if [[ "${APR_REDACT:-0}" == 1 ]]; then
             model=$(printf '%s' "$model" | apr_redact_text) || return "$EXIT_CONFIG_ERROR"
@@ -10243,7 +10319,7 @@ prepare_integration() {
     fi
     if [[ "${APR_REDACT:-0}" == 1 ]]; then
         document_manifest_path_valid "$spec_path" || return $?
-        document_manifest_path_valid "$readme" || return $?
+        document_manifest_path_valid "$readme_path" || return $?
     fi
     if [[ -z "$spec_path" || ( ! -f "$spec_path" && ( -n "$run_id" || "$ROBOT_MODE" != true ) ) ]]; then
         integration_problem=spec_unavailable
@@ -10267,7 +10343,7 @@ prepare_integration() {
     # after verifying every original byte against the ledger observation.
     review=$(printf '%s' "$sealed")
     round_chars=${#review}
-    prompt="First read ALL of the AGENTS.md file and $readme file super carefully
+    prompt="First read ALL of the AGENTS.md file and $readme_path file super carefully
 and understand ALL of both! Then use your code investigation agent mode
 to fully understand the code and technical architecture of the project.
 Read ALL of the specification document at: $spec_path
@@ -10288,10 +10364,11 @@ $review"
 }
 
 generate_integration() {
-    local round_num="$1" workflow="${WORKFLOW:-default}"
+    local target="$1" round_num="$1" workflow="${WORKFLOW:-default}"
     local output_path="${INTEGRATE_OUTPUT:-}" copy_to_clipboard="${COPY:-false}"
-    local spec_path round_file prompt round_chars provenance integration_problem round_size
-    prepare_integration "$workflow" "$round_num" || return $?
+    local spec_path readme_path round_file prompt round_chars provenance integration_problem round_size integration_workflow integration_round
+    prepare_integration "$workflow" "$target" || return $?
+    workflow="$integration_workflow"; round_num="$integration_round"
     round_size=$(du -h "$round_file" 2>/dev/null | cut -f1)
 
     # Output handling
@@ -10299,8 +10376,8 @@ generate_integration() {
         # Reject source aliases before opening the destination. Replace a
         # regular export by rename, so a late hardlink cannot truncate input.
         if [[ -L "$output_path" || ( -e "$output_path" && ! -f "$output_path" ) ||
-            "$output_path" -ef "$spec_path" || "$output_path" -ef "$round_file" ]]; then
-            print_error "Choose a regular export path distinct from the specification and selected review"
+            "$output_path" -ef "$spec_path" || "$output_path" -ef "$readme_path" || "$output_path" -ef "$round_file" ]]; then
+            print_error "Choose a regular export path distinct from the specification, README and selected review"
             return "$EXIT_CONFIG_ERROR"
         fi
         local export_dir export_temp
@@ -10341,7 +10418,7 @@ generate_integration() {
             echo "" >&2
             echo "─────────────────────────────────────────────────────────────" >&2
             echo "" >&2
-            print_dim "Tip: Use 'apr integrate $round_num --copy' to copy to clipboard"
+            print_dim "Tip: Use 'apr integrate $target --copy' to copy to clipboard"
         fi
     fi
 }
@@ -12968,26 +13045,30 @@ robot_diff() {
 
 # Robot: Integrate - Generate Claude Code integration prompt
 robot_integrate() {
-    local round_num="${1:-}"
-    local workflow="${WORKFLOW:-default}"
+    local target="${1:-}" round_num='' workflow="${WORKFLOW:-default}" result_target=''
 
-    if [[ -z "$round_num" ]]; then
-        robot_fail "usage_error" '{"argument":"round"}' "Round number required"
+    if [[ -z "$target" ]]; then
+        robot_fail "usage_error" '{"argument":"round"}' "Round number or exact run/queue target required"
         return $?
     fi
-    if ! is_non_negative_int "$round_num"; then
-        robot_fail "usage_error" "$(jq -nc --arg round "$round_num" '{argument: "round", value: $round}')" \
-            "Round must be a non-negative integer"
+    if ! integration_target_valid "$target"; then
+        robot_fail "usage_error" "$(jq -nc --arg round "$target" '{argument: "round", value: $round}')" \
+            "Use a non-negative round number or an exact run:<workflow>:<run_id> or queue:<workflow>:<entry_id> target"
         return $?
     fi
+    [[ "$target" != run:* && "$target" != queue:* ]] || result_target="$target"
 
-    local spec_path round_file prompt round_chars provenance integration_problem result=0
-    prepare_integration "$workflow" "$round_num" || result=$?
+    local spec_path readme_path round_file prompt round_chars provenance integration_problem integration_workflow integration_round result=0
+    prepare_integration "$workflow" "$target" || result=$?
+    workflow="$integration_workflow"; round_num="$integration_round"
     if [[ "$result" -ne 0 ]]; then
-        local code=config_error
-        case "$integration_problem" in workflow_missing|round_missing) code=usage_error ;; esac
-        robot_fail "$code" "$(jq -nc --arg kind "$integration_problem" --arg wf "$workflow" '{kind:$kind,workflow:$wf}')" \
-            "Inspect the selected workflow, original specification and retained review"
+        local code=config_error hint="Inspect the selected workflow, original specification and retained review"
+        case "$integration_problem" in
+            workflow_missing|round_missing) code=usage_error ;;
+            review_pending) code=busy; hint="Use apr result $target --wait, then integrate the same target" ;;
+        esac
+        robot_fail "$code" "$(jq -nc --arg kind "$integration_problem" --arg wf "$workflow" --arg target "$result_target" \
+            '{kind:$kind,workflow:$wf} + (if $target=="" then {} else {result_target:$target} end)')" "$hint"
         return $?
     fi
 
@@ -12995,7 +13076,7 @@ robot_integrate() {
     data=$(printf '%s' "$prompt" | jq -Rsc \
         --arg workflow "$workflow" \
         --argjson round "$round_num" \
-        --arg spec_path "$spec_path" \
+        --arg spec_path "$spec_path" --arg target "$result_target" \
         --argjson provenance "$provenance" --argjson round_size "$round_chars" \
         --argjson prompt_size "${#prompt}" \
         '{
@@ -13008,7 +13089,7 @@ robot_integrate() {
                 round_chars: $round_size,
                 prompt_chars: $prompt_size
             }
-        }')
+        } + (if $target=="" then {} else {result_target:$target} end)')
 
     robot_json true "ok" "$data" "Copy .data.prompt to Claude Code"
 }
@@ -13037,7 +13118,7 @@ robot_help() {
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",
-            integrate: "Get Claude integration prompt (apr robot integrate <round>)",
+            integrate: "Get Claude integration prompt for a round or exact run/queue result target (apr robot integrate <round|target>)",
             history: "List revision rounds for workflow",
             stats: "Show analytics metrics summary",
             help: "This help"
@@ -13327,7 +13408,7 @@ show_help() {
         echo "" >&2
         gum style --foreground 39 "  Analysis" >&2
         echo "    $(gum style --foreground 82 'diff <N> [M]')       Compare round outputs (N vs M or N vs N-1)" >&2
-        echo "    $(gum style --foreground 82 'integrate <round>')  Generate Claude Code integration prompt" >&2
+        echo "    $(gum style --foreground 82 'integrate <round|target>')  Generate Claude Code integration prompt" >&2
         echo "    $(gum style --foreground 82 'stats')              Show round analytics & convergence signals" >&2
         echo "    $(gum style --foreground 82 'dashboard')          Interactive analytics dashboard" >&2
         echo "" >&2
@@ -13456,7 +13537,7 @@ show_help() {
         echo "" >&2
         echo -e "  ${CYAN}Analysis${NC}" >&2
         echo -e "    ${GREEN}diff <N> [M]${NC}       Compare round outputs (N vs M or N vs N-1)" >&2
-        echo -e "    ${GREEN}integrate <round>${NC}  Generate Claude Code integration prompt" >&2
+        echo -e "    ${GREEN}integrate <round|target>${NC}  Generate Claude Code integration prompt" >&2
         echo -e "    ${GREEN}stats${NC}              Show round analytics & convergence signals" >&2
         echo -e "    ${GREEN}dashboard${NC}          Interactive analytics dashboard" >&2
         echo "" >&2
@@ -13566,7 +13647,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|bundle|recover|run-status|result|tail|robot|workflow) ;;
+            doctor|lint|queue|replay|bundle|recover|run-status|result|tail|integrate|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -13974,12 +14055,12 @@ main() {
             ;;
         integrate)
             if [[ ${#positional_args[@]} -lt 1 ]]; then
-                print_error "Round number required"
-                print_info "Usage: apr integrate <round> [--copy] [--output FILE]"
+                print_error "Round number or exact run/queue target required"
+                print_info "Usage: apr integrate <round|run:workflow:run_id|queue:workflow:entry_id> [--copy] [--output FILE]"
                 exit $EXIT_USAGE_ERROR
             fi
-            if ! is_non_negative_int "${positional_args[0]}"; then
-                print_error "Round number must be a non-negative integer"
+            if ! integration_target_valid "${positional_args[0]}"; then
+                print_error "Use a non-negative round number or an exact run/queue target returned by APR"
                 exit $EXIT_USAGE_ERROR
             fi
             generate_integration "${positional_args[0]}"

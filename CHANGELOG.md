@@ -38,6 +38,16 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
   remain unknown until observed; recovery preserves that distinction instead
   of inheriting a prior retry's exit or inventing a successful producer exit.
 
+### Added
+
+- **Integrate exact run and queue results**: Human and robot integration commands
+  accept the same `run:` and `queue:` targets used to collect results. A handoff
+  stays bound to its recorded answer, workflow, specification, README and model
+  after forced reruns or queue reuse. Pending reviews return `busy`; failed,
+  canceled, changed or mismatched evidence cannot generate a prompt. Integration
+  remains offline, and file exports now protect the reviewed README alongside
+  the specification and answer, including hardlink aliases.
+
 ---
 
 ## [v1.4.2](https://github.com/Dicklesworthstone/automated_plan_reviser_pro/releases/tag/v1.4.2) -- 2026-11-21

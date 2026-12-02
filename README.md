@@ -411,7 +411,7 @@ apr [command] [options]
 | **Analysis** | |
 | `show <round>` | View round output with pager support |
 | `diff <N> [M]` | Compare round outputs (N vs M, or N vs N-1) |
-| `integrate <round>` | Generate Claude Code integration prompt |
+| `integrate <round>` or `integrate <target>` | Generate Claude Code integration prompt for the selected review |
 | `stats` | Show round analytics and convergence signals |
 | **Automation** | |
 | `robot <cmd>` | Machine-friendly JSON interface for coding agents |
@@ -692,6 +692,12 @@ apr integrate 5 --copy
 
 # Output to file for later use
 apr integrate 5 --output round5_prompt.md
+
+# Keep a handoff bound to one exact run, even after round 5 is rerun
+apr integrate run:default:round_5.ABC123 --copy
+
+# A queue receipt also works, including requests that reused a paid review
+apr robot integrate queue:default:entry-... --compact
 ```
 
 For a recorded review, the integration prompt names the specification, README,
@@ -703,6 +709,24 @@ stops integration. `apr robot integrate` includes the run ID, reviewed and
 current specification hashes, and `spec_status` in `data.provenance`.
 Archives predating the ledger use the current workflow and report
 `spec_status: "unverified"`.
+
+A round number selects that round's latest successful review. To integrate the
+exact answer returned to a controller, pass the same `result_target` used by
+`apr result`: `run:<workflow>:<run_id>` or
+`queue:<workflow>:<entry_id>`. A queue receipt follows the request to its
+recorded paid run, including reuse. The workflow inside an exact target takes
+precedence over the current default or `-w`. The target remains bound to the
+original generation after a forced rerun, and its recorded paths and reviewer
+model remain available when the workflow configuration is moved or changed.
+Robot integration returns the requested receipt in `data.result_target`.
+
+Integration checks local retained evidence without contacting Oracle or
+checking for updates. Pending run or queue targets return `busy` (exit 12);
+collect the result with `apr result "$target" --wait` and retry integration.
+Failed or canceled targets, altered answers, conflicting records, and a
+recorded composer transcript mismatch refuse prompt generation. An exact
+target never falls back to a different successful review. File export refuses
+destinations that alias the reviewed specification, README, or saved answer.
 
 The generated prompt:
 - Includes context priming (instructs Claude to read AGENTS.md, README, spec)
@@ -1814,6 +1838,7 @@ reuses an earlier paid review, and after a forced rerun of the same round.
 ```bash
 target=$(apr robot queue add 5 --compact | jq -r .data.result_target)
 apr result "$target" --wait > review.md
+apr robot integrate "$target" --compact | jq -r .data.prompt > integration.md
 ```
 
 Result collection reads the queue history. A separate `apr queue run` drains
