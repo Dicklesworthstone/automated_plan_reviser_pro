@@ -2265,8 +2265,10 @@ oracle_identified_session_observation() {
 # Failure to identify one recoverable conversation is not proof that Oracle
 # refused submission. Retain every fresh exact-sink candidate before attempting
 # the stricter identity check, so ambiguity cannot disappear during a recheck.
+# This observes local session directories only; an absent directory does not
+# establish whether a remote service accepted or refused the review.
 oracle_hold_submitted_session() {
-    local marker inventory started now directory name candidate candidates='[]'
+    local marker inventory started now directory name candidate candidates='[]' unbound='[]' unbound_reason
     local evidence='' reason status session_id stable=true identified=false
     local -A existing=()
     [[ -n "${APR_LEDGER_DIR:-}" && -n "${APR_RUN_OUTPUT:-}" && -n "${APR_LEDGER_RECORD:-}" ]] || return 1
@@ -2280,31 +2282,68 @@ oracle_hold_submitted_session() {
     done <<< "$inventory"
     now=$(date +%s) || return 1
     for directory in "${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/"*; do
-        [[ -f "$directory/meta.json" && ! -L "$directory" && ! -L "$directory/meta.json" ]] || continue
+        [[ -d "$directory" || -L "$directory" ]] || continue
         name="${directory##*/}"
-        [[ "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ && -z "${existing[$name]+present}" ]] || continue
-        candidate=$(jq -sce --arg id "$name" --arg output "$APR_RUN_OUTPUT" \
-            --argjson start "$started" --argjson now "$now" '
-            select(length==1) | .[0] | select(type=="object") |
-            (.createdAt | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) as $created |
-            select(.id==$id and .options.writeOutputPath==$output and $created >= $start and $created <= $now) |
-            ([.browser.runtime.conversationId, .browser.harvest.conversationId,
-              ((.browser.runtime.tabUrl // "") | try capture("/c/(?<id>[^/?#]+)").id catch null),
-              ((.browser.harvest.url // "") | try capture("/c/(?<id>[^/?#]+)").id catch null)] |
-             map(select(.!=null and .!="")) | unique) as $conversations |
-            {session_id:.id,created_at:.createdAt,status,mode:(.mode // .options.mode),
-             conversation_ids:($conversations|map(select(type=="string"))),
-             conversation_identity_valid:all($conversations[];type=="string"),
-             submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
-        ' "$directory/meta.json" 2>/dev/null) || continue
-        candidates=$(jq -nc --argjson all "$candidates" --argjson candidate "$candidate" '$all+[$candidate]') || return 1
+        [[ -z "${existing[$name]+present}" ]] || continue
+        unbound_reason=''
+        if [[ -L "$directory" || -L "$directory/meta.json" ]]; then
+            unbound_reason=metadata_unsafe
+        elif [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]; then
+            unbound_reason=session_name_invalid
+        elif [[ ! -e "$directory/meta.json" ]]; then
+            unbound_reason=metadata_missing
+        elif [[ ! -f "$directory/meta.json" || ! -r "$directory/meta.json" ]]; then
+            unbound_reason=metadata_unreadable
+        else
+            # A fresh directory may be visible before Oracle atomically publishes
+            # its metadata, or a disconnected client may leave a partial write.
+            # Parse once: failed attribution is not proof of failed submission.
+            candidate=$(jq -sce --arg id "$name" --arg output "$APR_RUN_OUTPUT" \
+                --argjson start "$started" --argjson now "$now" '
+                select(length==1) | .[0] | select(type=="object") |
+                (.createdAt | try (sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) catch null) as $created |
+                if .id!=$id or (.options.writeOutputPath|type!="string" or (startswith("/")|not)) then
+                    {unbound_reason:"metadata_binding_invalid"}
+                elif .options.writeOutputPath!=$output then {unrelated:true}
+                elif $created==null or $created>$now then {unbound_reason:"metadata_creation_invalid"}
+                elif $created<$start then {unrelated:true}
+                elif ((.mode // .options.mode)|IN("browser","api")|not) then
+                    {unbound_reason:"metadata_mode_invalid"}
+                elif (.status|IN("running","completed","error")|not) then
+                    {unbound_reason:"metadata_status_invalid"}
+                else
+                    ([.browser.runtime.conversationId, .browser.harvest.conversationId,
+                      ((.browser.runtime.tabUrl // "") | try capture("/c/(?<id>[^/?#]+)").id catch null),
+                      ((.browser.harvest.url // "") | try capture("/c/(?<id>[^/?#]+)").id catch null)] |
+                     map(select(.!=null and .!="")) | unique) as $conversations |
+                    {session_id:.id,created_at:.createdAt,status,mode:(.mode // .options.mode),
+                     conversation_ids:($conversations|map(select(type=="string"))),
+                     conversation_identity_valid:all($conversations[];type=="string"),
+                     submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
+                end
+            ' "$directory/meta.json" 2>/dev/null) || candidate='{"unbound_reason":"metadata_invalid"}'
+            unbound_reason=$(jq -r '.unbound_reason // empty' <<< "$candidate") || return 1
+            if [[ -z "$unbound_reason" ]]; then
+                if jq -e '.unrelated==true' <<< "$candidate" >/dev/null; then continue; fi
+                candidates=$(jq -nc --argjson all "$candidates" --argjson candidate "$candidate" '$all+[$candidate]') || return 1
+            fi
+        fi
+        if [[ -n "$unbound_reason" ]]; then
+            # These are directory observations, not bound Oracle identities.
+            # Keep them separate so later metadata cannot silently turn an
+            # unrelated or replaced session into this run's recovery target.
+            unbound=$(jq -nc --argjson all "$unbound" --arg name "$name" --arg reason "$unbound_reason" \
+                '$all+[{directory_name:$name,reason:$reason}]') || return 1
+        fi
     done
-    # An old/unrelated/error-only session is not evidence of a useful review.
-    # Preserve ordinary transient retries when no fresh submission is observed.
-    jq -e 'any(.[];.mode=="browser" and (.status|IN("running","completed")))' <<< "$candidates" >/dev/null || return 1
+    # Old, provably unrelated, and error-only sessions still permit ordinary
+    # transient retries. Fresh unattributed directories require investigation.
+    jq -e --argjson unbound "$unbound" '($unbound|length)>0 or
+        any(.[];.mode=="browser" and (.status|IN("running","completed")))' <<< "$candidates" >/dev/null || return 1
     [[ "$(cat "$marker")" == "$inventory" ]] || stable=false
-    reason=$(jq -r --argjson stable "$stable" '
+    reason=$(jq -r --argjson stable "$stable" --argjson unbound "$unbound" '
         if $stable|not then "inventory_changed"
+        elif ($unbound|length)>0 then "session_metadata_unavailable"
         elif length!=1 then "session_ambiguous"
         elif (.[0].conversation_identity_valid|not) or (.[0].conversation_ids|length)>1 then "conversation_ambiguous"
         elif .[0].status=="completed" and (.[0].conversation_ids|length)==0 then "conversation_unavailable"
@@ -2326,10 +2365,12 @@ oracle_hold_submitted_session() {
         fi
     fi
     if [[ "$identified" != true ]]; then
-        evidence=$(jq -nc --arg reason "$reason" --arg observed "$(iso_timestamp)" --argjson candidates "$candidates" '
+        evidence=$(jq -nc --arg reason "$reason" --arg observed "$(iso_timestamp)" \
+            --argjson candidates "$candidates" --argjson unbound "$unbound" '
             {status:"uncertain",reason:$reason,observed_at:$observed,candidates:$candidates,
-             session_id:(if ($candidates|length)==1 then $candidates[0].session_id else null end),
-             created_at:(if ($candidates|length)==1 then $candidates[0].created_at else null end)}
+             session_id:(if ($unbound|length)==0 and ($candidates|length)==1 then $candidates[0].session_id else null end),
+             created_at:(if ($unbound|length)==0 and ($candidates|length)==1 then $candidates[0].created_at else null end)} +
+             (if ($unbound|length)>0 then {unbound_sessions:$unbound} else {} end)
         ') || return 1
     fi
     status=$(jq -r .status <<< "$evidence") || return 1
@@ -10602,9 +10643,14 @@ cmd_run_status() {
                 "Submission hold: \(.submission_hold.reason)",
                 (.submission_hold.candidates[] |
                     "Candidate: \(.session_id) (\(.status), created \(.created_at))"),
-                "Inspect a deliberately selected candidate with: apr attach <session-id>",
+                (.submission_hold.unbound_sessions[]? |
+                    "Unbound session directory: \(.directory_name|@json) (\(.reason))"),
+                (if (.submission_hold.candidates|length)>0 then
+                    "Inspect a deliberately selected candidate with: apr attach <session-id>" else empty end),
                 (if .submission_hold.reason=="conversation_unavailable" then
                     "Once the original conversation metadata is available: apr recover \(.attach_target)"
+                 elif (.submission_hold.unbound_sessions // [] | length)>0 then
+                    "Unbound directories do not identify this review; repaired or disappearing metadata does not authorize automatic recovery."
                  else "Retained identity conflicts require investigation; disappearing candidates do not authorize automatic recovery." end)
              elif .status=="unresolved" then "Inspect: apr attach \(.attach_target); recover if the original review completed"
              elif .status=="publication_pending" then "Terminal publication incomplete; inspect retained records before reuse"

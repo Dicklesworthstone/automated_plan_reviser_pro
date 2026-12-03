@@ -1170,10 +1170,22 @@ even if one candidate later disappears. Successful recovery removes the active
 `submission_hold` from status responses and retains the original observation in
 the run ledger.
 
-These checks use readable, schema-valid local metadata with the exact private
-output destination and creation evidence from the current attempt. They do not
-establish whether a remote-only session or malformed/incomplete metadata file
-represents accepted work.
+A new Oracle session directory can appear before its metadata is written, or
+remain after a client disconnect leaves a partial write. APR also holds the run
+when a directory absent from the pre-launch inventory has missing, unreadable,
+malformed, unsafe, or incomplete metadata that cannot be ruled unrelated.
+`submission_hold.unbound_sessions` retains each directory name and a concrete
+reason such as `metadata_missing` or `metadata_invalid`. These observations
+do not identify a session or conversation; the selected session ID and creation
+time stay null. They prevent another submission without claiming that a
+particular review was accepted.
+
+Repairing or removing unbound metadata does not clear the retained hold or
+authorize automatic attachment or recovery. Inspect the evidence before
+intervening. Existing directories and valid metadata that proves a different
+output destination do not cause this hold, and identified error-only sessions
+retain the ordinary retry behavior. A remote-only submission that leaves no
+observable local session artifact remains outside this detection.
 
 The same local identity check runs when an APR worker receives `SIGINT` or
 `SIGTERM`. Interrupting the client does not prove that its browser review was

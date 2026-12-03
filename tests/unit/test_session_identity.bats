@@ -75,3 +75,11 @@ run_identity_case() {
 @test "session identity: a running conversation cannot change during the completed-session recheck" {
     run_identity_case running_conversation_changes_during_scan
 }
+
+@test "session identity: fresh unbound metadata prevents retries without claiming an Oracle identity" {
+    run_identity_case unbound_session_metadata
+}
+
+@test "session identity: a known candidate with an unbound peer cannot authorize recovery" {
+    run_identity_case known_session_with_unbound_peer
+}

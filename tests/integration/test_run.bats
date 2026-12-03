@@ -479,8 +479,20 @@ case "${1:-}" in
                 } > "$out"
             fi
             if [[ -n "${SESSION_ORACLE_RETRY:-}" && "$id" == "$slug" ]]; then
+                if [[ -n "${SESSION_ORACLE_METADATA:-}" ]]; then
+                    cp "$sessions/$id/meta.json" "$TEST_DIR/session-metadata.original.json"
+                    case "$SESSION_ORACLE_METADATA" in
+                        missing) mv "$sessions/$id/meta.json" "$sessions/$id/meta.retained.json" ;;
+                        malformed) printf '{"id":' > "$sessions/$id/meta.json" ;;
+                        binding)
+                            jq 'del(.options.writeOutputPath)' "$sessions/$id/meta.json" > "$sessions/$id/changed.json"
+                            cp "$sessions/$id/changed.json" "$sessions/$id/meta.json" ;;
+                    esac
+                fi
                 if [[ "${SESSION_ORACLE_PUBLISH_ON_BACKOFF:-0}" == 1 ]]; then
-                    mv "$sessions/$id/meta.json" "$sessions/$id/meta.pending.json"
+                    # Publish the whole directory during backoff. A directory
+                    # visible without metadata is now an immediate safety hold.
+                    mv "$sessions/$id" "$TEST_DIR/session-awaiting-backoff"
                 fi
                 if [[ "${SESSION_ORACLE_BUSY_DIAGNOSTIC:-0}" == 1 ]]; then
                     printf 'ERROR: busy: a review was already accepted\n' >&2
@@ -763,8 +775,8 @@ EOF
     cat > "$TEST_DIR/session_oracle/sleep" <<'EOF'
 #!/usr/bin/env bash
 metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$SESSION_ORACLE_NORMALIZED_SLUG"
-if [[ "${1:-}" == 1 && -f "$metadata/meta.pending.json" ]]; then
-    cp "$metadata/meta.pending.json" "$metadata/meta.json"
+if [[ "${1:-}" == 1 && -d "$TEST_DIR/session-awaiting-backoff" ]]; then
+    mv "$TEST_DIR/session-awaiting-backoff" "$metadata"
     exit 0
 fi
 exec "$SESSION_ORACLE_REAL_SLEEP" "$@"
@@ -1798,8 +1810,8 @@ check_uncertain_ambiguity() {
     cat > "$TEST_DIR/session_oracle/sleep" <<'EOF'
 #!/usr/bin/env bash
 metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$SESSION_ORACLE_NORMALIZED_SLUG"
-if [[ "${1:-}" == 1 && -f "$metadata/meta.pending.json" ]]; then
-    cp "$metadata/meta.pending.json" "$metadata/meta.json"
+if [[ "${1:-}" == 1 && -d "$TEST_DIR/session-awaiting-backoff" ]]; then
+    mv "$TEST_DIR/session-awaiting-backoff" "$metadata"
     exit 0
 fi
 exec "$SESSION_ORACLE_REAL_SLEEP" "$@"
@@ -1842,4 +1854,137 @@ EOF
         .retry_guard.reason=="conversation_ambiguous" and .admission_refusals==null' .apr/rounds/default/round_1.meta.json
     [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
     [[ ! -e .apr/rounds/default/round_1.md && ! -e .apr/rounds/default/round_2.md ]]
+}
+
+# An unparseable or unpublished session is evidence of uncertain submission,
+# not evidence that it belongs to this run. Never infer a recovery identity from
+# later metadata after the producer's initial attribution was unavailable.
+check_unbound_metadata_hold() {
+    local mode="$1" reason="$2" ledger=.apr/rounds/default/round_1.meta.json producers run_id metadata reference
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_VALID_OUTPUT=1
+    export SESSION_ORACLE_METADATA="$mode" SESSION_ORACLE_NORMALIZED_SLUG=apr-unattributed-review
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    producers=$(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls")
+    if [[ "$producers" -ne 1 ]]; then
+        printf 'Expected one paid producer with %s metadata, observed %s (CLI exit %s)\n' \
+            "$mode" "$producers" "$CAPTURED_STATUS" >&2
+        return 1
+    fi
+    [[ "$CAPTURED_STATUS" -eq 12 && "$CAPTURED_STDERR" == *'APR_ERROR_CODE=busy'* ]]
+    jq -e --arg reason "$reason" '.state=="started" and .outcome.oracle_exit_code==7 and .outcome.ok==null and
+        .execution.attempts_count==1 and .execution.retries_count==0 and
+        .oracle_failure_kind=="session_uncertain" and .retry_guard.status=="uncertain" and
+        .retry_guard.reason=="session_metadata_unavailable" and .retry_guard.session_id==null and
+        .retry_guard.created_at==null and .retry_guard.candidates==[] and
+        .retry_guard.unbound_sessions==[{directory_name:"apr-unattributed-review",reason:$reason}]' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    reference="run:default:$run_id"
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$run_id/terminal.meta.json" ]]
+    cp "$ledger" "$TEST_DIR/unbound-held.json"
+
+    capture_streams "$APR_SCRIPT" run 1 --force --wait --no-retry --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot run-status "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e --arg reason "$reason" '.ok and .data.status=="unresolved" and
+        .data.submission_hold.reason=="session_metadata_unavailable" and
+        .data.submission_hold.unbound_sessions[0].reason==$reason and
+        .data.submission_hold.session_id==null' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" run-status "$reference"
+    [[ "$CAPTURED_STATUS" -eq 0 &&
+       "$CAPTURED_STDERR" == *'Unbound session directory: "apr-unattributed-review"'* &&
+       "$CAPTURED_STDERR" == *'do not identify this review'* &&
+       "$CAPTURED_STDERR" != *'apr attach <session-id>'* ]]
+
+    # The newly readable file can point at any conversation. Even a matching
+    # output sink cannot retrospectively prove which session was submitted.
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/apr-unattributed-review/meta.json"
+    cp "$TEST_DIR/session-metadata.original.json" "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    jq '.browser.runtime.conversationId="replacement-conversation"' \
+        "$TEST_DIR/session-metadata.original.json" > "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    capture_streams "$APR_SCRIPT" attach "$reference"
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    mv "${metadata%/*}" "$TEST_DIR/vanished-unbound-session"
+    capture_streams "$APR_SCRIPT" robot recover "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    capture_streams "$APR_SCRIPT" robot result "$reference" --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    ! grep -q -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls"
+    ! grep -q '^Session Oracle args: session .* --render' "$TEST_DIR/session_oracle_calls"
+    cmp "$ledger" "$TEST_DIR/unbound-held.json"
+}
+
+@test "unbound metadata: a fresh directory without metadata cannot launch another paid review" {
+    check_unbound_metadata_hold missing metadata_missing
+}
+
+@test "unbound metadata: a partial JSON write cannot launch another paid review" {
+    check_unbound_metadata_hold malformed metadata_invalid
+}
+
+@test "unbound metadata: missing output binding cannot launch another paid review" {
+    check_unbound_metadata_hold binding metadata_binding_invalid
+}
+
+@test "unbound metadata: a provably unrelated session still permits ordinary transient retries" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_VALID_OUTPUT=1
+    export SESSION_ORACLE_UNBOUND=/unrelated/private/output.md
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 2 ]]
+    jq -e '.state=="finished" and .outcome.ok and .execution.attempts_count==2 and
+        .execution.retries_count==1 and .retry_guard==null' .apr/rounds/default/round_1.meta.json
+}
+
+@test "unbound metadata: a queued malformed session holds later requests across controller restarts" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0 APR_BUSY_WAIT_SECONDS=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_METADATA=malformed SESSION_ORACLE_BUSY_DIAGNOSTIC=1
+    "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/unbound-first-request.json"
+    "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/unbound-second-request.json"
+    local entry
+    entry=$(jq -r .entry_id "$TEST_DIR/unbound-first-request.json")
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot queue retry "$entry" --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:1,running:1,done:0,failed:0,canceled:0}'
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1 and
+        .retry_guard.reason=="session_metadata_unavailable" and .retry_guard.session_id==null and
+        .retry_guard.unbound_sessions[0].reason=="metadata_invalid" and .admission_refusals==null' \
+        .apr/rounds/default/round_1.meta.json
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e .apr/rounds/default/round_2.md ]]
+}
+
+@test "unbound metadata: robot busy admission does not defer a malformed session" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0 APR_BUSY_WAIT_SECONDS=0
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_METADATA=malformed SESSION_ORACLE_BUSY_DIAGNOSTIC=1
+    capture_streams "$APR_SCRIPT" robot run 1 --enqueue-if-busy --compact
+    [[ "$CAPTURED_STATUS" -eq 0 || "$CAPTURED_STATUS" -eq 12 ]]
+    local target
+    target=$(jq -er '.data.result_target' <<< "$CAPTURED_STDOUT")
+    [[ "$target" == run:default:round_1.* ]]
+    capture_streams "$APR_SCRIPT" robot result "$target" --wait --timeout 30 --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    jq -e '.ok==false and .code=="busy" and .data.status=="unresolved" and
+        .data.submission_hold.reason=="session_metadata_unavailable" and .data.outcome.oracle_exit_code==7' <<< "$CAPTURED_STDOUT"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    jq -e '.state=="started" and .admission_refusals==null and .deferred_queue_entry_id==null' \
+        .apr/rounds/default/round_1.meta.json
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:0,running:0,done:0,failed:0,canceled:0}'
 }

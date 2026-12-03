@@ -79,8 +79,10 @@ case_running_retry_guard() {
 
 case_running_retry_guard_untrusted() {
     local change
-    for change in '.status="error"' '.mode="api"' '.id="different"' \
-        '.options.writeOutputPath="/unrelated/output.md"' '.createdAt="2020-01-01T00:00:00Z"' 'del(.createdAt)'; do
+    # These observations positively exclude a useful current browser review.
+    # Invalid ID/creation fields instead belong to the unbound-metadata cases.
+    for change in '.status="error"' '.mode="api"' \
+        '.options.writeOutputPath="/unrelated/output.md"' '.createdAt="2020-01-01T00:00:00Z"'; do
         reset_case "running-guard-${change//\//_}"
         oracle_session_snapshot "$MARKER"
         session apr-running-review "$APR_RUN_OUTPUT" "$CREATED" running
@@ -309,11 +311,89 @@ case_running_conversation_changes_during_scan() {
         .candidates[0].submitted_prompt_hash=="prompt-A"' <<< "$ORACLE_RETRY_SESSION" >/dev/null
 }
 
+
+case_unbound_session_metadata() {
+    local kind id metadata reason change
+    for kind in missing malformed binding relative creation status symlink invalid_name; do
+        reset_case "unbound-$kind"
+        oracle_session_snapshot "$MARKER"
+        id=apr-unattributed
+        [[ "$kind" != invalid_name ]] || id=$'unsafe\nname'
+        session "$id" "$APR_RUN_OUTPUT" "$CREATED" running
+        metadata="$ORACLE_HOME_DIR/sessions/$id/meta.json"
+        case "$kind" in
+            missing) mv "$metadata" "$CASE/metadata.before"; reason=metadata_missing ;;
+            malformed) printf '{"id":' > "$metadata"; reason=metadata_invalid ;;
+            binding|relative|creation|status)
+                case "$kind" in
+                    binding) change='.id="different"'; reason=metadata_binding_invalid ;;
+                    relative) change='.options.writeOutputPath="relative/output.md"'; reason=metadata_binding_invalid ;;
+                    creation) change='del(.createdAt)'; reason=metadata_creation_invalid ;;
+                    status) change='.status="unrecognized"'; reason=metadata_status_invalid ;;
+                esac
+                command jq "$change" "$metadata" > "$CASE/changed.json"
+                cp "$CASE/changed.json" "$metadata" ;;
+            symlink)
+                mv "$metadata" "$CASE/metadata.before"
+                ln -s "$CASE/metadata.before" "$metadata"
+                reason=metadata_unsafe ;;
+            invalid_name) reason=session_name_invalid ;;
+        esac
+        oracle_hold_submitted_session
+        [[ "$ORACLE_FAILURE_KIND" == session_uncertain ]]
+        jq -e --arg name "$id" --arg reason "$reason" '.status=="uncertain" and
+            .reason=="session_metadata_unavailable" and .session_id==null and .created_at==null and
+            .candidates==[] and .unbound_sessions==[{directory_name:$name,reason:$reason}]' \
+            <<< "$ORACLE_RETRY_SESSION" >/dev/null
+        jq -nc --argjson guard "$ORACLE_RETRY_SESSION" '{retry_guard:$guard}' > "$APR_LEDGER_RECORD"
+        if recovery_session_matches_guard "$APR_LEDGER_RECORD" "$(jq -nc --arg id "$id" --arg created "$CREATED" \
+            '{id:$id,createdAt:$created,conversation_id:"later-conversation",submitted_prompt_hash:null}')"; then
+            printf 'Unbound metadata became a recovery identity: %s\n' "$kind" >&2
+            return 1
+        fi
+    done
+
+    # Historical malformed entries do not become current submission evidence.
+    reset_case preexisting-unbound
+    mkdir -p "$ORACLE_HOME_DIR/sessions/old-unpublished"
+    oracle_session_snapshot "$MARKER"
+    if oracle_hold_submitted_session; then return 1; fi
+    [[ "$ORACLE_FAILURE_KIND" == oracle_error && -z "$ORACLE_RETRY_SESSION" ]]
+}
+
+case_known_session_with_unbound_peer() {
+    reset_case known-with-unbound
+    oracle_session_snapshot "$MARKER"
+    session apr-known-review
+    command jq '.browser.runtime.conversationId="known-conversation"' \
+        "$ORACLE_HOME_DIR/sessions/apr-known-review/meta.json" > "$CASE/known.json"
+    cp "$CASE/known.json" "$ORACLE_HOME_DIR/sessions/apr-known-review/meta.json"
+    mkdir -p "$ORACLE_HOME_DIR/sessions/apr-unbound-peer"
+    printf '{"id":' > "$ORACLE_HOME_DIR/sessions/apr-unbound-peer/meta.json"
+    oracle_hold_submitted_session
+    [[ "$ORACLE_FAILURE_KIND" == session_uncertain ]]
+    jq -e '.reason=="session_metadata_unavailable" and .session_id==null and .created_at==null and
+        (.candidates|length)==1 and .candidates[0].session_id=="apr-known-review" and
+        .candidates[0].conversation_ids==["known-conversation"] and
+        .unbound_sessions==[{directory_name:"apr-unbound-peer",reason:"metadata_invalid"}]' \
+        <<< "$ORACLE_RETRY_SESSION" >/dev/null
+    jq -nc --argjson guard "$ORACLE_RETRY_SESSION" '{retry_guard:$guard}' > "$APR_LEDGER_RECORD"
+    mv "$ORACLE_HOME_DIR/sessions/apr-unbound-peer" "$CASE/disappeared-peer"
+    local evidence
+    evidence=$(recovery_session_evidence "$ORACLE_HOME_DIR/sessions/apr-known-review/meta.json" \
+        apr-known-review "$APR_RUN_OUTPUT" completed)
+    if recovery_session_matches_guard "$APR_LEDGER_RECORD" "$evidence"; then
+        printf 'Disappearing unattributed peer authorized a recovery\n' >&2
+        return 1
+    fi
+}
+
 cases=(normalized_collision preexisting_rewritten creation_evidence destination_and_id
        ambiguous retry interleaved_producers snapshot_changes_during_scan
        atomic_metadata_publication symlinks invalid_inventory unsafe_identity
        running_retry_guard running_retry_guard_untrusted
-       uncertain_submission_observations running_conversation_changes_during_scan)
+       uncertain_submission_observations running_conversation_changes_during_scan
+       unbound_session_metadata known_session_with_unbound_peer)
 if (( $# > 0 )); then
     requested="$1"
     found=false
