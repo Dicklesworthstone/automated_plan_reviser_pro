@@ -951,6 +951,90 @@ EOF
     [[ ! -e .apr/queue/default.events.jsonl && ! -e "$APR_QUEUE_PROBES" ]]
 }
 
+@test "pinned queue: offline approval uses exact settings at launch and reuses the same review" {
+    queue_test_producer success
+    export APR_REQUIRE_ACK=1 APR_MAX_BUNDLE_BYTES=30000
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --pin-inputs --compact
+    [[ "$CAPTURED_STATUS" == 0 && ! -e "$APR_QUEUE_COUNT" && ! -e "$APR_QUEUE_NETWORK" ]]
+    local pin; pin=$(jq -er '.data.pinned_inputs_sha256|select(test("^[0-9a-f]{64}$"))' <<< "$CAPTURED_STDOUT")
+    jq -e '.data.deferred_policy.require_ack and .data.deferred_policy.max_bundle_bytes==30000' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" queue add --pin-inputs 1 --json
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    assert_json_value "$CAPTURED_STDOUT" .pinned_inputs_sha256 "$pin"
+    export APR_REQUIRE_ACK=0 APR_MAX_BUNDLE_BYTES=45000
+    capture_streams bash "$APR_SCRIPT" robot queue run --until-empty --compact
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.done==2 and .data.entries[1].reused' <<< "$CAPTURED_STDOUT"
+    jq -e '.inputs.ack_requested and .inputs.size_policy.max_bundle_bytes==30000' .apr/rounds/default/round_1.meta.json
+}
+
+@test "pinned queue: document edits fail before submission while late-bound entries use the edit" {
+    queue_test_producer success
+    bash "$APR_SCRIPT" queue add 1 --pin-inputs --json
+    bash "$APR_SCRIPT" queue add 2 --json
+    printf '\nA consequential change made after approving review 1.\n' >> SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && ! -e "$APR_QUEUE_COUNT" ]]
+    jq -e '.data.entries[0].execution.attempts_count==0 and .data.entries[0].code=="attachment_mismatch"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    local hash; hash=$(document_sha256_stdin < SPECIFICATION.md)
+    jq -e --arg hash "$hash" '.inputs.manifest.files|any(.role=="spec" and .sha256==$hash)' .apr/rounds/default/round_2.meta.json
+}
+
+@test "pinned queue: route changes are refused before external routing and the journal contains only the digest" {
+    queue_test_producer success
+    export ORACLE_REMOTE_POOL='alpha.test:8787,beta.test:8787' ORACLE_REMOTE_TOKEN='private-route-fixture'
+    printf '\nPrivate document fixture content.\n' >> README.md
+    bash "$APR_SCRIPT" robot queue add 1 --pin-inputs --compact
+    run grep -F -e alpha.test -e beta.test -e "$ORACLE_REMOTE_TOKEN" -e 'Private document fixture' .apr/queue/default.events.jsonl
+    [[ "$status" == 1 && ! -e "$APR_QUEUE_NETWORK" ]]
+    export ORACLE_REMOTE_POOL='beta.test:8787,alpha.test:8787'
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && ! -e "$APR_QUEUE_COUNT" && ! -e "$APR_QUEUE_NETWORK" ]]
+    jq -e '.data.entries[0].code=="attachment_mismatch"' <<< "$CAPTURED_STDOUT"
+}
+
+@test "pinned queue: busy retry retains original pin and refuses a later worker content transformation" {
+    queue_test_producer always_busy
+    export APR_BUSY_WAIT_SECONDS=0
+    mkdir -p "$HOME/.oracle/sessions"
+    printf 'Fixture token ghp_%036d\n' 31 >> SPECIFICATION.md
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --pin-inputs --compact
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    local id pin; id=$(jq -er .data.entry_id <<< "$CAPTURED_STDOUT"); pin=$(jq -er .data.pinned_inputs_sha256 <<< "$CAPTURED_STDOUT")
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    capture_streams bash "$APR_SCRIPT" robot queue retry "$id" --compact
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    assert_json_value "$CAPTURED_STDOUT" .data.pinned_inputs_sha256 "$pin"
+    export APR_QUEUE_MODE=success APR_REDACT=1
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.entries[0].code=="attachment_mismatch" and .data.entries[0].execution.attempts_count==0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "pinned queue: invalid inputs return typed findings offline and leave the FIFO empty" {
+    queue_test_workflow
+    printf '  {{UNEXPANDED}}\n' >> .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --pin-inputs --compact
+    [[ "$CAPTURED_STATUS" == 4 && ! -e .apr/queue/default.events.jsonl && ! -e "$APR_QUEUE_PROBES" && ! -e "$APR_QUEUE_NETWORK" ]]
+    jq -e '.code=="validation_failed" and (.data.errors|length)>0' <<< "$CAPTURED_STDOUT"
+}
+
+@test "pinned queue: an existing answer for a different approved workflow cannot satisfy the receipt" {
+    queue_test_producer success
+    bash "$APR_SCRIPT" robot queue add 1 --compact
+    bash "$APR_SCRIPT" robot queue run --once --compact
+    cp .apr/workflows/default.yaml "$TEST_DIR/original.yaml"
+    printf '\n# The subsequently approved configuration.\n' >> .apr/workflows/default.yaml
+    bash "$APR_SCRIPT" robot queue add 1 --pin-inputs --compact
+    cp "$TEST_DIR/original.yaml" .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" != 0 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.counts.done==1 and (.data.entries[1].reused!=true)' <<< "$CAPTURED_STDOUT"
+}
+
 @test "queue privacy: deferred and manually queued reviews preserve explicitly enabled redaction" {
     queue_test_producer always_busy
     export APR_REDACT=1 APR_QUEUE_REDACT_LOG="$TEST_DIR/redaction-policy"

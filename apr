@@ -4683,6 +4683,8 @@ queue_validate_events() {
             (.workflow|type=="string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$")) and
             (.entry_id|type=="string" and test("^[A-Za-z0-9_.-]+$")) and
             (.event_id|type=="string" and length>0) and
+            ((has("pinned_inputs_sha256")|not) or
+                (.event=="enqueue" and (.pinned_inputs_sha256|digest) and has("deferred_policy"))) and
             (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
                 ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
                 ((has("redact")|not) or (.redact|type=="boolean")) and
@@ -4861,7 +4863,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_policy,request_sha256,redact,accepted_inputs}
+        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_policy,request_sha256,redact,accepted_inputs,pinned_inputs_sha256}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -4966,9 +4968,21 @@ queue_input_proof() {
 # Apply the proof to already-captured immutable inputs. A worker can add
 # redaction to identical sources, which legitimately changes the final prompt.
 queue_match_input_proof() {
-    local proof
+    local proof route
     if [[ -n "${queue_retry_history:-}" ]]; then
         queue_verify_retry_history "$queue_retry_history" || return "$EXIT_CONFIG_ERROR"
+    fi
+    if [[ -n "${queue_expected_pin:-}" ]]; then
+        if [[ "${2:-current}" == recorded ]]; then
+            route=$(jq -c '.invocation.remote_pool.hosts // .invocation.remote_host // ""' "$1") || return "$EXIT_CONFIG_ERROR"
+        else
+            route=$(queue_requested_route) || return "$EXIT_CONFIG_ERROR"
+        fi
+        proof=$(queue_pinned_digest "$route" < "$1") || return "$EXIT_CONFIG_ERROR"
+        if [[ "$proof" != "$queue_expected_pin" ]]; then
+            print_error "Pinned workflow, review inputs or Oracle route changed; inspect the inputs and add a new queue request"
+            return "$EXIT_CONFIG_ERROR"
+        fi
     fi
     [[ -n "${queue_expected_proof:-}" ]] || return 0
     proof=$(queue_input_proof "$1") || return "$EXIT_CONFIG_ERROR"
@@ -5412,16 +5426,17 @@ queue_try_reuse() (
     acquire_lock "$workflow" "$round" || return $?
     validation=$(APR_NO_LINT=0 validate_workflow_local "$workflow" "$round" "$include") || return $?
     payload=$(apr_completed_run_data "$workflow" "$round" "$validation") || return $?
-    queue_match_input_proof "$(jq -er .run_record_path <<< "$payload")" || return 1
+    queue_match_input_proof "$(jq -er .run_record_path <<< "$payload")" recorded || return 1
     queue_mutate "$workflow" reuse "$id" "$payload" >/dev/null
 )
 
 # Apply one request's accepted policy to both resume proof and new execution.
 # A subshell isolates the following FIFO entry from these scoped overrides.
 queue_with_request_policy() (
-    local entry="$1" policy verify queue_expected_proof queue_retry_history queue_retry_workflow
+    local entry="$1" policy verify queue_expected_proof queue_retry_history queue_retry_workflow queue_expected_pin
     shift
     queue_expected_proof=$(jq -c '.accepted_inputs // empty' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+    queue_expected_pin=$(jq -r '.pinned_inputs_sha256 // empty' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
     queue_retry_history=$(jq -c '.retry_history // []' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
     queue_retry_workflow=$(jq -r .workflow <<< "$entry") || return "$EXIT_CONFIG_ERROR"
     if jq -e '.strict_lint==true' <<< "$entry" >/dev/null; then export APR_FAIL_ON_WARN=1; fi
@@ -5665,6 +5680,57 @@ queue_run_data() (
     return "$result"
 )
 
+# Serialize the requested destination before pool selection. Only its digest
+# enters the queue. Authentication can rotate independently of the request.
+queue_requested_route() {
+    local pool host="${ORACLE_REMOTE_HOST:-}"
+    pool=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
+    if [[ "$pool" != '[]' ]]; then printf '%s\n' "$pool"; return; fi
+    if [[ -n "$host" ]] && ! oracle_remote_address_valid "$host"; then
+        print_error "Pinning requires an Oracle remote address in host:port form"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    jq -nc --arg host "$host" '$host'
+}
+
+# One projection for the local enqueue observation and the immutable inputs
+# ledger. The manifest and size plan include original and outgoing hashes.
+queue_pinned_digest() {
+    jq -ceS --argjson route "$1" '
+        select(.inputs.status=="complete" and (.config.sha256|type)=="string" and
+            (.inputs.prompt_hash|type)=="string" and (.inputs.size_policy|type)=="object") |
+        {v:1,workflow,round,route:$route,config_sha256:.config.sha256,
+         inputs:(.inputs | {prompt_hash,ack_requested,manifest,size_policy})}
+    ' | document_sha256_stdin
+}
+
+queue_pin_manual_payload() {
+    local workflow="$1" round="$2" payload="$3" config="$CONFIG_DIR/workflows/$1.yaml"
+    local hash route validation digest policy
+    route=$(queue_requested_route) || return "$EXIT_CONFIG_ERROR"
+    [[ -f "$config" && -r "$config" ]] || { print_error "Cannot pin an unreadable workflow"; return "$EXIT_CONFIG_ERROR"; }
+    hash=$(document_sha256_stdin < "$config") || return "$EXIT_CONFIG_ERROR"
+    validation=$(validate_workflow_local "$workflow" "$round" "${INCLUDE_IMPL:-false}") || return "$EXIT_CONFIG_ERROR"
+    render_local_validation "$validation"
+    if ! jq -e .valid <<< "$validation" >/dev/null; then
+        printf '%s\n' "$validation"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    if [[ "$(document_sha256_stdin < "$config")" != "$hash" ]]; then
+        print_error "The workflow changed while pinning the request; inspect it and retry"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    digest=$(jq -ce --arg config "$hash" --arg ack "${APR_REQUIRE_ACK:-0}" '
+        .resolved | {workflow,round,config:{sha256:$config},
+            inputs:{status:"complete",prompt_hash,manifest,size_policy,ack_requested:($ack=="1")}}' \
+        <<< "$validation" | queue_pinned_digest "$route") || return "$EXIT_CONFIG_ERROR"
+    policy=$(jq -ce --arg ack "${APR_REQUIRE_ACK:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" '
+        .resolved.size_policy | {mode,max_prompt_bytes,max_bundle_bytes,require_ack:($ack=="1"),verify_composer:($verify=="1")}' \
+        <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    jq -ce --arg digest "$digest" --argjson policy "$policy" \
+        'del(.request_policy) + {pinned_inputs_sha256:$digest,deferred_policy:$policy}' <<< "$payload"
+}
+
 # Manual queue additions may precede creation of the documents for that round.
 # Capture requested policy without resolving sources or contacting the provider.
 queue_manual_payload() {
@@ -5699,7 +5765,7 @@ queue_manual_payload() {
 
 cmd_queue() {
     local action="${1:-status}" workflow="${WORKFLOW:-default}" result=0 data='{}' code=ok maximum=0 round id
-    local allow_harvest=false payload
+    local allow_harvest=false payload pin_inputs=false
     [[ "$#" -eq 0 ]] || shift
     if ! command -v jq >/dev/null 2>&1; then print_error "Queue commands require jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"; fi
     if [[ "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
@@ -5708,17 +5774,23 @@ cmd_queue() {
     elif ! is_valid_workflow_name "$workflow"; then result=$EXIT_USAGE_ERROR; else
         case "$action" in
             add)
+                if [[ "${1:-}" == --pin-inputs ]]; then pin_inputs=true; shift
+                elif [[ "$#" -eq 2 && "${2:-}" == --pin-inputs ]]; then pin_inputs=true; set -- "$1"; fi
                 round="${1:-}"
                 while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
                 if [[ "$#" -ne 1 ]] || ! is_non_negative_int "$round" || [[ "${#round}" -gt 9 ]]; then result=$EXIT_USAGE_ERROR
                 elif [[ ! -d "$CONFIG_DIR" ]]; then result=$EXIT_CONFIG_ERROR; code=not_configured
-                elif payload=$(queue_manual_payload "$round"); then
+                elif ! payload=$(queue_manual_payload "$round"); then result=$EXIT_CONFIG_ERROR
+                elif [[ "$pin_inputs" == true ]] && ! payload=$(queue_pin_manual_payload "$workflow" "$round" "$payload"); then
+                    result=$EXIT_CONFIG_ERROR
+                    [[ -z "$payload" ]] || data="$payload"
+                else
                     id="entry-$(date -u +%Y%m%dT%H%M%SZ)-${BASHPID:-$$}-${RANDOM}-${RANDOM}"
                     data=$(queue_mutate "$workflow" enqueue "$id" "$payload") || result=$?
                     if [[ "$result" == 0 ]]; then
                         data=$(jq -c '.+{result_target:("queue:"+.workflow+":"+.entry_id)}' <<< "$data") || return "$EXIT_CONFIG_ERROR"
                     fi
-                else result=$EXIT_CONFIG_ERROR; fi ;;
+                fi ;;
             status|doctor)
                 if [[ "$#" -ne 0 ]]; then result=$EXIT_USAGE_ERROR; else data=$(queue_status_data "$workflow") || result=$?; fi ;;
             cancel)
@@ -14143,7 +14215,7 @@ robot_help() {
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             result: "Retrieve a verified run, queue or recovery answer, optionally waiting for completion",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
-            queue: "Persistent FIFO queue: add <round>, status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
+            queue: "Persistent FIFO queue: add <round> [--pin-inputs], status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",
@@ -14260,7 +14332,7 @@ cmd_robot() {
                 [[ "$robot_cmd" == workflow ]] || { robot_fail usage_error '{}' "Migration options require workflow migrate"; return $?; }
                 robot_args+=("$1"); shift
                 ;;
-            --once|--until-empty|--max|--recover)
+            --once|--until-empty|--max|--recover|--pin-inputs)
                 if [[ "$robot_cmd" != queue ]]; then robot_fail usage_error '{}' "Queue option requires the queue command"; return $?; fi
                 robot_args+=("$1")
                 if [[ "$1" == --max ]]; then
@@ -14796,7 +14868,7 @@ main() {
                 [[ "$command" == workflow ]] || { print_error "Migration options require workflow migrate"; return "$EXIT_USAGE_ERROR"; }
                 positional_args+=("$1"); shift
                 ;;
-            --once|--until-empty|--max|--recover)
+            --once|--until-empty|--max|--recover|--pin-inputs)
                 if [[ "$command" != queue ]]; then print_error "Queue option requires the queue command"; return "$EXIT_USAGE_ERROR"; fi
                 positional_args+=("$1")
                 if [[ "$1" == --max ]]; then

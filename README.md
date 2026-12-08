@@ -1273,6 +1273,16 @@ additional checks. Each request's settings apply independently. Manual adds
 leave document selection until execution so later queued rounds can review
 edits made after earlier rounds.
 
+Use `apr queue add 5 --pin-inputs` or `apr robot queue add 5 --pin-inputs`
+when the worker must review the version you have just inspected. APR validates
+the request locally and returns `pinned_inputs_sha256` in the receipt. It binds
+the workflow file, selected document hashes, rendered instructions, size plan,
+ACK requirement, and requested Oracle host or ordered pool. The queue stores
+the digest. The worker checks its captured inputs against that digest before
+submitting or reusing a review, including after a busy retry. If inputs or the
+route change, inspect the new version and add a fresh request. Set
+`APR_REDACT=1` when pinning if you want to approve a redacted bundle.
+
 A busy handoff records the approved review inputs and Oracle route. On drain,
 APR checks the captured workflow, documents, template directive sources and
 prompt before sending them to Oracle or reusing a completed answer. An edit
