@@ -10573,29 +10573,59 @@ cmd_tail() (
     done
 )
 
-# A queue receipt follows the request through scheduling and reuse. Only a
-# published outcome can select an answer; the admission refusal is a separate run.
-apr_queue_result_data() {
-    local reference="$1" workflow id loaded entry summary status round run_id canonical private run file
-    [[ "$reference" =~ ^queue:([A-Za-z0-9_][A-Za-z0-9._-]*):([A-Za-z0-9_.-]+)$ ]] || return "$EXIT_USAGE_ERROR"
-    workflow=${BASH_REMATCH[1]}; id=${BASH_REMATCH[2]}
+# A partial append cannot prove an outcome. Return the same snapshot marker
+# before and after reading a bound run, without repairing the queue from a reader.
+apr_queue_result_entry() {
+    local workflow="$1" id="$2" loaded
     metrics_execution_path_safe "$CONFIG_DIR/queue/$workflow.events.jsonl" || return "$EXIT_CONFIG_ERROR"
     loaded=$(queue_load "$workflow") || return $?
-    entry=$(queue_fold <<< "$loaded" | jq -c --arg id "$id" 'map(select(.entry_id==$id)) | .[0]') || return "$EXIT_CONFIG_ERROR"
-    # A writer publishes newline-terminated events. Never repair the history
-    # from a result query. A malformed closed line is already corruption.
     if jq -e '.partial_tail!=null' <<< "$loaded" >/dev/null; then
         jq -e '.tail_terminated==false' <<< "$loaded" >/dev/null || return "$EXIT_CONFIG_ERROR"
-        jq -nc --arg target "$reference" --arg id "$id" --arg wf "$workflow" \
-            '{result_target:$target,workflow:$wf,queue_entry_id:$id,status:"queue_publication_pending",terminal:false}'
+        queue_fold <<< "$loaded" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        printf 'null\n'
         return
     fi
-    [[ "$entry" != null ]] || return "$EXIT_CONFIG_ERROR"
+    queue_fold <<< "$loaded" | jq -ce --arg id "$id" '.[]|select(.entry_id==$id)' || return "$EXIT_CONFIG_ERROR"
+}
+
+# Read the exact bound producer even if its controller stopped before publishing
+# the FIFO outcome. Cancellation and requeue can supersede that binding while a
+# large answer is being read. Reselect this entry before exposing its bytes.
+apr_queue_result_data() {
+    local reference="$1" workflow id entry latest observation result
+    [[ "$reference" =~ ^queue:([A-Za-z0-9_][A-Za-z0-9._-]*):([A-Za-z0-9_.-]+)$ ]] || return "$EXIT_USAGE_ERROR"
+    workflow=${BASH_REMATCH[1]}; id=${BASH_REMATCH[2]}
+    entry=$(apr_queue_result_entry "$workflow" "$id") || return $?
+    while [[ "$entry" != null ]]; do
+        if ! jq -e '.status=="running" and .run_id!=null' <<< "$entry" >/dev/null; then
+            apr_queue_entry_result "$reference" "$workflow" "$id" "$entry"
+            return $?
+        fi
+        result=0
+        observation=$(apr_queue_entry_result "$reference" "$workflow" "$id" "$entry") || result=$?
+        latest=$(apr_queue_result_entry "$workflow" "$id") || return $?
+        if [[ "$latest" == "$entry" ]]; then
+            [[ "$result" == 0 ]] || return "$result"
+            printf '%s\n' "$observation"
+            return
+        fi
+        entry="$latest"
+    done
+    jq -nc --arg target "$reference" --arg id "$id" --arg wf "$workflow" \
+        '{result_target:$target,workflow:$wf,queue_entry_id:$id,status:"queue_publication_pending",terminal:false}'
+}
+
+apr_queue_entry_result() {
+    local reference="$1" workflow="$2" id="$3" entry="$4" summary status round run_id canonical private run file
     summary=$(jq -c --arg ref "$reference" '{result_target:$ref,workflow,round,queue_entry_id:.entry_id,queue_status:.status,
         run_id,terminal:(.status|IN("done","failed","canceled")),reused:(.event=="reuse")}' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
     status=$(jq -r .status <<< "$entry")
     case "$status" in
-        queued|running) jq -c '.+{status:.queue_status}' <<< "$summary"; return ;;
+        queued) jq -c '.+{status:.queue_status}' <<< "$summary"; return ;;
+        running)
+            if jq -e '.run_id==null' <<< "$entry" >/dev/null; then
+                jq -c '.+{status:.queue_status}' <<< "$summary"; return
+            fi ;;
         canceled) jq -c '.+{status:"canceled",outcome:{ok:false,code:"canceled",exit_code:1}}' <<< "$summary"; return ;;
         done|failed) ;;
         *) return "$EXIT_CONFIG_ERROR" ;;
@@ -10616,18 +10646,26 @@ apr_queue_result_data() {
     canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
     private="$CONFIG_DIR/runs/$workflow/$run_id/terminal.meta.json"
     jq -e --arg ledger "$canonical" --arg private "$private" '
-        (.ledger_path==null or .ledger_path==$ledger) and (.run_record_path==null or .run_record_path==$private)
+        (if .status=="running" then .ledger_path==$ledger and .run_record_path==$private
+         else (.ledger_path==null or .ledger_path==$ledger) and (.run_record_path==null or .run_record_path==$private) end)
     ' <<< "$entry" >/dev/null || return "$EXIT_CONFIG_ERROR"
     run=$(apr_run_status_data "run:$workflow:$run_id" true) || return "$EXIT_CONFIG_ERROR"
     printf '%s' "$run" | jq -ce --slurpfile selected <(printf '%s' "$entry") --argjson queue "$summary" '
         $selected[0] as $entry |
         select(.round==$entry.round and .workflow==$entry.workflow and
             ($queue.reused or .queue_entry_id==$entry.entry_id)) |
-        select(if .terminal then
+        if $entry.status=="running" then
+            if $entry.waiting_code=="busy" then
+                select(.terminal and .status=="failed" and .outcome.code=="busy") |
+                .+{status:"waiting_for_retry",terminal:false}
+            elif .terminal and .status=="failed" and .outcome.code=="busy" then
+                .+{status:"queue_reconciliation_pending",terminal:false}
+            else . end
+        else select(if .terminal then
             .outcome.code==$entry.code and .outcome.exit_code==$entry.exit_code and
             (if $entry.status=="done" then .status=="completed" and .output_verified and
                 .outcome.output_path==$entry.output_path else (.status|IN("failed","canceled")) end)
-            else .status=="publication_pending" end) |
+            else .status=="publication_pending" end) end |
         .+{result_target:$queue.result_target,run_queue_entry_id:.queue_entry_id,queue_entry_id:$queue.queue_entry_id,
            queue_status:$queue.queue_status,reused:$queue.reused}
     ' || return "$EXIT_CONFIG_ERROR"
@@ -10668,7 +10706,13 @@ cmd_result() {
                     fi
                     [[ "$code" != canceled ]] || hint="This queue request was canceled"
                     break ;;
-                unresolved) code=busy; hint="Inspect this run with apr run-status or recover the original completed review"; break ;;
+                unresolved) code=busy; hint="Inspect the retained submission with apr run-status $(jq -r .attach_target <<< "$data") before recovery"; break ;;
+                waiting_for_retry)
+                    code=busy; hint="The queue is held after a busy refusal. Inspect the run, then use apr queue retry $(jq -r .queue_entry_id <<< "$data") -w $(jq -r .workflow <<< "$data")"
+                    break ;;
+                queue_reconciliation_pending)
+                    code=busy; hint="Run apr queue run --once -w $(jq -r .workflow <<< "$data") to reconcile the recorded busy outcome"
+                    break ;;
                 publication_pending)
                     if ! jq -e '.owner_identity_status|IN("matched","pid_only")' <<< "$data" >/dev/null; then
                         code=busy; hint="Terminal publication was interrupted; inspect the retained run"; break

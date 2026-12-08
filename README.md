@@ -1942,6 +1942,18 @@ the queue. The timeout covers the entire wait. Cancellation returns `canceled`
 (exit 1), and a failed entry returns its recorded failure code. A successful
 result includes the request’s queue entry ID and the exact paid run ID.
 
+If the queue controller stops after binding a worker, the same receipt can
+still collect its verified answer. Robot output includes `status: "completed"`
+and `queue_status: "running"` until the next drain records completion. A
+consumer can integrate that answer immediately. A canceled receipt reports
+the cancellation even if its former worker subsequently publishes an answer.
+
+A bound worker with an unresolved submission returns `busy` and its exact
+`attach_target` for inspection. An exhausted busy request returns
+`status: "waiting_for_retry"` after the queue records its hold. Both cases
+return immediately with `--wait`. Use `apr queue retry <entry-id>` to retry
+a verified refusal, then drain the queue and collect the same receipt.
+
 #### Stream a review's progress
 
 Set `APR_EVENT_LOG=1` when starting a human, robot, or queued review to retain

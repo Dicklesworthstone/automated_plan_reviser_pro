@@ -1537,3 +1537,108 @@ queue_retry_test_hold() {
     jq -e --arg target "$target" '.ok and .data.result_target==$target and .data.output_verified and .data.answer.bytes>0' <<< "$CAPTURED_STDOUT"
     cmp "$APR_TEST_REFUSED_RECORD" "$TEST_DIR/refused-before-recovery.json"
 }
+
+# Exercise the interval after a real worker has published its answer but before
+# the controller has appended its terminal event. Keep the exact first binding.
+queue_result_interrupted_controller() {
+    queue_test_producer "${1:-success}"
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/receipt.json"
+    RECEIPT=$(jq -er .data.result_target "$TEST_DIR/receipt.json")
+    ENTRY=$(jq -er .data.entry_id "$TEST_DIR/receipt.json")
+    local result=0 bound_at
+    bash "$APR_SCRIPT" robot queue run --once --compact > "$TEST_DIR/drain.json" || result=$?
+    if [[ "$APR_QUEUE_MODE" == failed ]]; then
+        [[ "$result" == 1 ]]
+        jq -e '.outcome|.code=="internal_error" and .exit_code==1 and .oracle_exit_code==19' .apr/rounds/default/round_1.meta.json
+    else [[ "$result" == 0 ]]; fi
+    LEDGER=$(jq -er .data.entries[0].run_record_path "$TEST_DIR/drain.json")
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/complete-history"
+    bound_at=$(jq -ser --arg id "$ENTRY" '[.[]|select(.entry_id==$id and .event=="bind")][0].sequence' "$TEST_DIR/complete-history")
+    head -n "$bound_at" "$TEST_DIR/complete-history" > .apr/queue/default.events.jsonl
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/stranded-history"
+}
+
+@test "bound receipt: a stopped controller cannot strand a verified answer or its integration" {
+    queue_result_interrupted_controller
+    local run_id output
+    run_id=$(jq -er .run_id "$LEDGER")
+    output=$(jq -er .outcome.output_path "$LEDGER")
+    capture_streams bash "$APR_SCRIPT" robot result "$RECEIPT" --wait --timeout 4 --compact
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    jq -e --arg entry "$ENTRY" --arg id "$run_id" --arg ref "$RECEIPT" '.ok and
+        (.data|.queue_status=="running" and .status=="completed" and .terminal and .output_verified and
+          .queue_entry_id==$entry and .run_queue_entry_id==$entry and .run_id==$id and .result_target==$ref)' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$RECEIPT" > "$TEST_DIR/collected.md"
+    cmp "$output" "$TEST_DIR/collected.md"
+    bash "$APR_SCRIPT" robot integrate "$RECEIPT" --compact | jq -e --arg ref "$RECEIPT" '.ok and .data.result_target==$ref and (.data.prompt|length)>0'
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/stranded-history"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+
+    printf 'altered retained answer' >> "$output"
+    capture_streams bash "$APR_SCRIPT" robot result "$RECEIPT" --compact
+    [[ "$CAPTURED_STATUS" == 4 ]]
+    jq -e '.code=="config_error" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/stranded-history"
+}
+
+@test "bound receipt: a different running claim cannot collect this worker and cancellation takes precedence" {
+    queue_result_interrupted_controller
+    local foreign foreign_id stamp bind
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/foreign.json"
+    foreign=$(jq -er .data.result_target "$TEST_DIR/foreign.json"); foreign_id=$(jq -er .data.entry_id "$TEST_DIR/foreign.json")
+    stamp=$(iso_timestamp)
+    queue_append_event default start "$foreign_id" "$(jq -nc --arg ts "$stamp" '{runner_id:"fixture",started_at:$ts,bind_before_submit:true}')" >/dev/null
+    bind=$(jq -cs '.[-1]|{run_id,ledger_path,run_record_path}' "$TEST_DIR/stranded-history")
+    queue_append_event default bind "$foreign_id" "$bind" >/dev/null
+    capture_streams bash "$APR_SCRIPT" robot result "$foreign" --compact
+    [[ "$CAPTURED_STATUS" == 4 ]]
+    jq -e '.code=="config_error" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" robot queue cancel "$ENTRY" --compact >/dev/null
+    capture_streams bash "$APR_SCRIPT" robot result "$RECEIPT" --wait --compact
+    [[ "$CAPTURED_STATUS" == 1 ]]
+    jq -e '.data.status=="canceled" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+}
+
+@test "bound receipt: a verified producer failure survives missing controller publication" {
+    queue_result_interrupted_controller failed
+    capture_streams bash "$APR_SCRIPT" robot result "$RECEIPT" --wait --timeout 4 --compact
+    [[ "$CAPTURED_STATUS" == 1 ]]
+    jq -e '.code=="internal_error" and .data.queue_status=="running" and .data.status=="failed" and .data.terminal and
+        .data.outcome.exit_code==1 and .data.outcome.oracle_exit_code==19 and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/stranded-history"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+}
+
+@test "bound receipt: waiting stops at a held refusal and follows the same receipt after retry" {
+    queue_retry_test_hold
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/refusal-history"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_TEST_RETRY_TARGET" --wait --timeout 4 --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e --arg id "$APR_TEST_RETRY_ID" '.code=="busy" and (.hint|contains("apr queue retry "+$id)) and
+        (.data|.status=="waiting_for_retry" and .queue_status=="running" and (.terminal|not) and (has("answer")|not))' <<< "$CAPTURED_STDOUT"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/refusal-history"
+    bash "$APR_SCRIPT" robot queue retry "$APR_TEST_RETRY_ID" --compact >/dev/null
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_TEST_RETRY_TARGET" --timeout 0 --compact
+    [[ "$CAPTURED_STATUS" == 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    jq -e '.data.status=="queued" and .data.run_id==null and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+}
+
+@test "bound receipt: a possible submission stops wait with its exact run evidence" {
+    queue_test_producer new_session_busy
+    mkdir -p "$HOME/.oracle/sessions"
+    export APR_BUSY_WAIT_SECONDS=0
+    bash "$APR_SCRIPT" robot queue add 1 --compact > "$TEST_DIR/receipt.json"
+    local receipt run_id
+    receipt=$(jq -er .data.result_target "$TEST_DIR/receipt.json")
+    capture_streams bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 12 && $(cat "$APR_QUEUE_COUNT") == 1 ]]
+    run_id=$(jq -er '.data.entries[0].run_id' <<< "$CAPTURED_STDOUT")
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/uncertain-history"
+    capture_streams bash "$APR_SCRIPT" robot result "$receipt" --wait --timeout 4 --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e --arg ref "run:default:$run_id" '.code=="busy" and (.hint|contains($ref)) and
+        (.data|.queue_status=="running" and .status=="unresolved" and .attach_target==$ref and .submission_hold.status=="uncertain" and (has("answer")|not))' <<< "$CAPTURED_STDOUT"
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/uncertain-history"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+}
