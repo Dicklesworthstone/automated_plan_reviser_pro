@@ -1416,7 +1416,7 @@ binary or invalid UTF-8 inputs fail before Oracle starts. `EXCERPT` bounds the
 amount of context included; APR does not silently trim an oversized inclusion.
 
 APR checks two local byte budgets before provider discovery. The exact final
-`-p` argument, including the manifest and expanded instructions, defaults to
+prompt, including the manifest and expanded instructions, defaults to
 **120,000 bytes** (`APR_MAX_PROMPT_BYTES`). The entire review bundle defaults to
 **200,000 bytes** (`APR_MAX_BUNDLE_BYTES`): exact `-p` bytes plus the raw bytes of
 every selected README, specification and implementation attachment, plus a
@@ -1439,6 +1439,14 @@ context, use `EXCERPT` for large directive inclusions, or choose one of the
 explicit policies below. The existing `--no-lint` bypass skips both budgets
 and records that choice; it requires the default strict size policy. Queue
 workers always run local validation under their selected size policy.
+
+When the admitted prompt exceeds 120,000 bytes, APR tests the installed
+Oracle with a short local render. If Oracle supports `-p -`, APR supplies
+the full prompt on standard input for rendering, copying, composer verification
+and every submission attempt. This avoids the operating system's per-argument
+size limit. Older Oracle installations can still receive the literal argument
+when the host accepts it. If both transports are unavailable, APR reports
+`dependency_missing` before submitting. Upgrade Oracle or shorten the prompt.
 
 Lint's `resolved` object and robot render's `data` object report `prompt_bytes`,
 `max_prompt_bytes`, and `bundle_budget`. The latter contains `prompt_bytes`,
@@ -1515,9 +1523,8 @@ preserves the original digest; replay does not reconstruct discarded source
 content.
 
 Both `warn-only` and `auto-trim` require local validation and cannot be combined
-with `--no-lint`. Neither policy changes provider limits or guarantees that a
-browser will accept a bundle; `warn-only` can still encounter an operating
-system argument limit or provider rejection.
+with `--no-lint`. The provider can still reject a bundle that exceeds its
+input or browser limits.
 
 Expansion is a single pass over authored template text. Included contents are
 never interpreted as more directives. An unknown or malformed directive, a
@@ -3142,7 +3149,7 @@ sudo apt-get install jq
 |----------|-------------|---------|
 | `APR_MAX_RETRIES` | Maximum Oracle retry attempts | `3` |
 | `APR_INITIAL_BACKOFF` | Initial retry delay (seconds) | `10` |
-| `APR_MAX_PROMPT_BYTES` | Maximum exact final `-p` argument bytes | `120000` |
+| `APR_MAX_PROMPT_BYTES` | Maximum exact final prompt bytes | `120000` |
 | `APR_MAX_BUNDLE_BYTES` | Maximum prompt and selected attachment bytes plus 4096 framing bytes per attachment | `200000` |
 
 ### Oracle Completion Gate and Recovery

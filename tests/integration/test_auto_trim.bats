@@ -31,7 +31,13 @@ while [[ $# -gt 0 ]]; do
         --dry-run) [[ "$2" == json ]]; preview=true; shift ;;
         --render) render=true ;;
         --copy) copy=true ;;
-        -p) prompt="$2"; shift ;;
+        -p)
+            prompt="$2"; shift
+            if [[ "$prompt" == - && ${APR_TEST_DASH_PROMPT:-supported} == supported ]]; then
+                # Save the exact UTF-8 byte stream, including final newlines.
+                prompt=$(cat && printf '.'); prompt=${prompt%.}
+                printf 'stdin\n' >> "$APR_TRIM_CAPTURE/transport"
+            fi ;;
         --file) files+=("$2"); shift ;;
         --write-output) output_path="$2"; shift ;;
     esac
@@ -66,6 +72,7 @@ if [[ "$render" == true && ${#files[@]} -eq 0 ]]; then
         printf 'z' | dd of="$APR_TRIM_MUTATE_FILE" bs=1 seek="$((size-1))" conv=notrunc 2>/dev/null
         : > "$APR_TRIM_CAPTURE/mutated"
     fi
+    printf '%s\n' "$prompt"
     exit 0
 fi
 if [[ "$render" == true ]]; then
@@ -136,6 +143,57 @@ EOF
 }
 
 teardown() { teardown_test_environment; }
+
+@test "large prompt transport: render, clipboard, composer, producer and offline replay agree" {
+    export APR_MAX_PROMPT_BYTES=180000 APR_VERIFY_COMPOSER=1
+    head -c 140000 /dev/zero | tr '\000' x > docs/long.txt
+    printf 'Résumé.\n\n' >> docs/long.txt
+    trim_template <<< 'Review [[APR:FILE docs/long.txt]]'
+    bash "$APR_SCRIPT" robot render 1 --compact | jq -ej .data.prompt > "$TEST_DIR/expected"
+    [[ $(wc -c < "$TEST_DIR/expected") -gt 131072 ]]
+    bash "$APR_SCRIPT" run 1 --render --copy > "$TEST_DIR/render"
+    cmp "$TEST_DIR/expected" "$APR_TRIM_CAPTURE/render/prompt"
+    [[ $(cat "$APR_TRIM_CAPTURE/render/copy") == true ]]
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    cmp "$TEST_DIR/expected" "$APR_TRIM_CAPTURE/run/prompt"
+    jq -e '.state=="finished" and .trust.composer_preview.status=="matched"' .apr/rounds/default/round_1.meta.json
+    bash "$APR_SCRIPT" robot replay 1 --include-bytes --compact | jq -er .data.prompt.base64 | base64 --decode |
+        cmp - "$TEST_DIR/expected"
+    bash "$APR_SCRIPT" robot run 2 --compact > "$TEST_DIR/started"
+    trim_wait_for_terminal 2
+    jq -e '.state=="finished" and .trust.composer_preview.status=="matched"' .apr/rounds/default/round_2.meta.json
+    [[ $(wc -l < "$APR_TRIM_CAPTURE/producers") == 2 ]]
+}
+
+@test "large prompt transport: incompatible Oracle refuses before submission while local preview remains available" {
+    export APR_MAX_PROMPT_BYTES=180000 APR_TEST_DASH_PROMPT=unsupported
+    # Platforms with room for this argument can still use the older Oracle.
+    # Exercise hard refusal only when the kernel actually enforces this limit.
+    local padding
+    printf -v padding '%140000s' ''
+    if command -p sh -c : "$padding" >/dev/null 2>&1; then skip "kernel permits 140 KB arguments"; fi
+    head -c 140000 /dev/zero | tr '\000' x > docs/long.txt
+    trim_template <<< 'Review [[APR:FILE docs/long.txt]]'
+    bash "$APR_SCRIPT" robot render 1 --compact | jq -e '.ok and .data.prompt_bytes>131072'
+    capture_streams bash "$APR_SCRIPT" robot run 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 3 ]]
+    jq -e '.ok==false and .code=="dependency_missing" and .data.kind=="prompt_stdin_unsupported"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 2 --wait --no-preflight --no-retry
+    [[ "$CAPTURED_STATUS" -eq 3 && "$CAPTURED_STDERR" == *'-p -'* && ! -e "$APR_TRIM_CAPTURE/producers" ]]
+}
+
+@test "large prompt transport: an older Oracle retains its working literal-argument path" {
+    export APR_MAX_PROMPT_BYTES=130000 APR_TEST_DASH_PROMPT=unsupported
+    local padding
+    printf -v padding '%125000s' ''
+    if ! command -p sh -c : "$padding" >/dev/null 2>&1; then skip "kernel requires stdin below 125 KB"; fi
+    head -c 121000 /dev/zero | tr '\000' y > docs/long.txt
+    trim_template <<< 'Review [[APR:FILE docs/long.txt]]'
+    bash "$APR_SCRIPT" robot render 1 --compact | jq -ej .data.prompt > "$TEST_DIR/expected"
+    bash "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    cmp "$TEST_DIR/expected" "$APR_TRIM_CAPTURE/run/prompt"
+    [[ ! -e "$APR_TRIM_CAPTURE/transport" && $(wc -l < "$APR_TRIM_CAPTURE/producers") -eq 1 ]]
+}
 
 @test "redaction: render, clipboard, producer and offline replay agree on sanitized bytes" {
     export APR_REDACT=1 APR_REQUIRE_ACK=1 APR_VERIFY_COMPOSER=1

@@ -51,7 +51,7 @@
 #   APR_CHECK_UPDATES  Enable daily update check (set to 1)
 #   APR_NO_GUM         Disable gum even if available
 #   APR_SIZE_POLICY    strict (default), warn-only, or deterministic auto-trim
-#   APR_MAX_PROMPT_BYTES  Exact -p byte limit (default: 120000)
+#   APR_MAX_PROMPT_BYTES  Exact final prompt byte limit (default: 120000)
 #   APR_MAX_BUNDLE_BYTES  Prompt + selected files + framing reserve (default: 200000)
 #   NO_COLOR           Disable colors (accessibility)
 #
@@ -1852,6 +1852,41 @@ apr_verify_busy_refusal_run() {
     [[ "$(cat "$file")" == "$record" ]] || return "$EXIT_CONFIG_ERROR"
 }
 
+# Keep ordinary prompts in the existing argument. For an intentionally larger
+# prompt, prove the installed Oracle reads "-p -" via its offline renderer.
+# Older versions can silently treat the dash as the entire review request.
+oracle_select_prompt_transport() {
+    local LC_ALL=C marker rendered padding
+    oracle_prompt_stdin=false
+    (( ${#1} > 120000 )) || return 0
+    marker="APR_STDIN_PROBE_${BASHPID}_${RANDOM}"
+    if rendered=$(printf '%s' "$marker" | "${ORACLE_CMD[@]}" --render -p - 2>/dev/null) &&
+        [[ "$rendered" == *"$marker"* ]]; then
+        oracle_prompt_stdin=true
+        return 0
+    fi
+    # A legacy Oracle can still use the literal argument if this kernel
+    # accepts it. Exercise exec with equally many harmless bytes, without
+    # putting the real project text or credentials in a probe's process list.
+    printf -v padding '%*s' "${#1}" ''
+    if command -p sh -c : "$padding" >/dev/null 2>&1; then return 0; fi
+    print_error "This prompt exceeds the host's argument limit and Oracle cannot render stdin (-p -). Upgrade Oracle or shorten the assembled prompt."
+    return "$EXIT_DEPENDENCY_ERROR"
+}
+
+# All review paths put -p last. Feed the same approved bytes on every attempt,
+# including a detached worker or a local composer preview. Call only in a
+# pipeline child or explicit subshell: exec keeps Oracle's parent and signal
+# boundary intact. printf does not append a newline to the source.
+oracle_exec_review() {
+    if [[ "${oracle_prompt_stdin:-false}" == true ]]; then
+        local flag_position=$(($# - 1))
+        [[ $# -ge 2 && "${!flag_position}" == -p ]] || return "$EXIT_CONFIG_ERROR"
+        exec "${ORACLE_CMD[@]}" "${@:1:$#-1}" - < <(printf '%s' "${!#}")
+    fi
+    exec "${ORACLE_CMD[@]}" "$@"
+}
+
 run_oracle_once() {
     local stderr_file capture_template="${TMPDIR:-/tmp}/apr-oracle-stderr.XXXXXX"
     # A failed client can leave its browser review running. Recheck immediately
@@ -1896,7 +1931,7 @@ run_oracle_once() {
         printf '%s\n' "$APR_ATTEMPTS_COUNT" > "$APR_LAUNCH_READY_FILE" 2>/dev/null || true
     fi
     {
-        if "${ORACLE_CMD[@]}" "$@" 2>&1 1>&3 3>&- | tee "$stderr_file" >&2; then
+        if oracle_exec_review "$@" 2>&1 1>&3 3>&- | tee "$stderr_file" >&2; then
             pipeline_status=("${PIPESTATUS[@]}")
         else
             pipeline_status=("${PIPESTATUS[@]}")
@@ -6272,7 +6307,7 @@ apr_verify_composer() {
     help=$("${ORACLE_CMD[@]}" --help 2>/dev/null) || help=''
     if [[ "$help" == *'--dry-run'* ]]; then
         # Keep the preview body off disk, stderr, and exec arguments to jq.
-        if preview=$(NO_COLOR=1 FORCE_COLOR=0 "${ORACLE_CMD[@]}" --dry-run json --engine browser -m "$model" \
+        if preview=$(NO_COLOR=1 FORCE_COLOR=0 oracle_exec_review --dry-run json --engine browser -m "$model" \
             --browser-attachments never "${APR_REPLAY_FILE_ARGS[@]}" -p "$prompt" 2>/dev/null |
             awk '/^Preview JSON\r?$/ {found=1; next} found { print }'); then
             APR_COMPOSER_REPORT=$(printf '%s' "$preview" | apr_compare_composer "$APR_LEDGER_DIR/inputs/prompt.txt" "$limit" 2>/dev/null) ||
@@ -9387,6 +9422,12 @@ run_round() (
         fi
     fi
 
+    local oracle_prompt_stdin=false
+    if [[ "$dry_run" != true ]] && ! oracle_select_prompt_transport "$prompt"; then
+        APR_RUN_ERROR_CODE=dependency_missing
+        apr_emit_error_code_tag dependency_missing
+        return "$EXIT_DEPENDENCY_ERROR"
+    fi
     if [[ "$dry_run" == true || "$render" == true ]]; then
         local snapshot_preview=false index
         for ((index=1; index<${#file_args[@]}; index+=2)); do
@@ -9430,7 +9471,7 @@ run_round() (
         [[ "$copy" == "true" ]] && render_args+=("--copy")
 
         print_info "Rendering bundle for manual use..."
-        "${ORACLE_CMD[@]}" "${file_args[@]}" "${render_args[@]}" -p "$prompt"
+        (oracle_exec_review "${file_args[@]}" "${render_args[@]}" -p "$prompt")
         exit $EXIT_SUCCESS
     fi
 
@@ -13539,6 +13580,12 @@ robot_run() (
         return $?
     fi
 
+    local oracle_prompt_stdin=false
+    if ! oracle_select_prompt_transport "$prompt"; then
+        robot_fail dependency_missing '{"dependency":"oracle","kind":"prompt_stdin_unsupported"}' \
+            "Upgrade Oracle for -p - stdin support or shorten the assembled prompt"
+        return $?
+    fi
     # Create output directory
     if ! mkdir -p "$(dirname "$output_file")" 2>/dev/null; then
         release_lock 2>/dev/null || true
@@ -13590,12 +13637,13 @@ robot_run() (
         return $?
     fi
     local oracle_args=(--engine browser -m "$model" "${APR_REPLAY_FILE_ARGS[@]}" --browser-attachments never --slug "$slug" \
-        --write-output "$APR_RUN_OUTPUT" --heartbeat 30 -p "$prompt")
+        --write-output "$APR_RUN_OUTPUT" --heartbeat 30)
 
     [[ "$ORACLE_SUPPORTS_NOTIFY" == "true" ]] && oracle_args+=(--notify)
     [[ "$ORACLE_SUPPORTS_FILES_REPORT" == "true" ]] && oracle_args+=(--files-report)
     [[ -z "$thinking_time" ]] || oracle_args+=(--browser-thinking-time "$thinking_time")
     if [[ "${#APR_REMOTE_ARGS[@]}" -gt 0 ]]; then oracle_args+=("${APR_REMOTE_ARGS[@]}"); fi
+    oracle_args+=(-p "$prompt")
     ledger_bind_invocation "$model" "$thinking_time" "${oracle_args[@]}" || return $?
 
     verbose "robot_run Oracle invocation: $(ledger_redact_args "${oracle_args[@]}")"
