@@ -60,6 +60,11 @@ EOF
 }
 
 teardown() {
+    if [[ -n "${zombie_parent:-}" ]]; then
+        touch "$TEST_DIR/child-can-exit"
+        kill -CONT "$zombie_parent" 2>/dev/null || true
+        wait "$zombie_parent" 2>/dev/null || true
+    fi
     release_lock
     teardown_test_environment
 }
@@ -158,6 +163,52 @@ orphan_fixture() {
     jq -e '.data.recovered and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
     kill -0 "$owner"
     [[ $(wc -l < "$APR_ORPHAN_CALLS") -eq 1 ]]
+}
+
+@test "orphan recovery: an exited worker awaiting reap releases observation and verified recovery" {
+    orphan_fixture
+    local ledger=.apr/rounds/default/round_1.meta.json child identity state index
+    # An actual stopped parent holds its exited child for the whole observation.
+    # Teardown resumes the parent to reap the child on success and failure.
+    (
+        (while [[ ! -e "$TEST_DIR/child-can-exit" ]]; do sleep 0.05; done) &
+        child=$!
+        printf '%s\n' "$child" > "$TEST_DIR/worker-pid"
+        kill -STOP "$BASHPID"
+        wait "$child"
+    ) &
+    zombie_parent=$!
+    for ((index=0;index<100;index++)); do
+        state=$(ps -p "$zombie_parent" -o state=)
+        [[ "$state" == *T* && -s "$TEST_DIR/worker-pid" ]] && break
+        sleep 0.05
+    done
+    [[ "$state" == *T* ]]
+    child=$(cat "$TEST_DIR/worker-pid")
+    identity=$(apr_process_identity "$child")
+    jq --argjson pid "$child" --arg identity "$identity" '.owner_pid=$pid | .owner_identity=$identity' "$ledger" > "$TEST_DIR/owned.json"
+    cp "$TEST_DIR/owned.json" "$ledger"
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" == 12 && ! -e "$APR_ORPHAN_CALLS" ]]
+    touch "$TEST_DIR/child-can-exit"
+    for ((index=0;index<100;index++)); do
+        state=$(ps -p "$child" -o state=)
+        [[ "$state" == *Z* ]] && break
+        sleep 0.05
+    done
+    [[ "$state" == *Z* ]]
+    kill -0 "$child"
+    capture_streams bash "$APR_SCRIPT" robot result "$APR_ORPHAN_REFERENCE" --wait --timeout 3 --compact
+    [[ "$CAPTURED_STATUS" == 12 ]]
+    jq -e '.code=="busy" and .data.status=="unresolved" and .data.owner_pid_signalable and .data.owner_identity_status=="zombie" and .data.remote_liveness=="unknown"' <<< "$CAPTURED_STDOUT"
+    [[ "$(apr_owner_state "$child" '{}')" == zombie ]]
+    [[ "$(apr_owner_state "$child" '{"owner_identity":"unknown-host"}')" == pid_only ]]
+    capture_streams bash "$APR_SCRIPT" robot recover "$APR_ORPHAN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    jq -e '.ok and .data.recovered and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    cmp "$APR_ORPHAN_EXPECTED" .apr/rounds/default/round_1.md
+    [[ $(wc -l < "$APR_ORPHAN_CALLS") == 1 ]]
+    kill -0 "$child"
 }
 
 @test "result: a bounded observer can time out then collect the same recovered run" {

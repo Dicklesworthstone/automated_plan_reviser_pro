@@ -1987,6 +1987,9 @@ APR records the worker's process start time and boot identifier when available.
 A reused PID from the same boot can then be recognized by `run-status`,
 queue recovery and terminal repair. `owner_identity_status` distinguishes a
 matching process, a reused PID and a PID-only observation on older records.
+On Linux and macOS, a worker that exited while its parent still holds its PID
+is reported as `zombie`. The run becomes `unresolved` and can be recovered
+as soon as APR verifies its original completed Oracle session.
 
 If the local APR worker stopped after submitting a review, use its retained run
 reference to recover the original completed Oracle session:

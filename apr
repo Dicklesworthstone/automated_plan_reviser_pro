@@ -5061,7 +5061,7 @@ queue_find_run() {
 # Bind a PID to its start within a particular boot. If a host cannot supply
 # both observations, retain the conservative PID-only behavior.
 apr_process_identity() {
-    local pid="$1" boot started line
+    local pid="$1" details="${2:-identity}" boot started line state platform
     local -a fields
     if [[ -r /proc/sys/kernel/random/boot_id && -r "/proc/$pid/stat" ]]; then
         boot=$(</proc/sys/kernel/random/boot_id) || return 1
@@ -5069,23 +5069,32 @@ apr_process_identity() {
         # Field 2 is parenthesized and can contain spaces and parentheses.
         read -r -a fields <<< "${line##*) }"
         started=${fields[19]:-}
-        [[ "$boot" =~ ^[[:xdigit:]-]{36}$ && "$started" =~ ^[0-9]+$ ]] || return 1
-        printf 'linux|%s|%s|%s' "$boot" "$pid" "$started"
+        state=${fields[0]:-}
+        platform=linux
     elif [[ "$OSTYPE" == darwin* ]]; then
         boot=$(sysctl -n kern.bootsessionuuid 2>/dev/null) || return 1
-        started=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o lstart= 2>/dev/null) || return 1
+        line=$(LC_ALL=C TZ=UTC0 ps -p "$pid" -o state= -o lstart= 2>/dev/null) || return 1
+        read -r state started <<< "$line"
         started=$(LC_ALL=C date -j -u -f '%a %b %e %T %Y' "$started" +%s 2>/dev/null) || return 1
-        [[ "$boot" =~ ^[[:xdigit:]-]{36}$ && "$started" =~ ^[0-9]+$ ]] || return 1
-        printf 'macos|%s|%s|%s' "$boot" "$pid" "$started"
+        platform=macos
     else return 1; fi
+    [[ "$boot" =~ ^[[:xdigit:]-]{36}$ && "$started" =~ ^[0-9]+$ && -n "$state" ]] || return 1
+    printf '%s|%s|%s|%s' "$platform" "$boot" "$pid" "$started"
+    if [[ "$details" == state ]]; then printf ' %s' "$state"; fi
 }
 
 apr_owner_state() {
-    local pid="$1" record="$2" saved current
+    local pid="$1" record="$2" saved current observation
     if ! [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || ((10#$pid > 2147483647)); then printf unknown; return; fi
     if ! kill -0 "$pid" 2>/dev/null; then printf absent; return; fi
     saved=$(jq -r '.owner_identity // empty' <<< "$record") || return 1
-    if [[ -z "$saved" ]] || ! current=$(apr_process_identity "$pid"); then printf pid_only
+    if ! observation=$(apr_process_identity "$pid" state); then printf pid_only; return; fi
+    current=${observation%% *}
+    # kill -0 also succeeds after exit until the worker's parent reaps it.
+    # Identity and state come from one kernel observation. A foreign boot or
+    # host observation cannot establish that the original worker has exited.
+    if [[ ( -z "$saved" || "$saved" == "$current" ) && "${observation#* }" == Z* ]]; then printf zombie
+    elif [[ -z "$saved" ]]; then printf pid_only
     elif [[ "$saved" == "$current" ]]; then printf matched
     elif [[ "${saved%|*}" == "${current%|*}" && "${saved##*|}" =~ ^[0-9]+$ ]]; then printf reused
     else printf pid_only; fi
@@ -5222,7 +5231,7 @@ apr_reconcile_terminal_record() (
         (.state|IN("finished","failed","canceled")) and .inputs.status=="complete"
     ' "$snapshot" >/dev/null || return 1
     owner=$(jq -r '.owner_pid // empty' "$snapshot") || return 1
-    case "$(apr_owner_state "$owner" "$(<"$snapshot")")" in absent|reused) ;; *) return 1 ;; esac
+    case "$(apr_owner_state "$owner" "$(<"$snapshot")")" in absent|reused|zombie) ;; *) return 1 ;; esac
     replay=$(apr_replay_data "$snapshot") || return 1
     state=$(jq -r .state "$snapshot") || return 1
     if [[ "$state" == finished ]]; then
@@ -5464,7 +5473,7 @@ queue_retry_refused_run() (
         .retry_guard==null and .inputs.status=="complete"
     ' <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
     owner=$(jq -r '.owner_pid // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
-    case "$(apr_owner_state "$owner" "$record")" in absent|reused) ;; *) return "$EXIT_BUSY_ERROR" ;; esac
+    case "$(apr_owner_state "$owner" "$record")" in absent|reused|zombie) ;; *) return "$EXIT_BUSY_ERROR" ;; esac
     apr_replay_data "$private" >/dev/null || return "$EXIT_CONFIG_ERROR"
     proof=$(queue_input_proof "$private" recorded) || return "$EXIT_CONFIG_ERROR"
     digest=$(document_sha256_stdin < "$private") || return "$EXIT_CONFIG_ERROR"
@@ -9882,7 +9891,7 @@ apr_recover_orphan() (
     owner=$(jq -r '.owner_pid // empty' <<< "$record")
     [[ "$owner" =~ ^[1-9][0-9]{0,9}$ ]] && ((10#$owner <= 2147483647)) || return "$EXIT_CONFIG_ERROR"
     case "$(apr_owner_state "$owner" "$record")" in
-    absent|reused) ;;
+    absent|reused|zombie) ;;
     *)
         print_error "The recorded worker is still alive; wait for it before recovering this run"
         return "$EXIT_BUSY_ERROR"
@@ -10206,7 +10215,7 @@ apr_recover_terminal() (
         (.invocation.thinking_time // "")==$replay.resolved_config.thinking_time' <<< "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
     owner=$(jq -r '.owner_pid // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
     case "$(apr_owner_state "$owner" "$record")" in
-        absent|reused) ;;
+        absent|reused|zombie) ;;
         *) print_error "The recorded worker may still be alive; wait before harvesting its retained conversation"; return "$EXIT_BUSY_ERROR" ;;
     esac
     canonical="$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json"
@@ -10455,7 +10464,7 @@ apr_run_status_data() {
     else
         owner=$(jq -r '.owner_pid // empty' <<< "$record") || return "$EXIT_CONFIG_ERROR"
         owner_state=$(apr_owner_state "$owner" "$record") || return "$EXIT_CONFIG_ERROR"
-        case "$owner_state" in matched|reused|pid_only) pid_signalable=true ;; absent) pid_signalable=false ;; esac
+        case "$owner_state" in matched|reused|pid_only|zombie) pid_signalable=true ;; absent) pid_signalable=false ;; esac
         if [[ "$state" != started ]]; then status=publication_pending
         elif [[ "$owner_state" == matched || "$owner_state" == pid_only ]]; then status=running
         else status=unresolved; fi
