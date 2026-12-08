@@ -4606,6 +4606,7 @@ queue_validate_events() {
     jq -se '
         def natural: type=="number" and .>=0 and .==floor;
         def digest: type=="string" and test("^[a-f0-9]{64}\\z");
+        def byte_limit: natural and .>0 and .<1000000000;
         def stamp: type=="string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$") and
             (try(strptime("%Y-%m-%dT%H:%M:%SZ")|strftime("%Y-%m-%dT%H:%M:%SZ")) catch "")==.;
         def code: IN("ok","usage_error","not_configured","config_error","validation_failed","dependency_missing","busy","network_error","update_error","attachment_mismatch","not_implemented","internal_error");
@@ -4617,6 +4618,13 @@ queue_validate_events() {
             (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
                 ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
                 ((has("redact")|not) or (.redact|type=="boolean")) and
+                ((has("request_policy")|not) or (.request_policy | type=="object" and
+                    ((keys-["verify_composer","require_ack","mode","max_prompt_bytes","max_bundle_bytes"])|length==0) and
+                    ((has("verify_composer")|not) or .verify_composer==true) and
+                    ((has("require_ack")|not) or .require_ack==true) and
+                    ((has("mode")|not) or (.mode|IN("strict","warn-only","auto-trim"))) and
+                    ((has("max_prompt_bytes")|not) or (.max_prompt_bytes|byte_limit)) and
+                    ((has("max_bundle_bytes")|not) or (.max_bundle_bytes|byte_limit)))) and
                 ((has("request_sha256")|not) or (.request_sha256|digest)) and
                 ((has("accepted_inputs")|not) or (.accepted_inputs |
                     (.sources_sha256|digest) and (.prompt_sha256|digest) and (.redacted|type=="boolean"))) and
@@ -4785,7 +4793,7 @@ queue_append_event() (
     sequence=$(jq '.events|length+1' <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
-        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_sha256,redact,accepted_inputs}
+        if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_policy,request_sha256,redact,accepted_inputs}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -5347,6 +5355,20 @@ queue_with_request_policy() (
         IFS=$'\t' read -r APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK verify <<< "$policy"
         export APR_SIZE_POLICY APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES APR_REQUIRE_ACK
         if [[ "$verify" == 1 ]]; then export APR_VERIFY_COMPOSER=1; fi
+    elif jq -e 'has("request_policy")' <<< "$entry" >/dev/null; then
+        # Manual requests select only their explicit settings. The draining
+        # operator still controls every unspecified budget and can add checks.
+        local field value settings
+        settings=$(jq -r '.request_policy | to_entries[] | [.key,.value] | @tsv' <<< "$entry") || return "$EXIT_CONFIG_ERROR"
+        while IFS=$'\t' read -r field value; do
+            case "$field" in
+                mode) export APR_SIZE_POLICY="$value" ;;
+                max_prompt_bytes) export APR_MAX_PROMPT_BYTES="$value" ;;
+                max_bundle_bytes) export APR_MAX_BUNDLE_BYTES="$value" ;;
+                require_ack) export APR_REQUIRE_ACK=1 ;;
+                verify_composer) export APR_VERIFY_COMPOSER=1 ;;
+            esac
+        done <<< "$settings"
     fi
     "$@"
 )
@@ -5566,9 +5588,41 @@ queue_run_data() (
     return "$result"
 )
 
+# Manual queue additions may precede creation of the documents for that round.
+# Capture requested policy without resolving sources or contacting the provider.
+queue_manual_payload() {
+    local round="$1" key value
+    for key in APR_FAIL_ON_WARN APR_REDACT APR_REQUIRE_ACK APR_VERIFY_COMPOSER; do
+        case "${!key-0}" in 0|1) ;; *) print_error "$key must be 0 or 1"; return "$EXIT_CONFIG_ERROR" ;; esac
+    done
+    case "${APR_SIZE_POLICY-strict}" in
+        strict|warn-only|auto-trim) ;;
+        *) print_error "APR_SIZE_POLICY must be strict, warn-only or auto-trim"; return "$EXIT_CONFIG_ERROR" ;;
+    esac
+    for key in APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES; do
+        [[ -n "${!key+x}" ]] || continue
+        value="${!key}"
+        if [[ ! "$value" =~ ^[0-9]{1,9}$ ]] || ((10#$value == 0)); then
+            print_error "$key must be a positive decimal integer of at most nine digits"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+    done
+    jq -nc --argjson round "$round" --argjson incl "${INCLUDE_IMPL:-false}" \
+        --arg strict "${APR_FAIL_ON_WARN:-0}" --arg redact "${APR_REDACT:-0}" \
+        --arg ack "${APR_REQUIRE_ACK:-0}" --arg verify "${APR_VERIFY_COMPOSER:-0}" \
+        --arg mode "${APR_SIZE_POLICY-}" --arg prompt "${APR_MAX_PROMPT_BYTES-}" --arg bundle "${APR_MAX_BUNDLE_BYTES-}" '
+        {round:$round,include_impl:$incl} + (if $strict=="1" then {strict_lint:true} else {} end)
+        + (if $redact=="1" then {redact:true} else {} end)
+        + ({require_ack:($ack=="1"),verify_composer:($verify=="1"),mode:$mode,
+            max_prompt_bytes:(if $prompt!="" then ($prompt|tonumber) else null end),
+            max_bundle_bytes:(if $bundle!="" then ($bundle|tonumber) else null end)}
+           | with_entries(select(.value!=false and .value!=null and .value!=""))
+           | if length>0 then {request_policy:.} else {} end)'
+}
+
 cmd_queue() {
     local action="${1:-status}" workflow="${WORKFLOW:-default}" result=0 data='{}' code=ok maximum=0 round id
-    local allow_harvest=false
+    local allow_harvest=false payload
     [[ "$#" -eq 0 ]] || shift
     if ! command -v jq >/dev/null 2>&1; then print_error "Queue commands require jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"; fi
     if [[ "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
@@ -5581,14 +5635,13 @@ cmd_queue() {
                 while [[ "${#round}" -gt 1 && "$round" == 0* ]]; do round="${round#0}"; done
                 if [[ "$#" -ne 1 ]] || ! is_non_negative_int "$round" || [[ "${#round}" -gt 9 ]]; then result=$EXIT_USAGE_ERROR
                 elif [[ ! -d "$CONFIG_DIR" ]]; then result=$EXIT_CONFIG_ERROR; code=not_configured
-                else
+                elif payload=$(queue_manual_payload "$round"); then
                     id="entry-$(date -u +%Y%m%dT%H%M%SZ)-${BASHPID:-$$}-${RANDOM}-${RANDOM}"
-                    data=$(queue_mutate "$workflow" enqueue "$id" "$(jq -nc --argjson round "$round" --argjson incl "${INCLUDE_IMPL:-false}" \
-                        --arg redact "${APR_REDACT:-0}" '{round:$round,include_impl:$incl} + (if $redact=="1" then {redact:true} else {} end)')") || result=$?
+                    data=$(queue_mutate "$workflow" enqueue "$id" "$payload") || result=$?
                     if [[ "$result" == 0 ]]; then
                         data=$(jq -c '.+{result_target:("queue:"+.workflow+":"+.entry_id)}' <<< "$data") || return "$EXIT_CONFIG_ERROR"
                     fi
-                fi ;;
+                else result=$EXIT_CONFIG_ERROR; fi ;;
             status|doctor)
                 if [[ "$#" -ne 0 ]]; then result=$EXIT_USAGE_ERROR; else data=$(queue_status_data "$workflow") || result=$?; fi ;;
             cancel)

@@ -1263,6 +1263,16 @@ including a later drain with the variable unset. This applies to explicit
 busy handoffs and manual queue additions. A worker can also enable redaction
 for entries that were added without an explicit setting.
 
+Manual queue additions also retain enabled `--fail-on-warn`, `APR_REQUIRE_ACK=1`,
+and `APR_VERIFY_COMPOSER=1`. For example, `apr queue add 5 --fail-on-warn`
+will refuse a review with lint warnings even if another shell drains the queue
+the next day. Set `APR_SIZE_POLICY`, `APR_MAX_PROMPT_BYTES`, or
+`APR_MAX_BUNDLE_BYTES` when adding a round to select that setting for the
+request. Unspecified settings come from the worker, which may also enable
+additional checks. Each request's settings apply independently. Manual adds
+leave document selection until execution so later queued rounds can review
+edits made after earlier rounds.
+
 A busy handoff records the approved review inputs and Oracle route. On drain,
 APR checks the captured workflow, documents, template directive sources and
 prompt before sending them to Oracle or reusing a completed answer. An edit

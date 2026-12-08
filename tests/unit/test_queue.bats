@@ -910,6 +910,47 @@ EOF
     [[ $(cat "$APR_QUEUE_VERIFY_LOG") == $'1\n1\n0' ]]
 }
 
+@test "manual queue policy: fail-on-warn prevents an unattended submission before Oracle discovery" {
+    queue_test_producer success
+    capture_streams bash "$APR_SCRIPT" queue add 1 --fail-on-warn --json
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    jq -e '.strict_lint==true' <<< "$CAPTURED_STDOUT"
+    printf 'Small.\n' > README.md
+    capture_streams env APR_FAIL_ON_WARN=0 bash "$APR_SCRIPT" robot queue run --once --compact
+    [[ "$CAPTURED_STATUS" == 4 && ! -e "$APR_QUEUE_COUNT" ]]
+    jq -e '.code=="validation_failed" and .data.counts.failed==1' <<< "$CAPTURED_STDOUT"
+    jq -e '.validation.strict and .execution.attempts_count==0' .apr/rounds/default/round_1.meta.json
+}
+
+@test "manual queue policy: exact checks and explicit byte limits survive a different worker environment" {
+    queue_test_producer success
+    capture_streams env APR_VERIFY_COMPOSER=1 APR_REQUIRE_ACK=1 APR_MAX_BUNDLE_BYTES=000030000 \
+        APR_SIZE_POLICY=warn-only bash "$APR_SCRIPT" robot queue add 1 --compact
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    jq -e '.data.request_policy=={verify_composer:true,require_ack:true,mode:"warn-only",max_bundle_bytes:30000}' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" queue add 2 --json
+    [[ "$CAPTURED_STATUS" == 0 ]]
+    capture_streams env APR_VERIFY_COMPOSER=0 APR_REQUIRE_ACK=0 APR_MAX_PROMPT_BYTES=8000 APR_MAX_BUNDLE_BYTES=45000 \
+        APR_SIZE_POLICY=strict bash "$APR_SCRIPT" robot queue run --until-empty --compact
+    [[ "$CAPTURED_STATUS" == 0 && $(cat "$APR_QUEUE_COUNT") == 2 ]]
+    jq -e '.inputs.ack_requested and .trust.composer_preview.status=="matched" and
+        (.inputs.size_policy | .mode=="warn-only" and .max_bundle_bytes==30000 and .max_prompt_bytes==8000)' .apr/rounds/default/round_1.meta.json
+    jq -e '(.inputs.ack_requested|not) and .trust.composer_preview==null and
+        (.inputs.size_policy | .mode=="strict" and .max_bundle_bytes==45000 and .max_prompt_bytes==8000)' .apr/rounds/default/round_2.meta.json
+}
+
+@test "manual queue policy: malformed settings fail offline without publishing an unusable receipt" {
+    queue_test_workflow
+    local setting
+    for setting in APR_REDACT=no APR_FAIL_ON_WARN=yes APR_REQUIRE_ACK=2 APR_VERIFY_COMPOSER=-1 \
+        APR_SIZE_POLICY=unknown APR_MAX_PROMPT_BYTES=000 APR_MAX_BUNDLE_BYTES= APR_MAX_BUNDLE_BYTES=1234567890; do
+        capture_streams env "$setting" bash "$APR_SCRIPT" robot queue add 3 --compact
+        [[ "$CAPTURED_STATUS" == 4 ]]
+        jq -e '.ok==false and .code=="config_error"' <<< "$CAPTURED_STDOUT"
+    done
+    [[ ! -e .apr/queue/default.events.jsonl && ! -e "$APR_QUEUE_PROBES" ]]
+}
+
 @test "queue privacy: deferred and manually queued reviews preserve explicitly enabled redaction" {
     queue_test_producer always_busy
     export APR_REDACT=1 APR_QUEUE_REDACT_LOG="$TEST_DIR/redaction-policy"
