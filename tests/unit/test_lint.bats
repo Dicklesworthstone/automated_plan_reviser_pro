@@ -104,6 +104,54 @@ EOF
     assert_json_value "$CAPTURED_STDOUT" .code attachment_mismatch
 }
 
+@test "lint credentials: fine-grained GitHub tokens are blocked before an actual provider launch" {
+    lint_fixture
+    local token; printf -v token 'github_pat_%082d' 19
+    printf 'Training fixture github_pat_short, then %s.\n' "$token" >> SPEC.md
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 0 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e 'any(.warnings[];.source.file=="SPEC.md" and .details.hits==[{line:9,family:"github_token"}])' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --fail-on-warn --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -f "$APR_LINT_PRODUCERS" && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    assert_json_value "$CAPTURED_STDOUT" .code validation_failed
+}
+
+@test "lint credentials: diagnostics hide private key body lines and identify ordinary later errors" {
+    lint_fixture
+    cat >> .apr/workflows/default.yaml <<'EOF'
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  SensitiveBody {{CHANGE}}
+  -----END OPENSSH PRIVATE KEY-----
+  Public {{SPEC}}
+EOF
+    capture_streams bash "$APR_SCRIPT" lint 1 --json
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *SensitiveBody* ]]
+    jq -e 'any(.errors[].details.hits[]?; .text=="[credential-bearing line omitted]") and
+        any(.errors[].details.hits[]?; .text|contains("Public {{SPEC}}"))' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -ne 0 && ! -f "$APR_LINT_PRODUCERS" &&
+        "$CAPTURED_STDOUT$CAPTURED_STDERR" != *SensitiveBody* && "$CAPTURED_STDERR" == *'Public {{SPEC}}'* ]]
+}
+
+@test "lint credentials: redaction rejects private workflow paths before metadata or bypass diagnostics can echo them" {
+    lint_fixture
+    export APR_REDACT=1
+    local token; printf -v token 'github_pat_%082d' 21
+    sed -i "s|SPEC.md|missing-$token.md|" .apr/workflows/default.yaml
+    capture_streams bash "$APR_SCRIPT" robot lint 1 --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e '.code=="config_error" and .data.resolved=={}' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" robot run 1 --no-lint --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -f "$APR_LINT_PRODUCERS" && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    jq -e '.code=="config_error" and .data.kind=="workflow_config"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" run 1 --show-manifest
+    [[ "$CAPTURED_STATUS" -eq 4 && "$CAPTURED_STDOUT$CAPTURED_STDERR" != *"$token"* ]]
+    if [[ -d .apr/rounds ]]; then
+        run grep -RF -- "$token" .apr/rounds
+        [[ "$status" -eq 1 ]]
+    fi
+}
+
 @test "lint policies: fenced examples pass and outside placeholders retain precise failures" {
     local prompt=$'A useful review.\n```bash\n${EXAMPLE} {{README}} TODO: example\n```\nDone.'
     capture_streams prompt_quality_check "$prompt" '' example

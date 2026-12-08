@@ -2174,7 +2174,7 @@ prepared. The provider’s receipt of the prompt is a separate observation.
 
 Lint scans the assembled prompt and selected outgoing documents for common
 credential formats, including private-key headers, AWS access key IDs, API and
-GitHub tokens, Slack tokens, and bearer authorization headers. Each warning
+GitHub tokens (classic and fine-grained), Slack tokens, and bearer authorization headers. Each warning
 identifies the input, line, and credential family. JSON includes up to eight
 matching lines per input as line numbers and family names. Fenced examples
 are scanned because their contents also go to Oracle. Auto-trim scans the
@@ -2196,6 +2196,9 @@ The run retains those prepared bytes for replay. With the same setting,
 `apr integrate` and `apr robot integrate` mask credentials in the selected
 review before exporting the coding-agent prompt, including reviews archived
 before redaction was enabled. Project files and archived answers remain untouched.
+If a workflow setting such as a document path, output directory or model name
+contains a recognized credential, APR stops before exposing the value in
+diagnostics or run metadata. Move the credential out of that setting and retry.
 Review the rendered bundle for credentials outside these patterns.
 
 Models outside `5.2 Thinking`/`gpt-5.2-pro` and missing or lighter thinking time

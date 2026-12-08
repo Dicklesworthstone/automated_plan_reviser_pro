@@ -44,6 +44,8 @@ done
 if [[ "$APR_BUNDLE_TEST_MODE" == fail ]]; then
     printf 'Review incomplete.\n' > "$output"
     printf '%s\n' 'Provider connection failed.' \
+        "accounting detail: $(printf 'github_pat_%082d' 29)" \
+        "accounting detail: $(printf 'AKIA%016d' 29)" \
         'Authorization: Bearer PRIVATE_BEARER_SECRET' \
         '--remote-token PRIVATE_ORIGINAL_TOKEN' \
         'cookie: PRIVATE_COOKIE_SECRET' \
@@ -108,6 +110,8 @@ bundle_reference() { jq -r '"run:"+.workflow+":"+.run_id' .apr/rounds/default/ro
     grep -q 'diagnostic code 7' "$path/stderr.log"
     grep -q 'redacted credential-bearing diagnostic' "$path/stderr.log"
     grep -q 'redacted private key block' "$path/stderr.log"
+    run grep -F -e "$(printf 'github_pat_%082d' 29)" -e "$(printf 'AKIA%016d' 29)" "$path/stderr.log"
+    [[ "$status" -eq 1 ]]
     run grep -R -E 'PRIVATE_(BEARER_SECRET|ORIGINAL_TOKEN|COOKIE_SECRET|KEY_CONTENT|CONFIGURATION_SECRET)' "$path"
     [[ "$status" -eq 1 ]]
     jq -e '(.sources|length)>0 and .stdout=="not separately captured" and all(.sources[];.transformed and .included)' "$path/logs.meta.json"

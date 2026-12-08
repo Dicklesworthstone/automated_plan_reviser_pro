@@ -1391,7 +1391,7 @@ APR_CREDENTIAL_AWK='
     }
     function credential_family(s,    prefix, tail) {
         if (s ~ /-----BEGIN ([A-Z0-9]+ )*PRIVATE KEY-----/) return "private_key"
-        if (index(s,"gh") && has_token(s,"(gh[pousr]_|github_pat_)[A-Za-z0-9_]+",30)) return "github_token"
+        if ((index(s,"gh") || index(s,"github_pat_")) && has_token(s,"(gh[pousr]_|github_pat_)[A-Za-z0-9_]+",30)) return "github_token"
         if (index(s,"sk-") && has_token(s,"sk-[A-Za-z0-9_-]+",32)) return "api_key"
         if (index(s,"xox") && has_token(s,"xox[baprs]-[A-Za-z0-9-]+",24)) return "slack_token"
         if ((index(s,"AKIA") || index(s,"ASIA")) && has_token(s,"(AKIA|ASIA)[A-Z0-9]+",20,20)) return "aws_access_key"
@@ -1404,7 +1404,18 @@ APR_CREDENTIAL_AWK='
         }
         return ""
     }
-    function qc_excerpt(s) { return credential_family(s) ? "[credential-bearing line omitted]" : substr(s,1,160) }
+    # Observe every line, including lines that have no lint findings. An
+    # error inside a private-key block can contain the body but no header.
+    function private_key_context(s,    inside) {
+        inside=in_private_key
+        while (match(s,/-----(BEGIN|END) ([A-Z0-9]+ )*PRIVATE KEY-----/)) {
+            in_private_key=(substr(s,RSTART+5,5)=="BEGIN")
+            if (in_private_key) inside=1
+            s=substr(s,RSTART+RLENGTH)
+        }
+        return inside
+    }
+    function qc_excerpt(s) { return (private_line || credential_family(s)) ? "[credential-bearing line omitted]" : substr(s,1,160) }
 '
 
 apr_credential_hits() {
@@ -1497,6 +1508,7 @@ prompt_quality_check() {
         -v allow="${APR_QC_ALLOW_TOKENS:-}" "$APR_CREDENTIAL_AWK"'
         BEGIN {n=split(allow,allowed,"\n");fence="";width=0;hits=0}
         {
+            private_line=private_key_context($0)
             line=$0;mark=line;sub(/^ ? ? ?/,"",mark)
             # APR directives must never reach the provider unexpanded, even
             # inside examples or when ordinary placeholder checks are relaxed.
@@ -1553,7 +1565,8 @@ prompt_quality_check() {
 
         cfg_hits=""
         if [[ -n "$config_path" && -f "$config_path" ]]; then
-            cfg_hits=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK$APR_CREDENTIAL_AWK"'hits < 8 && (index($0,"{{") || index($0,"}}")) { printf "  %s:%d: %s\n", FILENAME, NR, qc_excerpt($0); hits++ }' "$config_path")
+            cfg_hits=$(awk "$APR_CREDENTIAL_AWK"'{private_line=private_key_context($0)}'"$WORKFLOW_MAPPING_SCOPE_AWK"'
+                hits < 8 && (index($0,"{{") || index($0,"}}")) { printf "  %s:%d: %s\n", FILENAME, NR, qc_excerpt($0); hits++ }' "$config_path")
         fi
 
         PROMPT_QC_DETAILS=$(
@@ -2859,7 +2872,7 @@ get_config_value() {
     local key="$1"
     local config_file="$2"
     # Handle both top-level and nested YAML keys while ignoring block scalar content.
-    awk -v key="$key" "$WORKFLOW_MAPPING_SCOPE_AWK"'
+    awk -v key="$key" -v protect="${APR_REDACT:-0}" "$WORKFLOW_MAPPING_SCOPE_AWK$APR_CREDENTIAL_AWK"'
         function indent_len(line) { match(line, /^[[:space:]]*/); return RLENGTH }
         BEGIN { in_block = 0; block_indent = 0 }
         {
@@ -2896,6 +2909,13 @@ get_config_value() {
                     } else if(c=="#" && i>1 && substr(line,i-1,1)~/[[:space:]]/) {line=substr(line,1,i-1);break}
                 }
                 sub(/[[:space:]]*$/, "", line)
+                # Routing values must remain literal to select the right
+                # inputs, model and output. Refuse before a caller can echo
+                # one in a missing-file error, a lint result or a run record.
+                if (protect==1 && credential_family(line)!="") {
+                    print "Redaction cannot safely use a credential-bearing workflow setting: " key > "/dev/stderr"
+                    exit 4
+                }
                 print line
                 exit
             }
@@ -3592,7 +3612,7 @@ validation_add_finding() {
 # settings are valid. Never inspect prompt prose or log scalar values here.
 validate_workflow_keys() {
     local config="$1" findings kind key line expected
-    findings=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK"'
+    findings=$(awk "$WORKFLOW_MAPPING_SCOPE_AWK$APR_CREDENTIAL_AWK"'
         BEGIN {
             split("name description documents oracle rounds lint template template_with_impl template_directives", root)
             for (i in root) group[root[i]] = "root"
@@ -3618,7 +3638,7 @@ validate_workflow_keys() {
             while (depth && indent <= levels[depth]) depth--
             parent = depth ? parents[depth] : "root"
             if (value ~ /^[|>][-+]?[[:space:]]*(#.*)?$/) { block = 1; block_indent = indent }
-            if (!(key in group)) print "unknown", key, NR, "-"
+            if (!(key in group)) print "unknown", (credential_family(key)!="" ? "[credential-bearing-key]" : key), NR, "-"
             else {
                 if (key in seen) print "duplicate", key, NR, seen[key]
                 else seen[key] = NR
@@ -4208,6 +4228,19 @@ validation_apply_resolved() {
     for ((index=0;index<${#names[@]};index++));do
         value=$(jq -r --arg key "${keys[index]}" '.resolved[$key]+"."' <<< "$result") || return "$EXIT_CONFIG_ERROR"
         printf -v "${names[index]}" '%s' "${value%.}"
+    done
+}
+
+# Manifest previews and explicitly bypassed runs still need readable, safe
+# routing values. Propagate a failed scalar read before selecting defaults.
+read_run_config() {
+    local config="$1" index value
+    local keys=(readme spec implementation model thinking_time output_dir impl_every_n)
+    local names=(readme_path spec_path impl_path model thinking_time output_dir impl_every_n)
+    for ((index=0; index<${#keys[@]}; index++)); do
+        value=$(get_config_value "${keys[index]}" "$config") || return "$EXIT_CONFIG_ERROR"
+        value=$(yaml_unquote "$value") || return "$EXIT_CONFIG_ERROR"
+        printf -v "${names[index]}" '%s' "$value"
     done
 }
 
@@ -6443,7 +6476,7 @@ cmd_replay() {
 # lines before taking a bounded excerpt; never parse browser/session files.
 # Retained prompt/documents are deliberately exact and are not secret-scanned.
 apr_bundle_log_excerpt() {
-    LC_ALL=C awk '
+    LC_ALL=C awk "$APR_CREDENTIAL_AWK"'
         BEGIN {
             limit=64; width=1000
             names[1]="ORACLE_REMOTE_TOKEN"; names[2]="OPENAI_API_KEY"
@@ -6466,6 +6499,7 @@ apr_bundle_log_excerpt() {
             if (lower ~ /authorization[[:space:]]*[:=]|bearer[[:space:]]+|(^|[^a-z])(cookie|set-cookie)[[:space:]]*[:=]/ ||
                 lower ~ /(remote[-_]?token|api[-_]?key|access[-_]?token|password|secret)[^a-z0-9]*[:=]/ ||
                 lower ~ /--(remote-token|api-key|access-token|password|secret)([[:space:]=]|$)/ ||
+                credential_family(line)!="" ||
                 line ~ /(ghp_|gho_|ghu_|ghs_|github_pat_|xox[baprs]-|sk-)[A-Za-z0-9_-]{12,}/ ||
                 line ~ /(AKIA|ASIA)[A-Z0-9]{16}/ ||
                 lower ~ /https?:\/\/[^[:space:]\/]+@/) sensitive=1
@@ -9082,13 +9116,7 @@ run_round() (
     if [[ "${APR_NO_LINT:-0}" != 1 && ( "$show_manifest" != true || "$size_mode" != strict ) ]];then
         validation_apply_resolved "$APR_RUN_VALIDATION" || return $?
     else
-    readme_path=$(yaml_unquote "$(get_config_value "readme" "$config_path")")
-    spec_path=$(yaml_unquote "$(get_config_value "spec" "$config_path")")
-    impl_path=$(yaml_unquote "$(get_config_value "implementation" "$config_path")")
-    model=$(yaml_unquote "$(get_config_value "model" "$config_path")")
-    output_dir=$(yaml_unquote "$(get_config_value "output_dir" "$config_path")")
-    impl_every_n=$(yaml_unquote "$(get_config_value "impl_every_n" "$config_path")")
-    thinking_time=$(yaml_unquote "$(get_config_value "thinking_time" "$config_path")")
+        read_run_config "$config_path" || { apr_emit_error_code_tag config_error; return "$EXIT_CONFIG_ERROR"; }
     fi
 
     # Auto-include implementation every N rounds if configured
@@ -13287,13 +13315,10 @@ robot_run() (
     if [[ "${APR_NO_LINT:-0}" != 1 ]];then
         validation_apply_resolved "$local_validation" || return $?
     else
-    readme_path=$(yaml_unquote "$(get_config_value "readme" "$config_path")")
-    spec_path=$(yaml_unquote "$(get_config_value "spec" "$config_path")")
-    impl_path=$(yaml_unquote "$(get_config_value "implementation" "$config_path")")
-    model=$(yaml_unquote "$(get_config_value "model" "$config_path")")
-    output_dir=$(yaml_unquote "$(get_config_value "output_dir" "$config_path")")
-    impl_every_n=$(yaml_unquote "$(get_config_value "impl_every_n" "$config_path")")
-    thinking_time=$(yaml_unquote "$(get_config_value "thinking_time" "$config_path")")
+        if ! read_run_config "$config_path"; then
+            robot_fail config_error '{"kind":"workflow_config"}' "Repair the workflow settings before submission"
+            return $?
+        fi
     fi
 
     # Auto-include implementation every N rounds if configured
