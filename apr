@@ -4672,7 +4672,9 @@ cmd_workflow() {
 # record; mutations recover it only from one exact retained pending event.
 readonly APR_QUEUE_MAX_BATCH_ROUNDS=100
 # Materialize logical requests from one committed range event. The same IDs
-# are used in the admission receipt, FIFO state and analytics.
+# are used in the admission receipt, FIFO state and analytics. Single quotes
+# keep jq's variables literal until the filter is evaluated.
+# shellcheck disable=SC2016
 readonly APR_QUEUE_REQUESTS_JQ='
     def queue_requests:
         if .event=="enqueue_range" then
@@ -4693,6 +4695,8 @@ queue_validate_events() {
             (.workflow|type=="string" and test("^[A-Za-z0-9_][A-Za-z0-9._-]*$")) and
             (.entry_id|type=="string" and test("^[A-Za-z0-9_.-]+$")) and
             (.event_id|type=="string" and length>0) and
+            ((has("request_id")|not) or (.event=="enqueue_range" and
+                (.request_id|type=="string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\\z")))) and
             ((has("pinned_inputs_sha256")|not) or
                 (.event=="enqueue" and (.pinned_inputs_sha256|digest) and has("deferred_policy"))) and
             (if (.event|IN("enqueue","enqueue_range")) then (.round|natural) and (.include_impl|type=="boolean") and
@@ -4782,6 +4786,10 @@ queue_fold() {
                 ($event[$key]==null or $prior[$key]==null or $event[$key]==$prior[$key]));
         # Track each request by ID during replay; restore original enqueue
         # order once when producing the public array.
+        [.events[]|select(.event=="enqueue_range")] as $batches |
+        if ($batches|map(.entry_id)|length!=(unique|length)) or
+           ($batches|map(.request_id // empty)|length!=(unique|length))
+        then error("duplicate range admission identity") else . end |
         .events |= map(queue_requests) |
         [.events[] | select(.event=="enqueue").entry_id] as $fifo |
         reduce .events[] as $event ({};
@@ -4866,6 +4874,23 @@ queue_append_event() (
     queue_recover_tail "$workflow" "$loaded" || return $?
     loaded=$(queue_load "$workflow") || return $?
     state=$(queue_fold <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
+    if [[ "$event" == enqueue_range ]] && jq -e 'has("request_id")' <<< "$payload" >/dev/null; then
+        # Compare the immutable admission inside the same lock that appends it.
+        # The mutable child states may already be canceled, retried or finished.
+        local prior
+        prior=$(jq -c --argjson request "$payload" 'first(.events[]|select(.event=="enqueue_range" and .request_id==$request.request_id)) // empty' \
+            <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
+        if [[ -n "$prior" ]]; then
+            if jq -e --argjson request "$payload" \
+                'del(.entry_id,.event,.ts,.workflow,.schema_version,.sequence,.event_id)==$request' <<< "$prior" >/dev/null; then
+                jq -c '.+{reused:true}' <<< "$prior"
+                return $?
+            fi
+            print_error "This request ID already belongs to a different range or set of options"
+            jq -c '{kind:"request_id_conflict",code:"validation_failed",request_id,batch_id:.entry_id,first_round:.round,last_round}' <<< "$prior"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+    fi
     current=$(jq -r --arg id "$entry_id" '.[]|select(.entry_id==$id)|.status' <<< "$state") || return "$EXIT_CONFIG_ERROR"
     case "$event" in
         enqueue|enqueue_range) [[ -z "$current" ]] || return "$EXIT_BUSY_ERROR" ;;
@@ -4880,7 +4905,7 @@ queue_append_event() (
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
         if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_policy,request_sha256,redact,accepted_inputs,pinned_inputs_sha256}
-        elif $event=="enqueue_range" then {round,last_round,include_impl,strict_lint,request_policy,redact}
+        elif $event=="enqueue_range" then {round,last_round,include_impl,strict_lint,request_policy,redact,request_id}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -5782,13 +5807,20 @@ queue_manual_payload() {
 
 cmd_queue() {
     local action="${1:-status}" workflow="${WORKFLOW:-default}" result=0 data='{}' code=ok maximum=0 round id
-    local allow_harvest=false payload pin_inputs=false batch=false
+    local allow_harvest=false payload pin_inputs=false batch=false request_id='' keyed=false
     [[ "$#" -eq 0 ]] || shift
+    if [[ "$action" == add && "$#" -eq 3 ]]; then
+        if [[ "$2" == --request-id ]]; then request_id="$3"; keyed=true; set -- "$1"
+        elif [[ "$1" == --request-id ]]; then request_id="$2"; keyed=true; set -- "$3"; fi
+    fi
     if ! command -v jq >/dev/null 2>&1; then print_error "Queue commands require jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"; fi
     if [[ "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
         print_error "Queue commands do not accept preview/render/copy flags; use lint or run --show-manifest before queueing"
         result=$EXIT_USAGE_ERROR
     elif ! is_valid_workflow_name "$workflow"; then result=$EXIT_USAGE_ERROR
+    elif [[ "$keyed" == true && ( "${1:-}" != *..* || ! "$request_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ) ]]; then
+        print_error "Use --request-id with a round range and a 1–128 character identifier starting with a letter or digit (letters, digits, dots, underscores and hyphens)"
+        result=$EXIT_USAGE_ERROR
     elif [[ "$action" == add && ( "${1:-}" == *..* || "${2:-}" == *..* ) ]]; then
         batch=true
         local first last record
@@ -5801,13 +5833,16 @@ cmd_queue() {
                 print_error "Select an ascending range of at most $APR_QUEUE_MAX_BATCH_ROUNDS rounds"
                 result=$EXIT_USAGE_ERROR
             elif [[ ! -d "$CONFIG_DIR" ]]; then result=$EXIT_CONFIG_ERROR; code=not_configured
-            elif payload=$(queue_manual_payload "$first" | jq -ce --argjson last "$last" '.+{last_round:$last}'); then
+            elif payload=$(queue_manual_payload "$first" | jq -ce --argjson last "$last" --arg key "$request_id" \
+                '.+{last_round:$last} + (if $key=="" then {} else {request_id:$key} end)'); then
                 id="batch-$(date -u +%Y%m%dT%H%M%SZ)-${BASHPID:-$$}-${RANDOM}-${RANDOM}"
                 record=$(queue_mutate "$workflow" enqueue_range "$id" "$payload") || result=$?
                 if [[ "$result" == 0 ]]; then
                     data=$(jq -c "$APR_QUEUE_REQUESTS_JQ"'
                         {workflow,batch_id:.entry_id,first_round:.round,last_round,count:(.last_round-.round+1),
-                         entries:[queue_requests|{round,entry_id,result_target:("queue:"+.workflow+":"+.entry_id)}]}' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+                         entries:[queue_requests|{round,entry_id,result_target:("queue:"+.workflow+":"+.entry_id)}]} +
+                         (if has("request_id") then {request_id,reused:(.reused // false)} else {} end)' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+                elif [[ -n "$record" ]]; then data="$record"
                 fi
             else result=$EXIT_CONFIG_ERROR; fi
         fi
@@ -5874,7 +5909,9 @@ cmd_queue() {
     elif [[ "$result" -ne 0 ]]; then
         print_error "Queue $action: $code (status $result)"; apr_emit_error_code_tag "$code"
     elif [[ "$batch" == true ]]; then
-        print_success "Queued $(jq -r .count <<< "$data") rounds for $workflow"
+        if jq -e '.reused==true' <<< "$data" >/dev/null; then
+            print_success "Found the original receipts for $(jq -r .count <<< "$data") rounds in $workflow"
+        else print_success "Queued $(jq -r .count <<< "$data") rounds for $workflow"; fi
         jq -r '.entries[]|"Round \(.round): apr result \(.result_target)"' <<< "$data" >&2
     elif [[ "$action" == add ]]; then print_success "Queued $(jq -r .entry_id <<< "$data") for $workflow round $(jq -r .round <<< "$data"). Collect it with apr result $(jq -r .result_target <<< "$data")"
     elif [[ "$action" == cancel ]]; then print_success "Canceled $id; history and any active worker retained"
@@ -14258,7 +14295,7 @@ robot_help() {
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             result: "Retrieve a verified run, queue or recovery answer, optionally waiting for completion",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
-            queue: "Persistent FIFO queue: add <round> [--pin-inputs] or add FIRST..LAST, status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
+            queue: "Persistent FIFO queue: add <round> [--pin-inputs] or add FIRST..LAST [--request-id KEY], status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",
@@ -14375,11 +14412,11 @@ cmd_robot() {
                 [[ "$robot_cmd" == workflow ]] || { robot_fail usage_error '{}' "Migration options require workflow migrate"; return $?; }
                 robot_args+=("$1"); shift
                 ;;
-            --once|--until-empty|--max|--recover|--pin-inputs)
+            --once|--until-empty|--max|--recover|--pin-inputs|--request-id)
                 if [[ "$robot_cmd" != queue ]]; then robot_fail usage_error '{}' "Queue option requires the queue command"; return $?; fi
                 robot_args+=("$1")
-                if [[ "$1" == --max ]]; then
-                    [[ -n "${2:-}" ]] || { robot_fail usage_error '{}' "--max requires a positive integer"; return $?; }
+                if [[ "$1" == --max || "$1" == --request-id ]]; then
+                    [[ -n "${2:-}" ]] || { robot_fail usage_error '{}' "$1 requires a value"; return $?; }
                     robot_args+=("$2"); shift
                 fi
                 shift
@@ -14911,11 +14948,11 @@ main() {
                 [[ "$command" == workflow ]] || { print_error "Migration options require workflow migrate"; return "$EXIT_USAGE_ERROR"; }
                 positional_args+=("$1"); shift
                 ;;
-            --once|--until-empty|--max|--recover|--pin-inputs)
+            --once|--until-empty|--max|--recover|--pin-inputs|--request-id)
                 if [[ "$command" != queue ]]; then print_error "Queue option requires the queue command"; return "$EXIT_USAGE_ERROR"; fi
                 positional_args+=("$1")
-                if [[ "$1" == --max ]]; then
-                    [[ -n "${2:-}" ]] || { print_error "--max requires a positive integer"; return "$EXIT_USAGE_ERROR"; }
+                if [[ "$1" == --max || "$1" == --request-id ]]; then
+                    [[ -n "${2:-}" ]] || { print_error "$1 requires a value"; return "$EXIT_USAGE_ERROR"; }
                     positional_args+=("$2"); shift
                 fi
                 shift

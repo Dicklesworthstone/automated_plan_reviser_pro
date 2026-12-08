@@ -2123,6 +2123,16 @@ Every round inherits the options supplied at admission. The runner reads the
 current workflow and documents when it reaches each round, so changes between
 reviews are included. Queueing the range starts no reviews.
 
+For retryable automation, supply a stable request ID, for example
+`apr robot queue add 1..70 --request-id nightly-2026-12-08 --compact`. If
+the response is lost, repeat the command with the same range and options.
+APR returns the original receipts with `data.reused=true`, including for
+rounds already completed or canceled. A conflicting request with the same ID
+returns `validation_failed` and `data.kind="request_id_conflict"`. Each
+workflow has its own IDs. Use 1–128 letters, digits, dots, underscores or
+hyphens, starting with a letter or digit. The ID is visible in queue history.
+Omitting the option requests a new batch each time.
+
 All commands accept `--workflow NAME`. Human `--json` emits raw data; robot
 commands use `ok/code/data/hint/meta`. Local lint returns typed `errors[]` and
 `warnings[]`, source paths, resolved document selection and observed hashes.

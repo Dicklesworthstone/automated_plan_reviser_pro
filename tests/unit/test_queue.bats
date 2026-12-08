@@ -1815,3 +1815,92 @@ queue_result_interrupted_controller() {
     bash "$APR_SCRIPT" queue status --json | jq -e '.counts.queued==20 and
         ([.entries[].round] as $rounds | $rounds==[range(1;21)] or $rounds==([range(11;21)]+[range(1;11)]))'
 }
+
+@test "keyed range: concurrent callers receive one original set of 70 receipts" {
+    queue_test_workflow
+    bash "$APR_SCRIPT" queue add 01..070 --request-id nightly.42 --json > "$TEST_DIR/one" &
+    local one=$!
+    bash "$APR_SCRIPT" robot queue add --request-id nightly.42 1..70 --compact > "$TEST_DIR/two" &
+    local two=$!
+    wait "$one"; wait "$two"
+    jq -se '.[0] as $a|.[1].data as $b|$a.batch_id==$b.batch_id and $a.entries==$b.entries and
+        $a.request_id=="nightly.42" and $b.request_id==$a.request_id and ([$a.reused,$b.reused]|sort)==[false,true] and ($a.entries|length)==70' "$TEST_DIR/one" "$TEST_DIR/two"
+    jq -se 'length==1 and .[0].event=="enqueue_range" and .[0].request_id=="nightly.42"' .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" queue status --json | jq -e '.counts.queued==70'
+    [[ ! -e "$APR_QUEUE_PROBES" ]]
+}
+
+@test "keyed range: a lost acknowledgement preserves canceled and paid rounds across re-admission" {
+    queue_test_producer require_binding
+    bash "$APR_SCRIPT" robot queue add 3..4 --request-id deployment-1 --compact > "$TEST_DIR/ack"
+    local id canceled done_ref
+    id=$(jq -er .data.entries[0].entry_id "$TEST_DIR/ack")
+    canceled=$(jq -er .data.entries[0].result_target "$TEST_DIR/ack")
+    done_ref=$(jq -er .data.entries[1].result_target "$TEST_DIR/ack")
+    bash "$APR_SCRIPT" queue cancel "$id" --json >/dev/null
+    bash "$APR_SCRIPT" robot queue run --once --compact | jq -e '.ok and .data.counts.done==1 and .data.counts.canceled==1'
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/settled"
+    bash "$APR_SCRIPT" robot queue add 3..4 --request-id deployment-1 --compact | jq -e --slurpfile old "$TEST_DIR/ack" '
+        .ok and .data.reused and .data.entries==$old[0].data.entries and .data.batch_id==$old[0].data.batch_id'
+    cmp .apr/queue/default.events.jsonl "$TEST_DIR/settled"
+    capture_streams bash "$APR_SCRIPT" robot result "$canceled" --compact
+    [[ "$CAPTURED_STATUS" == 1 ]]
+    jq -e '.code=="canceled"' <<< "$CAPTURED_STDOUT"
+    bash "$APR_SCRIPT" result "$done_ref" > "$TEST_DIR/obtained"
+    cmp .apr/rounds/default/round_4.md "$TEST_DIR/obtained"
+    [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
+}
+
+@test "keyed range: mismatched range and execution policies reject reuse while independent workflows admit the key" {
+    queue_test_workflow
+    export APR_REQUIRE_ACK=1 APR_MAX_BUNDLE_BYTES=50000
+    bash "$APR_SCRIPT" queue add 1..4 --request-id approved --include-impl --json > "$TEST_DIR/first"
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/approved"
+    local change
+    for change in range impl budget strict; do
+        case "$change" in
+            range) capture_streams bash "$APR_SCRIPT" robot queue add 1..5 --request-id approved --include-impl --compact ;;
+            impl) capture_streams bash "$APR_SCRIPT" robot queue add 1..4 --request-id approved --compact ;;
+            budget) capture_streams env APR_MAX_BUNDLE_BYTES=50001 bash "$APR_SCRIPT" robot queue add 1..4 --request-id approved --include-impl --compact ;;
+            strict) capture_streams bash "$APR_SCRIPT" robot queue add 1..4 --request-id approved --include-impl --fail-on-warn --compact ;;
+        esac
+        [[ "$CAPTURED_STATUS" == 4 ]]
+        jq -e --slurpfile first "$TEST_DIR/first" '.code=="validation_failed" and .data.kind=="request_id_conflict" and .data.batch_id==$first[0].batch_id' <<< "$CAPTURED_STDOUT"
+        cmp .apr/queue/default.events.jsonl "$TEST_DIR/approved"
+    done
+    bash "$APR_SCRIPT" queue add 1..5 --request-id approved -w different --json | jq -e '.workflow=="different" and .reused==false'
+    bash "$APR_SCRIPT" queue add 1..4 --include-impl --json | jq -e --slurpfile first "$TEST_DIR/first" '.batch_id!=$first[0].batch_id and (has("reused")|not)'
+    [[ ! -e "$APR_QUEUE_PROBES" ]]
+}
+
+@test "keyed range: recovery of a torn first append returns the original receipts without a duplicate record" {
+    queue_test_workflow
+    bash "$APR_SCRIPT" queue add 1..70 --request-id nightly --json > "$TEST_DIR/lost"
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/full"
+    head -c 90 "$TEST_DIR/full" > .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" robot queue add 1..70 --request-id nightly --compact | jq -e --slurpfile original "$TEST_DIR/lost" '
+        .ok and .data.reused and .data.entries==$original[0].entries'
+    cmp "$TEST_DIR/full" .apr/queue/default.events.jsonl
+}
+
+@test "keyed range: ambiguous batch identity and invalid keys fail closed" {
+    queue_test_workflow
+    local key
+    for key in '/path' 'two words' '.leading' "$(printf '%0130d' 1)"; do
+        capture_streams bash "$APR_SCRIPT" robot queue add 1..2 --request-id "$key" --compact
+        [[ "$CAPTURED_STATUS" == 2 ]]; jq -e '.code=="usage_error"' <<< "$CAPTURED_STDOUT"
+    done
+    capture_streams bash "$APR_SCRIPT" robot queue add 1 --request-id one --compact
+    [[ "$CAPTURED_STATUS" == 2 && ! -e .apr/queue/default.events.jsonl ]]
+    bash "$APR_SCRIPT" queue add 1..2 --request-id one --json >/dev/null
+    bash "$APR_SCRIPT" queue add 3..4 --request-id two --json >/dev/null
+    cp .apr/queue/default.events.jsonl "$TEST_DIR/original"
+    local member
+    for member in entry_id request_id; do
+        jq -cs --arg k "$member" '.[1][$k]=.[0][$k] | .[]' "$TEST_DIR/original" > .apr/queue/default.events.jsonl
+        cp .apr/queue/default.events.jsonl "$TEST_DIR/ambiguous"
+        capture_streams bash "$APR_SCRIPT" robot queue add 1..2 --request-id one --compact
+        [[ "$CAPTURED_STATUS" == 4 ]]; jq -e '.code=="config_error"' <<< "$CAPTURED_STDOUT"
+        cmp "$TEST_DIR/ambiguous" .apr/queue/default.events.jsonl
+    done
+}
