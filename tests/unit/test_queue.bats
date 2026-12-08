@@ -1726,3 +1726,92 @@ queue_result_interrupted_controller() {
     cmp .apr/queue/default.events.jsonl "$TEST_DIR/uncertain-history"
     [[ $(cat "$APR_QUEUE_COUNT") == 1 ]]
 }
+
+@test "queue range: one atomic event admits 70 FIFO requests with their individual receipts and policies" {
+    queue_test_workflow
+    bash "$APR_SCRIPT" queue add 90 --json > "$TEST_DIR/prior"
+    APR_REQUIRE_ACK=1 APR_SIZE_POLICY=auto-trim bash "$APR_SCRIPT" robot queue add 00001..0070 --include-impl --fail-on-warn --compact > "$TEST_DIR/batch"
+    jq -e '.ok and (.data|.first_round==1 and .last_round==70 and .count==70 and .workflow=="default" and
+        [.entries[].round]==[range(1;71)] and ([.entries[].entry_id]|unique|length)==70 and
+        all(.entries[];.result_target=="queue:default:"+.entry_id))' "$TEST_DIR/batch"
+    bash "$APR_SCRIPT" queue add 0 --json > "$TEST_DIR/after"
+    jq -se 'map(.event)==["enqueue","enqueue_range","enqueue"] and map(.sequence)==[1,2,3]' .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" robot queue status --compact | jq -e --slurpfile batch "$TEST_DIR/batch" '
+        .data.counts.queued==72 and (.data.entries|map(.round))==([90]+[range(1;71)]+[0]) and
+        (.data.entries[1:71]|map(.entry_id))==($batch[0].data.entries|map(.entry_id)) and
+        all(.data.entries[1:71][];.include_impl and .strict_lint and .request_policy.require_ack and .request_policy.mode=="auto-trim")'
+    metrics_execution_queue default | jq -se 'any(.[];.kind=="queue" and (.data|length)==72 and
+        all(.data[];.queued_at|type=="string"))'
+    [[ ! -e "$APR_QUEUE_PROBES" && ! -e "$APR_QUEUE_NETWORK" ]]
+}
+
+@test "queue range: cancellation and paid answers stay bound to individual rounds" {
+    queue_test_producer require_binding
+    bash "$APR_SCRIPT" robot queue add 1..3 --compact > "$TEST_DIR/receipts"
+    local middle middle_ref first third
+    first=$(jq -er .data.entries[0].result_target "$TEST_DIR/receipts")
+    middle=$(jq -er .data.entries[1].entry_id "$TEST_DIR/receipts")
+    middle_ref=$(jq -er .data.entries[1].result_target "$TEST_DIR/receipts")
+    third=$(jq -er .data.entries[2].result_target "$TEST_DIR/receipts")
+    bash "$APR_SCRIPT" queue cancel "$middle" --json >/dev/null
+    bash "$APR_SCRIPT" robot queue run --until-empty --compact | jq -e '.ok and .data.counts.done==2 and .data.counts.canceled==1'
+    [[ $(cat "$APR_QUEUE_COUNT") == 2 && $(cat "$APR_QUEUE_STARTS") == $'apr-default-round-1\napr-default-round-3' ]]
+    bash "$APR_SCRIPT" result "$first" > "$TEST_DIR/first-answer.md"
+    bash "$APR_SCRIPT" result "$third" > "$TEST_DIR/third-answer.md"
+    cmp .apr/rounds/default/round_1.md "$TEST_DIR/first-answer.md"
+    cmp .apr/rounds/default/round_3.md "$TEST_DIR/third-answer.md"
+    capture_streams bash "$APR_SCRIPT" robot result "$middle_ref" --compact
+    [[ "$CAPTURED_STATUS" == 1 ]]
+    jq -e '.code=="canceled" and (.data|has("answer")|not)' <<< "$CAPTURED_STDOUT"
+}
+
+@test "queue range: malformed ranges and policy errors cannot publish a partial batch" {
+    queue_test_workflow
+    local span
+    for span in 3..1 0..100 0..1000000000 ..2 -1..0 1...2 1..2..3; do
+        capture_streams bash "$APR_SCRIPT" robot queue add "$span" --compact
+        [[ "$CAPTURED_STATUS" == 2 ]]
+        jq -e '.code=="usage_error"' <<< "$CAPTURED_STDOUT"
+    done
+    capture_streams bash "$APR_SCRIPT" robot queue add 1..4 --pin-inputs --compact
+    [[ "$CAPTURED_STATUS" == 2 ]]
+    jq -e '.code=="usage_error"' <<< "$CAPTURED_STDOUT"
+    capture_streams bash "$APR_SCRIPT" queue add --pin-inputs 1..4 --json
+    [[ "$CAPTURED_STATUS" == 2 && ! -e .apr/queue/default.events.jsonl ]]
+    capture_streams env APR_SIZE_POLICY=unknown bash "$APR_SCRIPT" robot queue add 1..4 --compact
+    [[ "$CAPTURED_STATUS" == 4 ]]
+    jq -e '.code=="config_error"' <<< "$CAPTURED_STDOUT"
+    [[ ! -e .apr/queue/default.events.jsonl ]]
+    bash "$APR_SCRIPT" queue add 00..099 --json | jq -e '.count==100 and .first_round==0 and .last_round==99'
+    bash "$APR_SCRIPT" queue add 999999999..999999999 --json | jq -e '.count==1 and .entries[0].round==999999999'
+    bash "$APR_SCRIPT" queue status --json | jq -e '.counts.queued==101'
+}
+
+@test "queue range: an interrupted write exposes no children and the next writer recovers all receipts once" {
+    queue_test_workflow
+    bash "$APR_SCRIPT" queue add 8..12 --json > "$TEST_DIR/range-ack"
+    local journal=.apr/queue/default.events.jsonl
+    cp "$journal" "$TEST_DIR/complete-range"
+    head -c 90 "$TEST_DIR/complete-range" > "$journal"
+    cp "$journal" "$TEST_DIR/torn-range"
+    bash "$APR_SCRIPT" queue status --json | jq -e '.counts.queued==0 and (.entries|length)==0 and (.warnings|length)==1'
+    cmp "$TEST_DIR/torn-range" "$journal"
+    bash "$APR_SCRIPT" robot queue add 20 --compact >/dev/null
+    head -n 1 "$journal" > "$TEST_DIR/recovered-line"
+    cmp "$TEST_DIR/recovered-line" "$TEST_DIR/complete-range"
+    bash "$APR_SCRIPT" queue status --json | jq -e --slurpfile batch "$TEST_DIR/range-ack" '
+        .counts.queued==6 and [.entries[].round]==[8,9,10,11,12,20] and
+        (.entries[:5]|map(.entry_id))==($batch[0].entries|map(.entry_id)) and (.warnings|length)==0'
+}
+
+@test "queue range: concurrent admissions publish two contiguous FIFO groups" {
+    queue_test_workflow
+    bash "$APR_SCRIPT" robot queue add 1..10 --compact > "$TEST_DIR/group-one" &
+    local first=$!
+    bash "$APR_SCRIPT" robot queue add 11..20 --compact > "$TEST_DIR/group-two" &
+    local second=$!
+    wait "$first"; wait "$second"
+    jq -se 'length==2 and all(.[];.event=="enqueue_range") and map(.sequence)==[1,2]' .apr/queue/default.events.jsonl
+    bash "$APR_SCRIPT" queue status --json | jq -e '.counts.queued==20 and
+        ([.entries[].round] as $rounds | $rounds==[range(1;21)] or $rounds==([range(11;21)]+[range(1;11)]))'
+}

@@ -4670,8 +4670,18 @@ cmd_workflow() {
 
 # Queue history is append-only. Reads tolerate only a trailing partial/invalid
 # record; mutations recover it only from one exact retained pending event.
+readonly APR_QUEUE_MAX_BATCH_ROUNDS=100
+# Materialize logical requests from one committed range event. The same IDs
+# are used in the admission receipt, FIFO state and analytics.
+readonly APR_QUEUE_REQUESTS_JQ='
+    def queue_requests:
+        if .event=="enqueue_range" then
+            .entry_id as $batch | range(.round;.last_round+1) as $n |
+            del(.last_round) | .+{event:"enqueue",batch_id:$batch,round:$n,entry_id:($batch+"-"+($n|tostring))}
+        else . end;
+'
 queue_validate_events() {
-    jq -se '
+    jq -se --argjson max_batch "$APR_QUEUE_MAX_BATCH_ROUNDS" '
         def natural: type=="number" and .>=0 and .==floor;
         def digest: type=="string" and test("^[a-f0-9]{64}\\z");
         def byte_limit: natural and .>0 and .<1000000000;
@@ -4685,7 +4695,12 @@ queue_validate_events() {
             (.event_id|type=="string" and length>0) and
             ((has("pinned_inputs_sha256")|not) or
                 (.event=="enqueue" and (.pinned_inputs_sha256|digest) and has("deferred_policy"))) and
-            (if .event=="enqueue" then (.round|natural) and (.include_impl|type=="boolean") and
+            (if (.event|IN("enqueue","enqueue_range")) then (.round|natural) and (.include_impl|type=="boolean") and
+                (if .event=="enqueue_range" then
+                    (.last_round|natural and .<=999999999) and .last_round>=.round and
+                    .last_round-.round<$max_batch and .accepted_inputs==null and .request_sha256==null and
+                    .deferred_policy==null and .pinned_inputs_sha256==null
+                 else true end) and
                 ((has("strict_lint")|not) or (.strict_lint|type=="boolean")) and
                 ((has("redact")|not) or (.redact|type=="boolean")) and
                 ((has("request_policy")|not) or (.request_policy | type=="object" and
@@ -4761,12 +4776,13 @@ queue_load() {
 }
 
 queue_fold() {
-    jq -c '
+    jq -c "$APR_QUEUE_REQUESTS_JQ"'
         def same_binding($prior;$event):
             all(["run_id","run_record_path","ledger_path"][]; . as $key |
                 ($event[$key]==null or $prior[$key]==null or $event[$key]==$prior[$key]));
         # Track each request by ID during replay; restore original enqueue
         # order once when producing the public array.
+        .events |= map(queue_requests) |
         [.events[] | select(.event=="enqueue").entry_id] as $fifo |
         reduce .events[] as $event ({};
             $event.entry_id as $index |
@@ -4852,7 +4868,7 @@ queue_append_event() (
     state=$(queue_fold <<< "$loaded") || return "$EXIT_CONFIG_ERROR"
     current=$(jq -r --arg id "$entry_id" '.[]|select(.entry_id==$id)|.status' <<< "$state") || return "$EXIT_CONFIG_ERROR"
     case "$event" in
-        enqueue) [[ -z "$current" ]] || return "$EXIT_BUSY_ERROR" ;;
+        enqueue|enqueue_range) [[ -z "$current" ]] || return "$EXIT_BUSY_ERROR" ;;
         start|reuse) [[ "$current" == queued ]] || return "$EXIT_BUSY_ERROR" ;;
         retry) [[ "$current" == running ]] || return "$EXIT_BUSY_ERROR" ;;
         bind|finish|fail|wait|release)
@@ -4864,6 +4880,7 @@ queue_append_event() (
     pending=$(mktemp "$CONFIG_DIR/queue/.pending/$workflow/event.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     payload=$(jq -c --arg event "$event" '
         if $event=="enqueue" then {round,include_impl,strict_lint,deferred_policy,request_policy,request_sha256,redact,accepted_inputs,pinned_inputs_sha256}
+        elif $event=="enqueue_range" then {round,last_round,include_impl,strict_lint,request_policy,redact}
         elif $event=="start" then {runner_id,started_at,runner_pid,bind_before_submit}
         elif $event=="release" then {runner_id}
         elif $event=="bind" then {run_id,ledger_path,run_record_path}
@@ -5765,13 +5782,36 @@ queue_manual_payload() {
 
 cmd_queue() {
     local action="${1:-status}" workflow="${WORKFLOW:-default}" result=0 data='{}' code=ok maximum=0 round id
-    local allow_harvest=false payload pin_inputs=false
+    local allow_harvest=false payload pin_inputs=false batch=false
     [[ "$#" -eq 0 ]] || shift
     if ! command -v jq >/dev/null 2>&1; then print_error "Queue commands require jq"; apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"; fi
     if [[ "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true || "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
         print_error "Queue commands do not accept preview/render/copy flags; use lint or run --show-manifest before queueing"
         result=$EXIT_USAGE_ERROR
-    elif ! is_valid_workflow_name "$workflow"; then result=$EXIT_USAGE_ERROR; else
+    elif ! is_valid_workflow_name "$workflow"; then result=$EXIT_USAGE_ERROR
+    elif [[ "$action" == add && ( "${1:-}" == *..* || "${2:-}" == *..* ) ]]; then
+        batch=true
+        local first last record
+        if [[ "$#" != 1 || ! "$1" =~ ^0*([0-9]{1,9})\.\.0*([0-9]{1,9})$ ]]; then
+            print_error "Use queue add FIRST..LAST for a range; pinned inputs require a single round"
+            result=$EXIT_USAGE_ERROR
+        else
+            first=$((10#${BASH_REMATCH[1]})); last=$((10#${BASH_REMATCH[2]}))
+            if (( last < first || last - first >= APR_QUEUE_MAX_BATCH_ROUNDS )); then
+                print_error "Select an ascending range of at most $APR_QUEUE_MAX_BATCH_ROUNDS rounds"
+                result=$EXIT_USAGE_ERROR
+            elif [[ ! -d "$CONFIG_DIR" ]]; then result=$EXIT_CONFIG_ERROR; code=not_configured
+            elif payload=$(queue_manual_payload "$first" | jq -ce --argjson last "$last" '.+{last_round:$last}'); then
+                id="batch-$(date -u +%Y%m%dT%H%M%SZ)-${BASHPID:-$$}-${RANDOM}-${RANDOM}"
+                record=$(queue_mutate "$workflow" enqueue_range "$id" "$payload") || result=$?
+                if [[ "$result" == 0 ]]; then
+                    data=$(jq -c "$APR_QUEUE_REQUESTS_JQ"'
+                        {workflow,batch_id:.entry_id,first_round:.round,last_round,count:(.last_round-.round+1),
+                         entries:[queue_requests|{round,entry_id,result_target:("queue:"+.workflow+":"+.entry_id)}]}' <<< "$record") || return "$EXIT_CONFIG_ERROR"
+                fi
+            else result=$EXIT_CONFIG_ERROR; fi
+        fi
+    else
         case "$action" in
             add)
                 if [[ "${1:-}" == --pin-inputs ]]; then pin_inputs=true; shift
@@ -5833,6 +5873,9 @@ cmd_queue() {
         [[ "$result" -eq 0 ]] || apr_emit_error_code_tag "$code"
     elif [[ "$result" -ne 0 ]]; then
         print_error "Queue $action: $code (status $result)"; apr_emit_error_code_tag "$code"
+    elif [[ "$batch" == true ]]; then
+        print_success "Queued $(jq -r .count <<< "$data") rounds for $workflow"
+        jq -r '.entries[]|"Round \(.round): apr result \(.result_target)"' <<< "$data" >&2
     elif [[ "$action" == add ]]; then print_success "Queued $(jq -r .entry_id <<< "$data") for $workflow round $(jq -r .round <<< "$data"). Collect it with apr result $(jq -r .result_target <<< "$data")"
     elif [[ "$action" == cancel ]]; then print_success "Canceled $id; history and any active worker retained"
     elif [[ "$action" == retry ]]; then print_success "Requeued $id after verified refusal; run apr queue run and collect the same result target: $(jq -r .result_target <<< "$data")"
@@ -7622,7 +7665,7 @@ metrics_execution_queue() {
         return
     fi
     # Stream both observations; histories can exceed the OS argument limit.
-    printf '%s\n%s\n' "$loaded" "$folded" | jq -sc --arg path "$file" '
+    printf '%s\n%s\n' "$loaded" "$folded" | jq -sc --arg path "$file" "$APR_QUEUE_REQUESTS_JQ"'
         def natural: type=="number" and .>=0 and .==floor;
         def counters:
             if type=="object" and
@@ -7631,7 +7674,7 @@ metrics_execution_queue() {
             then {attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}
             else null end;
         .[0] as $loaded | .[1] as $entries |
-        (reduce $loaded.events[] as $event ({};
+        (reduce ($loaded.events[]|queue_requests) as $event ({};
             if $event.event=="enqueue" then .[$event.entry_id]=$event.ts else . end)) as $queued |
         {kind:"queue",data:($entries|map({entry_id,round,status,execution_status:(.execution_status // null),
             run_id:(.run_id // null),reused:(.reused // false),queue_run_id:(.runner_id // null),
@@ -14215,7 +14258,7 @@ robot_help() {
             "run-status": "Inspect the exact retained run offline (run-status run:<workflow>:<run_id>)",
             result: "Retrieve a verified run, queue or recovery answer, optionally waiting for completion",
             doctor: "Diagnose the local Oracle CLI and configured remote service without launching a review",
-            queue: "Persistent FIFO queue: add <round> [--pin-inputs], status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
+            queue: "Persistent FIFO queue: add <round> [--pin-inputs] or add FIRST..LAST, status, cancel <id>, retry <id> after verified refusal, run [--recover] [--once|--until-empty|--max N], doctor",
             run: "Execute revision round (apr robot run <round>)",
             show: "View round content (apr robot show <round>)",
             diff: "Compare rounds (apr robot diff <N> [M])",

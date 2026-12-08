@@ -2099,6 +2099,7 @@ submitted.
 apr lint 1 --json                   # Local checks; no Oracle or update probes
 apr queue add 1                    # Prints the stable request ID on stderr
 apr queue add 2 --include-impl
+apr queue add 3..70                # Queue an inclusive range in one operation
 apr queue status
 apr queue run                      # FIFO until empty; waits for each result
 apr queue run --once                # Process one request
@@ -2110,6 +2111,17 @@ apr queue doctor --json             # Inspect state and trailing-record warnings
 apr robot queue add 3 --compact     # Same operations in the robot JSON envelope
 apr robot queue run --until-empty --compact
 ```
+
+`queue add FIRST..LAST` accepts up to 100 consecutive rounds. APR appends
+one event for the whole range, so concurrent additions cannot interleave
+its rounds. Each round has its own FIFO position, cancellation ID and result
+receipt. Find them in `data.entries[]` in robot mode or `entries[]` with
+human `--json`. To cancel just one round, pass that round's `entry_id`
+to `apr queue cancel`.
+
+Every round inherits the options supplied at admission. The runner reads the
+current workflow and documents when it reaches each round, so changes between
+reviews are included. Queueing the range starts no reviews.
 
 All commands accept `--workflow NAME`. Human `--json` emits raw data; robot
 commands use `ok/code/data/hint/meta`. Local lint returns typed `errors[]` and
