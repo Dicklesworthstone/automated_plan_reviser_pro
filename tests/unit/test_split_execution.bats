@@ -1,0 +1,226 @@
+#!/usr/bin/env bats
+load '../helpers/test_helper.bash'
+
+setup() {
+    setup_test_environment
+    load_apr_functions
+    cd "$TEST_PROJECT" || return
+    APR_RUN_ACTIVE=true
+    APR_LEDGER_DIR="$TEST_DIR/run"
+    APR_LEDGER_FILE="$TEST_DIR/ledger.json"
+    APR_LEDGER_RECORD="$APR_LEDGER_FILE"
+    APR_RUN_OUTPUT="$APR_LEDGER_DIR/output.md"
+    APR_SPLIT_PACK_DIR="$APR_LEDGER_DIR/inputs/split"
+    export ORACLE_HOME_DIR="$TEST_DIR/oracle" SPLIT_FIXTURE="$TEST_DIR/provider" SPLIT_MODE=success
+    mkdir -p "$APR_SPLIT_PACK_DIR" "$ORACLE_HOME_DIR/sessions" "$SPLIT_FIXTURE"
+    export SPLIT_ACK="APR_WAITING_FOR_PART_2 $(printf 'a%.0s' {1..64})"
+    printf 'Part 1 with spaces and UTF-8 café\n\n' > "$APR_SPLIT_PACK_DIR/part1.txt"
+    printf 'Independent part 2, including a trailing newline.\n' > "$APR_SPLIT_PACK_DIR/part2.txt"
+    local one two one_bytes two_bytes
+    one=$(document_sha256_stdin < "$APR_SPLIT_PACK_DIR/part1.txt")
+    two=$(document_sha256_stdin < "$APR_SPLIT_PACK_DIR/part2.txt")
+    one_bytes=$(wc -c < "$APR_SPLIT_PACK_DIR/part1.txt")
+    two_bytes=$(wc -c < "$APR_SPLIT_PACK_DIR/part2.txt")
+    jq -nc --arg ack "$SPLIT_ACK" --arg one "$one" --arg two "$two" \
+        --argjson first "$one_bytes" --argjson second "$two_bytes" \
+        '{version:1,ack:$ack,limit_bytes:1024,spec_split_bytes:12,
+          parts:[{part:1,sha256:$one,bytes:$first},{part:2,sha256:$two,bytes:$second}]}' > "$APR_SPLIT_PACK_DIR/plan.json"
+    jq '{inputs:{size_policy:{split:.}},execution:{attempts_count:0}}' "$APR_SPLIT_PACK_DIR/plan.json" > "$APR_LEDGER_FILE"
+    # Exercise the protocol in isolation. Full-ledger persistence and CLI runs
+    # are exercised separately. Keep every checkpoint for crash assertions.
+    ledger_publish() {
+        local phase meta
+        phase=$(jq -r .trust.split.phase "$1") || return 1
+        cp "$1" "$SPLIT_FIXTURE/checkpoint-$phase.json" || return 1
+        if [[ "$SPLIT_MODE" == late_rebind && "$phase" == part2_starting ]]; then
+            meta="$ORACLE_HOME_DIR/sessions/actual-first-9/meta.json"
+            jq '.browser.runtime.conversationId="substituted"' "$meta" > "$meta.changed" && mv "$meta.changed" "$meta"
+        fi
+    }
+    apr_run_event() { :; }
+    ORACLE_CMD=("$SPLIT_FIXTURE/oracle")
+    cat > "${ORACLE_CMD[0]}" <<'ORACLE'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$1" == --help ]]; then
+    if [[ "$SPLIT_MODE" == api_only ]]; then
+        printf '%s\n' '--followup <sessionId|responseId> Continue an API response.' '--browser-follow-up <prompt> Browser follow-up chain.'
+    else
+        [[ "$SPLIT_MODE" == old_archive ]] || echo '--browser-archive <mode>'
+        printf '%s\n' '--followup <sessionId|responseId>  Continue a stored ChatGPT' '  browser conversation or an OpenAI/Azure Responses API run.'
+    fi
+    exit 0
+fi
+parent='' sink='' chat=chat-123 origin=https://chatgpt.com remote='' token='' archive='' wait_mode=false
+while (($#)); do
+    case "$1" in
+        --followup) parent=$2; shift 2 ;;
+        --wait) wait_mode=true; shift ;;
+        --browser-archive) archive=$2; shift 2 ;;
+        --write-output) sink=$2; shift 2 ;;
+        --remote-host) remote=$2; shift 2 ;;
+        --remote-token) token=$2; shift 2 ;;
+        --file) exit 78 ;;
+        -p) prompt=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[[ "$remote" == 'remote:999' && "$token" == '--file' && "$wait_mode" == true ]]
+if [[ "$SPLIT_MODE" == old_archive ]]; then [[ -z "$archive" ]]; else [[ "$archive" == never ]]; fi
+if [[ -z "$parent" ]]; then turn=1; id=actual-first-9; else turn=2; id=actual-child-11; fi
+printf '%s\n' "$turn $parent" >> "$SPLIT_FIXTURE/launches"
+printf '%s' "$prompt" > "$SPLIT_FIXTURE/prompt$turn"
+[[ "$SPLIT_MODE" != "disconnect$turn" ]] || exit 57
+if [[ "$turn" == 1 ]]; then
+    case "$SPLIT_MODE" in
+        wrong_ack) printf '%s\n\n' "$SPLIT_ACK" > "$sink" ;;
+        embedded_nul) printf '%s\0' "$SPLIT_ACK" > "$sink" ;;
+        *) printf '%s\r\n' "$SPLIT_ACK" > "$sink" ;;
+    esac
+else
+    [[ "$parent" == 'actual-first-9' ]]
+    printf 'completed second answer. %.0s' {1..120} > "$sink"
+    [[ "$SPLIT_MODE" != wrong_lineage ]] || parent=unrelated
+    [[ "$SPLIT_MODE" != wrong_chat ]] || chat=other-chat
+    [[ "$SPLIT_MODE" != foreign_origin ]] || origin=https://example.org
+fi
+[[ "$SPLIT_MODE" != "missing$turn" ]] || exit 0
+dir="$ORACLE_HOME_DIR/sessions/$id"
+mkdir "$dir"
+jq -nc --arg id "$id" --arg sink "$sink" --arg chat "$chat" --arg origin "$origin" --arg parent "$parent" --arg stamp "$(date -u +%FT%TZ)" '
+    {id:$id,createdAt:$stamp,status:"completed",mode:"browser",options:{browserConfig:{},writeOutputPath:$sink,
+      followupSessionId:(if $parent=="" then null else $parent end)},browser:{runtime:{conversationId:$chat,
+      tabUrl:($origin+"/c/"+$chat)}}}' > "$dir/meta.json"
+if [[ "$SPLIT_MODE" == ambiguous && "$turn" == 1 ]]; then
+    mkdir "$ORACLE_HOME_DIR/sessions/duplicate"
+    jq '.id="duplicate"' "$dir/meta.json" > "$ORACLE_HOME_DIR/sessions/duplicate/meta.json"
+fi
+ORACLE
+    chmod +x "${ORACLE_CMD[0]}"
+}
+
+teardown() { teardown_test_environment; }
+
+split_review() {
+    run_oracle_with_retry --engine browser -m gpt-model --file original.md --slug example \
+        --write-output "$APR_RUN_OUTPUT" --browser-attachments never --heartbeat 30 \
+        --remote-host 'remote:999' --remote-token '--file' -p 'original unsplit prompt'
+}
+
+@test "split capability requires browser conversation continuation" {
+    oracle_split_supported latest
+    oracle_split_supported gpt-5.5-pro
+    ! oracle_split_supported gemini-3-pro
+    ! oracle_split_supported gpt-5.1-codex
+    export SPLIT_MODE=api_only
+    ! oracle_split_supported
+    [[ ! -e "$SPLIT_FIXTURE/launches" ]]
+}
+
+@test "split sends exact packed bytes, verifies the actual parent and publishes only the child" {
+    split_review
+    [[ "$ORACLE_FAILURE_KIND" == ok && "$APR_ATTEMPTS_COUNT" == 2 && "$APR_RETRIES_COUNT" == 0 ]]
+    cmp "$SPLIT_FIXTURE/prompt1" "$APR_SPLIT_PACK_DIR/part1.txt"
+    cmp "$SPLIT_FIXTURE/prompt2" "$APR_SPLIT_PACK_DIR/part2.txt"
+    printf '1 \n2 actual-first-9\n' | cmp - "$SPLIT_FIXTURE/launches"
+    cmp "$APR_RUN_OUTPUT" "$APR_LEDGER_DIR/split-execution/part2-answer.md"
+    local hash
+    hash=$(document_sha256_stdin < "$APR_RUN_OUTPUT")
+    jq -e --arg hash "$hash" '.trust.split | .phase=="completed" and .ack_matched and
+        .part1.id=="actual-first-9" and .part2.id=="actual-child-11" and .part1.conversation_id==.part2.conversation_id and
+        .answer_sha256==$hash and [.invocations[].turn]==[1,2] and
+        (.invocations[1].oracle_args as $args | $args[($args|index("--followup"))+1]=="actual-first-9" and
+           $args[($args|index("--remote-token"))+1]=="[redacted]" and ($args|index("--file"))==null and
+           $args[($args|index("-p"))+1]=="[redacted]" and $args[($args|index("--slug"))+1]=="example-part2")' "$APR_LEDGER_RECORD"
+    jq -e '.retry_guard.reason=="split_part2_unresolved" and .execution.attempts_count==2 and
+        .trust.split.ack_matched' "$SPLIT_FIXTURE/checkpoint-part2_starting.json"
+    [[ ! -e "$APR_LEDGER_DIR/oracle-session-start" && -z "$(oracle_session_for_run)" ]]
+}
+
+@test "split detects modified part 2 before paying for part 1" {
+    printf 'changed' >> "$APR_SPLIT_PACK_DIR/part2.txt"
+    local code=0
+    split_review || code=$?
+    [[ "$code" == 4 && "$APR_ATTEMPTS_COUNT" == 0 && ! -e "$SPLIT_FIXTURE/launches" ]]
+}
+
+@test "split rejects extra ACK lines before sending anything else" {
+    export SPLIT_MODE=wrong_ack
+    local code=0
+    split_review || code=$?
+    [[ "$code" == 4 && "$APR_ATTEMPTS_COUNT" == 1 && ! -e "$APR_RUN_OUTPUT" ]]
+    jq -e '.trust.split.phase=="ack_rejected" and .trust.split.ack_matched==false' "$APR_LEDGER_RECORD"
+}
+
+@test "split rejects binary ACK bytes without shell substitution normalizing them" {
+    export SPLIT_MODE=embedded_nul
+    local code=0
+    split_review || code=$?
+    [[ "$code" == 4 && "$APR_ATTEMPTS_COUNT" == 1 && ! -e "$APR_RUN_OUTPUT" ]]
+}
+
+assert_split_hold() {
+    export SPLIT_MODE="$1"
+    local expected="$2" code=0
+    split_review || code=$?
+    [[ "$code" == 12 && "$ORACLE_FAILURE_KIND" == session_uncertain && "$APR_ATTEMPTS_COUNT" == "$expected" ]]
+    [[ "$(wc -l < "$SPLIT_FIXTURE/launches")" -eq "$expected" && ! -e "$APR_RUN_OUTPUT" ]]
+    jq -e --arg reason "split_part${expected}_unresolved" '.retry_guard.reason==$reason' "$APR_LEDGER_RECORD"
+    [[ ! -e "$APR_LEDGER_DIR/oracle-session-start" ]]
+}
+
+@test "split holds a disconnected first submission even with no session metadata" {
+    assert_split_hold disconnect1 1
+    [[ "$ORACLE_EXIT_CODE" == 57 ]]
+}
+
+@test "split refuses a correct ACK with ambiguous first-session identity" {
+    assert_split_hold ambiguous 1
+}
+
+@test "split holds a disconnected second submission without repeating either turn" {
+    assert_split_hold disconnect2 2
+    [[ "$ORACLE_EXIT_CODE" == 57 ]]
+}
+
+@test "split refuses child output from a different chat" {
+    assert_split_hold wrong_chat 2
+}
+
+@test "split refuses child output without the exact native followup parent" {
+    assert_split_hold wrong_lineage 2
+}
+
+@test "split refuses unbound child output even when it looks complete" {
+    assert_split_hold missing2 2
+}
+
+@test "split preserves an interrupted worker's unresolved checkpoint across reentry" {
+    assert_split_hold disconnect2 2
+    ledger_reset_execution
+    local code=0
+    split_review || code=$?
+    [[ "$code" == 12 && "$ORACLE_FAILURE_KIND" == session_uncertain && "$APR_ATTEMPTS_COUNT" == 2 ]]
+    [[ "$(wc -l < "$SPLIT_FIXTURE/launches")" -eq 2 && ! -e "$APR_RUN_OUTPUT" ]]
+}
+
+@test "split works when a compatible Oracle predates optional conversation archiving" {
+    export SPLIT_MODE=old_archive
+    split_review
+    [[ "$ORACLE_FAILURE_KIND" == ok && "$APR_ATTEMPTS_COUNT" == 2 ]]
+    jq -e 'all(.trust.split.invocations[]; (.oracle_flags_used|index("--browser-archive"))==null)' "$APR_LEDGER_RECORD"
+}
+
+@test "split rejects a matching child conversation ID reported on a foreign origin" {
+    assert_split_hold foreign_origin 2
+}
+
+@test "split refuses a parent rebound during the second launch checkpoint" {
+    export SPLIT_MODE=late_rebind
+    local code=0
+    split_review || code=$?
+    [[ "$code" == 12 && "$APR_ATTEMPTS_COUNT" == 1 && "$ORACLE_FAILURE_KIND" == session_uncertain ]]
+    [[ "$(wc -l < "$SPLIT_FIXTURE/launches")" -eq 1 && ! -e "$APR_RUN_OUTPUT" ]]
+    jq -e '.trust.split.phase=="part2_parent_changed" and (.trust.split.invocations|length)==1 and
+        .retry_guard.reason=="split_parent_changed" and .execution.attempts_count==1' "$APR_LEDGER_RECORD"
+}

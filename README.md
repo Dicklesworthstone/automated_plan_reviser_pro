@@ -1486,6 +1486,7 @@ another response to an oversized review:
 | `strict` (default) | Refuse a prompt or complete bundle above its configured limit. Preserve every source byte. |
 | `warn-only` | Report the same budget findings as warnings and preserve every source byte. `--fail-on-warn` still promotes those warnings to errors. |
 | `auto-trim` | Reduce selected document prefixes deterministically until both limits fit, or refuse if the preserved content cannot fit. |
+| `split` | Send a review that fits in one turn as usual. For a larger review, send the complete input in two bounded turns of one ChatGPT conversation. |
 
 ```bash
 # Inspect the exact prompt and transformation decisions without Oracle.
@@ -1519,6 +1520,12 @@ apr robot split 1 --include-bytes > private-split.json
 jq -j '.data.parts[0].text' private-split.json > part1.txt
 jq -j '.data.parts[1].text' private-split.json > part2.txt
 ```
+
+Run a lossless review with `APR_SIZE_POLICY=split apr run 1 --wait`. The same policy works with `apr robot run` and `apr queue add`. Queue admission pins the policy and selected inputs. Both turns must fit independently, including their instructions. If either turn cannot fit, lint reports the budget failure before Oracle starts.
+
+APR sends the first message and checks for the exact acknowledgement shown in the preview. It then sends the second message as a follow-up to the actual first session ID. Only the second answer can become the round result. This requires an Oracle version with stored ChatGPT browser follow-ups. An unsupported model or client returns `not_implemented` before submission. `APR_VERIFY_COMPOSER=1` also verifies both messages against Oracle’s local browser preview before the first submission.
+
+`apr run-status` shows the protocol phase and acknowledgement. If a client disconnects or APR cannot establish the conversation identity, the run stays held for inspection. `apr replay 1 --json --include-bytes` exports the exact messages as `split_parts[].base64` from the retained run. These exports contain the selected project text.
 
 Auto-trim reduces the selected implementation document first, then the
 specification, and README last. It preserves the longest UTF-8 prefix that
@@ -1561,8 +1568,7 @@ limits even when the retained prefix would be unchanged. The metadata
 preserves the original digest; replay does not reconstruct discarded source
 content.
 
-Both `warn-only` and `auto-trim` require local validation and cannot be combined
-with `--no-lint`. The provider can still reject a bundle that exceeds its
+`warn-only`, `auto-trim`, and `split` all require local validation. The provider can still reject a bundle that exceeds its
 input or browser limits.
 
 Expansion is a single pass over authored template text. Included contents are

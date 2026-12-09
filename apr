@@ -50,7 +50,7 @@
 #   APR_CACHE          Cache directory (default: ~/.cache/apr)
 #   APR_CHECK_UPDATES  Enable daily update check (set to 1)
 #   APR_NO_GUM         Disable gum even if available
-#   APR_SIZE_POLICY    strict (default), warn-only, or deterministic auto-trim
+#   APR_SIZE_POLICY    strict (default), warn-only, auto-trim, or two-message split
 #   APR_MAX_PROMPT_BYTES  Exact final prompt byte limit (default: 120000)
 #   APR_MAX_BUNDLE_BYTES  Prompt + selected files + framing reserve (default: 200000)
 #   NO_COLOR           Disable colors (accessibility)
@@ -1887,7 +1887,246 @@ oracle_exec_review() {
     exec "${ORACLE_CMD[@]}" "$@"
 }
 
+# An API-only --followup and an automatic, preplanned --browser-follow-up
+# cannot stop between turns to verify an acknowledgement.
+oracle_split_supported() {
+    local model="${1:-}" help preview
+    ORACLE_SPLIT_SUPPORTS_ARCHIVE=false
+    # Browser follow-up can only reopen ChatGPT. A Gemini browser or an API
+    # fallback could consume part 1 before discovering that limitation.
+    case "${model,,}" in *gemini*|*claude*|*codex*|*grok*|*/*) return 1 ;; esac
+    help=$(NO_COLOR=1 "${ORACLE_CMD[@]}" --help --verbose 2>/dev/null) || return 1
+    help=$(tr -s '[:space:]' ' ' <<< "$help") || return 1
+    [[ "$help" == *"--followup <sessionId|responseId>"* &&
+       "$help" == *"Continue a stored ChatGPT browser conversation"* ]] || return 1
+    [[ "$help" != *"--browser-archive <mode>"* ]] || ORACLE_SPLIT_SUPPORTS_ARCHIVE=true
+    case "${model,,}" in ''|gpt-*|latest) return 0 ;; esac
+    # Let the installed client resolve unusual display names and aliases using
+    # a harmless local preview, without opening a session or sending documents.
+    preview=$(NO_COLOR=1 "${ORACLE_CMD[@]}" --engine browser -m "$model" --dry-run json -p APR_MODEL_PROBE 2>/dev/null) || return 1
+    sed -n '/^[[:space:]]*{/,$p' <<< "$preview" | jq -se '
+        length==1 and (.[0].model|type=="string" and startswith("gpt-") and (contains("codex")|not))
+    ' >/dev/null 2>&1
+}
+
+# Keep the protocol checkpoint in trust, which survives execution-counter and
+# terminal rewrites. Persist a non-replayable hold *before* a producer starts:
+# even a killed worker with no Oracle metadata cannot authorize another launch.
+oracle_split_checkpoint() {
+    local phase="$1" candidate
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-split.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --arg phase "$phase" --argjson first "$split_first" --argjson second "$split_second" \
+        --argjson ack "$split_ack_matched" --arg hash "$split_answer_hash" --argjson invocations "$split_invocations" --arg stamp "$(iso_timestamp)" \
+        --argjson attempts "$APR_ATTEMPTS_COUNT" --argjson guard "${ORACLE_RETRY_SESSION:-null}" '
+        .trust.split={version:1,phase:$phase,part1:$first,part2:$second,ack_matched:$ack,invocations:$invocations,
+            answer_sha256:(if $hash=="" then null else $hash end)} |
+        .execution.attempts_count=$attempts |
+        if $guard!=null then .retry_guard=$guard | .oracle_failure_kind="session_uncertain" |
+            .execution_checkpoint={schema_version:"1.0.0",phase:"before_producer",at:$stamp}
+        else del(.retry_guard) | .oracle_failure_kind=null end
+    ' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+}
+
+# Resolve only an actual, newly created browser session. For a follow-up the
+# native client must also persist the specific parent ID it resumed. A slug,
+# browser tab, or coincidentally matching response is insufficient.
+oracle_split_session() {
+    local sink="$1" marker="$2" parent="$3" conversation="$4" id metadata evidence
+    id=$(resolve_oracle_session_id "$sink" "$marker") || return 1
+    [[ -n "$id" && "$id" != resp_* && "$id" != "$parent" ]] || return 1
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$id/meta.json"
+    evidence=$(recovery_session_evidence "$metadata" "$id" "$sink" completed) || return 1
+    jq -se --arg parent "$parent" --arg conversation "$conversation" --argjson evidence "$evidence" '
+        select(length==1) | .[0] |
+        ($evidence.conversation_id) as $chat |
+        def chaturl($id): test("^https://(chatgpt[.]com|chat[.]openai[.]com)(/[^?#]*)?/c/"+$id+"([/?#]|$)");
+        ($chat|test("^[A-Za-z0-9-]+$")) and
+        # A path component alone also matches a foreign origin. Reject every
+        # explicit conversation URL that disagrees with the verified chat.
+        all(.browser.harvest.url,.browser.runtime.tabUrl;
+            .==null or (type=="string" and ((contains("/c/")|not) or chaturl($chat)))) and
+        (if $parent!="" then .options.followupSessionId==$parent and $chat==$conversation
+         else .options.followupSessionId==null and ((.options.browserConfig // .browser.config)|type=="object") and
+            # Oracle resolves a stable harvested/runtime URL first, then a
+            # runtime conversation ID against its configured ChatGPT origin.
+            (any(.browser.harvest.url,.browser.runtime.tabUrl;
+                type=="string" and chaturl($chat)) or
+             (.browser.runtime.conversationId==$chat and
+              ((.browser.config.url // "https://chatgpt.com") |
+               test("^https://(chatgpt[.]com|chat[.]openai[.]com)(/|$)")))) end)
+    ' "$metadata" >/dev/null || return 1
+    [[ "$(resolve_oracle_session_id "$sink" "$marker")" == "$id" ]] || return 1
+    printf '%s\n' "$evidence"
+}
+
+oracle_run_split() {
+    local LC_ALL=C pack="$APR_SPLIT_PACK_DIR" work="$APR_LEDGER_DIR/split-execution" model=""
+    local plan ack slug='' part source content hash sink marker session parent='' conversation='' turn_exit
+    local split_first=null split_second=null split_ack_matched=false split_answer_hash='' split_invocations='[]' invocation
+    local oracle_prompt_stdin=false
+    local -a prompts=() use_stdin=() common=() followup=() turn_args=()
+    # A restarted worker may observe a previous pre-launch checkpoint after
+    # losing its in-memory state. Preserve that hold across all run paths.
+    if [[ -f "${APR_LEDGER_RECORD:-}" ]] && ORACLE_RETRY_SESSION=$(jq -ce '
+        select(.trust.split!=null) | .retry_guard | select(.status=="uncertain")
+    ' "$APR_LEDGER_RECORD"); then
+        ORACLE_FAILURE_KIND=session_uncertain
+        APR_ATTEMPTS_COUNT=$(jq -er .execution.attempts_count "$APR_LEDGER_RECORD") || return "$EXIT_BUSY_ERROR"
+        ORACLE_EXIT_CODE=$(jq -r .outcome.oracle_exit_code "$APR_LEDGER_RECORD") || ORACLE_EXIT_CODE=null
+        return "$EXIT_BUSY_ERROR"
+    fi
+    ORACLE_RETRY_SESSION=''
+    ORACLE_FAILURE_KIND=split_setup_failed
+    [[ "${APR_RUN_ACTIVE:-false}" == true && -f "$APR_LEDGER_RECORD" && ! -L "$pack" &&
+       -f "$pack/plan.json" && ! -L "$pack/plan.json" && ! -e "$APR_RUN_OUTPUT" && ! -L "$APR_RUN_OUTPUT" ]] || return "$EXIT_CONFIG_ERROR"
+    plan=$(jq -sce 'select(length==1) | .[0] | select(.version==1 and
+        (.ack|type=="string" and test("^APR_WAITING_FOR_PART_2 [a-f0-9]{64}\\z")) and
+        [.parts[].part]==[1,2] and (.limit_bytes|type=="number" and .>0) and
+        all(.parts[];.bytes>0 and (.sha256|test("^[a-f0-9]{64}\\z"))))' "$pack/plan.json") || return "$EXIT_CONFIG_ERROR"
+    jq -e --argjson plan "$plan" '.inputs.size_policy.split==$plan' "$APR_LEDGER_RECORD" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    ack=$(jq -r .ack <<< "$plan") || return "$EXIT_CONFIG_ERROR"
+    for part in 1 2; do
+        source="$pack/part$part.txt"
+        [[ -f "$source" && ! -L "$source" ]] || return "$EXIT_CONFIG_ERROR"
+        # Preserve terminal newlines despite shell command substitution. Match
+        # exactly the in-memory bytes passed to Oracle, including on stdin.
+        content=$(cat "$source" && printf '.') || return "$EXIT_CONFIG_ERROR"
+        content=${content%.}
+        hash=$(printf '%s' "$content" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+        jq -e --argjson index "$((part-1))" --arg hash "$hash" --argjson bytes "${#content}" '
+            .parts[$index].sha256==$hash and .parts[$index].bytes==$bytes and $bytes<=.limit_bytes
+        ' <<< "$plan" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        oracle_select_prompt_transport "$content" || return $?
+        prompts[part]=$content; use_stdin[part]=$oracle_prompt_stdin
+    done
+    # The packed prompts already include the selected documents. Only transport,
+    # browser and routing options carry over from the single-turn invocation.
+    while (($#)); do
+        case "$1" in
+            --file|--write-output|-p) (($#>=2)) || return "$EXIT_CONFIG_ERROR"; shift 2 ;;
+            --slug) (($#>=2)) || return "$EXIT_CONFIG_ERROR"; slug=$2; shift 2 ;;
+            -m) (($#>=2)) || return "$EXIT_CONFIG_ERROR"; model=$2; common+=("$1" "$2"); shift 2 ;;
+            --engine|--browser-attachments|--heartbeat|--browser-thinking-time|--remote-host|--remote-token)
+                (($#>=2)) || return "$EXIT_CONFIG_ERROR"; common+=("$1" "$2"); shift 2 ;;
+            --notify|--files-report|--browser-manual-login|--browser-keep-browser) common+=("$1"); shift ;;
+            *) return "$EXIT_CONFIG_ERROR" ;;
+        esac
+    done
+    [[ -n "$slug" && -n "$model" ]] || return "$EXIT_CONFIG_ERROR"
+    if ! oracle_split_supported "$model"; then
+        ORACLE_FAILURE_KIND=split_unsupported
+        print_error "This Oracle/model cannot continue a stored ChatGPT conversation. Use auto-trim or strict sizing."
+        return "$EXIT_PARTIAL_FAILURE"
+    fi
+    common+=(--wait)
+    [[ "$ORACLE_SPLIT_SUPPORTS_ARCHIVE" != true ]] || common+=(--browser-archive never)
+    if [[ -n "${queue_retry_history:-}" ]]; then
+        queue_verify_retry_history "$queue_retry_history" || return "$EXIT_CONFIG_ERROR"
+    fi
+    # Canonical absolute sinks must match what the native client stores.
+    (umask 077; mkdir "$work") || return "$EXIT_CONFIG_ERROR"
+    work=$(cd "$work" && pwd -P) || return "$EXIT_CONFIG_ERROR"
+    for part in 1 2; do
+        if [[ "$part" == 1 ]]; then sink="$work/part1-ack.md"; else sink="$work/part2-answer.md"; fi
+        marker="$work/part$part.inventory"
+        oracle_session_snapshot "$marker" || return "$EXIT_CONFIG_ERROR"
+        if [[ "$part" == 2 ]]; then
+            followup=(--followup "$parent")
+        fi
+        # Oracle normally archives completed one-shot chats. Keep the parent
+        # available until the explicitly acknowledged continuation is finished.
+        turn_args=("${common[@]}" ${followup[@]+"${followup[@]}"} --slug "$slug-part$part" --write-output "$sink")
+        invocation=$(ledger_redact_args "${turn_args[@]}" -p '[redacted]') || return "$EXIT_CONFIG_ERROR"
+        split_invocations=$(jq -nc --argjson prior "$split_invocations" --argjson invocation "$invocation" \
+            --argjson turn "$part" --argjson stdin "${use_stdin[part]}" '
+            $prior+[$invocation+{turn:$turn,prompt_transport:(if $stdin then "stdin" else "argv" end)}]
+        ') || return "$EXIT_CONFIG_ERROR"
+        ORACLE_RETRY_SESSION=$(jq -nc --arg reason "split_part${part}_unresolved" --arg stamp "$(iso_timestamp)" '
+            {status:"uncertain",reason:$reason,observed_at:$stamp,session_id:null,created_at:null,candidates:[]}') || return "$EXIT_CONFIG_ERROR"
+        ORACLE_FAILURE_KIND=session_uncertain
+        APR_ATTEMPTS_COUNT=$((APR_ATTEMPTS_COUNT+1))
+        if ! oracle_split_checkpoint "part${part}_starting"; then
+            APR_ATTEMPTS_COUNT=$((APR_ATTEMPTS_COUNT-1))
+            if ((part==1)); then ORACLE_RETRY_SESSION=''; ORACLE_FAILURE_KIND=split_setup_failed; fi
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        # Redaction and checkpoint publication can take time. Check the parent
+        # again after those operations, immediately before dispatching turn 2.
+        if [[ "$part" == 2 && "$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '')" != "$split_first" ]]; then
+            APR_ATTEMPTS_COUNT=$((APR_ATTEMPTS_COUNT-1))
+            split_invocations=$(jq -c '.[0:1]' <<< "$split_invocations") || return "$EXIT_BUSY_ERROR"
+            ORACLE_RETRY_SESSION=$(jq -c '.reason="split_parent_changed"' <<< "$ORACLE_RETRY_SESSION") || return "$EXIT_BUSY_ERROR"
+            oracle_split_checkpoint part2_parent_changed || return "$EXIT_BUSY_ERROR"
+            print_error "The acknowledged browser session changed before turn 2. Its submission is held in $work."
+            return "$EXIT_BUSY_ERROR"
+        fi
+        ORACLE_EXIT_CODE=null
+        apr_run_event producer_starting "$APR_LEDGER_RECORD"
+        if [[ -n "${APR_LAUNCH_READY_FILE:-}" ]]; then
+            printf '%s\n' "$APR_ATTEMPTS_COUNT" > "$APR_LAUNCH_READY_FILE" 2>/dev/null || true
+        fi
+        turn_exit=0; oracle_prompt_stdin=${use_stdin[part]}
+        (umask 077; oracle_exec_review "${turn_args[@]}" -p "${prompts[part]}") \
+            > "$work/part$part.stdout" 2> "$work/part$part.stderr" || turn_exit=$?
+        ORACLE_EXIT_CODE=$turn_exit
+        apr_run_event producer_exited "$APR_LEDGER_RECORD" "$turn_exit"
+        if ((turn_exit!=0)); then
+            print_error "Split turn $part exited $turn_exit. Its submission is held for inspection in $work."
+            return "$EXIT_BUSY_ERROR"
+        fi
+        if ! session=$(oracle_split_session "$sink" "$marker" "$parent" "$conversation"); then
+            print_error "Cannot verify the completed browser session for split turn $part. Its submission is held in $work."
+            return "$EXIT_BUSY_ERROR"
+        fi
+        if [[ "$part" == 1 ]]; then
+            split_first=$session
+            if [[ -f "$sink" && ! -L "$sink" ]] && {
+                cmp -s "$sink" <(printf '%s' "$ack") ||
+                cmp -s "$sink" <(printf '%s\n' "$ack") ||
+                cmp -s "$sink" <(printf '%s\r\n' "$ack"); }; then
+                split_ack_matched=true
+            else
+                ORACLE_FAILURE_KIND=split_validation_failed; ORACLE_RETRY_SESSION=''
+                oracle_split_checkpoint ack_rejected || return "$EXIT_CONFIG_ERROR"
+                print_error "Split turn 1 returned an invalid acknowledgement. Turn 2 was never sent."
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            parent=$(jq -er .id <<< "$session") || return "$EXIT_BUSY_ERROR"
+            conversation=$(jq -er .conversation_id <<< "$session") || return "$EXIT_BUSY_ERROR"
+            oracle_split_checkpoint part1_acknowledged || return "$EXIT_BUSY_ERROR"
+        else
+            split_second=$session
+        fi
+    done
+    # Freeze only the bound second answer. Never give generic harvesting the
+    # first session's inventory or an output destination shared by either turn.
+    if [[ ! -f "$sink" || -L "$sink" ]] || ! (umask 077; cp "$sink" "$work/answer.snapshot.md") ||
+        ! validate_output_file "$work/answer.snapshot.md"; then
+        ORACLE_FAILURE_KIND=split_validation_failed; ORACLE_RETRY_SESSION=''
+        oracle_split_checkpoint answer_rejected || return "$EXIT_CONFIG_ERROR"
+        print_error "Split turn 2 completed without a valid review."
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    chmod 400 "$work/answer.snapshot.md" || return "$EXIT_BUSY_ERROR"
+    split_answer_hash=$(document_sha256_stdin < "$work/answer.snapshot.md") || return "$EXIT_BUSY_ERROR"
+    [[ "$(oracle_split_session "$sink" "$marker" "$parent" "$conversation")" == "$split_second" &&
+       "$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '')" == "$split_first" ]] || return "$EXIT_BUSY_ERROR"
+    # CAS the completion proof before exposing the verified snapshot for the
+    # ordinary round publisher. A publication error remains a held submission.
+    local held="$ORACLE_RETRY_SESSION"
+    ORACLE_RETRY_SESSION=''
+    if ! oracle_split_checkpoint completed || ! ln -n "$work/answer.snapshot.md" "$APR_RUN_OUTPUT" ||
+        [[ -L "$APR_RUN_OUTPUT" || ! "$APR_RUN_OUTPUT" -ef "$work/answer.snapshot.md" ]]; then
+        ORACLE_RETRY_SESSION=$held
+        return "$EXIT_BUSY_ERROR"
+    fi
+    ORACLE_FAILURE_KIND=ok
+}
+
 run_oracle_once() {
+    if [[ -n "${APR_SPLIT_PACK_DIR:-}" ]]; then oracle_run_split "$@"; return $?; fi
     local stderr_file capture_template="${TMPDIR:-/tmp}/apr-oracle-stderr.XXXXXX"
     # A failed client can leave its browser review running. Recheck immediately
     # before every retry as metadata may have arrived during the backoff.
@@ -1968,6 +2207,7 @@ run_oracle_with_retry() {
     local attempts_before=0 retry_reason="" retries_before=0 reasons_before='[]'
 
     ledger_reset_execution
+    if [[ -n "${APR_SPLIT_PACK_DIR:-}" ]]; then run_oracle_once "$@"; return $?; fi
 
     verbose "run_oracle_with_retry: max_attempts=$MAX_RETRY_ATTEMPTS initial_backoff=$INITIAL_BACKOFF"
 
@@ -3873,8 +4113,8 @@ apr_size_fit_review() {
     local size_low size_high size_middle size_best size_previous_budget
     local APR_SIZE_TEXT='' APR_SIZE_KEPT=0 APR_SIZE_MARKER_BYTES=0
     local -a size_paths=() size_roles=()
-    case "$size_mode" in strict|warn-only|auto-trim) ;; *)
-        print_error "APR_SIZE_POLICY must be strict, warn-only or auto-trim"
+    case "$size_mode" in strict|warn-only|auto-trim|split) ;; *)
+        print_error "APR_SIZE_POLICY must be strict, warn-only, auto-trim or split"
         return "$EXIT_CONFIG_ERROR" ;;
     esac
     if [[ ! "$size_prompt_limit" =~ ^[0-9]{1,9}$ || ! "$size_bundle_limit" =~ ^[0-9]{1,9}$ ]] ||
@@ -3886,6 +4126,14 @@ apr_size_fit_review() {
     APR_SIZE_MANIFEST="$size_source"
     apr_size_measure_review "$size_effective" "$size_config" "$APR_SIZE_MANIFEST" "$size_bundle_limit" || return $?
     apr_size_record_plan "$size_source" "$APR_SIZE_MANIFEST" "$size_prompt_limit" "$size_bundle_limit" "$size_mode" || return $?
+    if [[ "$size_mode" == split ]]; then
+        if ! jq -e --argjson limit "$size_prompt_limit" '.prompt_bytes<=$limit and .total_bytes<=.max_bytes' <<< "$APR_SIZE_BUDGET" >/dev/null; then
+            local split_plan
+            split_plan=$(apr_split_preview_plan "$size_source" "$APR_SIZE_PROMPT" "$size_prompt_limit" "$size_bundle_limit") || return "$EXIT_CONFIG_ERROR"
+            APR_SIZE_PLAN=$(jq -c --argjson split "$split_plan" '.split=$split' <<< "$APR_SIZE_PLAN") || return "$EXIT_CONFIG_ERROR"
+        fi
+        return 0
+    fi
     if [[ "$size_mode" != auto-trim ]] || jq -e --argjson limit "$size_prompt_limit" \
         '.prompt_bytes<=$limit and .total_bytes<=.max_bytes' <<< "$APR_SIZE_BUDGET" > /dev/null; then
         return 0
@@ -4044,9 +4292,9 @@ validate_workflow_local() {
     local max_bundle_bytes="${APR_MAX_BUNDLE_BYTES-200000}" bundle_budget=null
     local size_mode="${APR_SIZE_POLICY-strict}" size_policy=null budget_severity=error
     case "$size_mode" in
-        strict|auto-trim) ;;
+        strict|auto-trim|split) ;;
         warn-only) budget_severity=warning ;;
-        *) validation_add_finding error config_error "APR_SIZE_POLICY must be strict, warn-only or auto-trim" "Choose an explicit supported size policy; strict is the default" "" APR_SIZE_POLICY ;;
+        *) validation_add_finding error config_error "APR_SIZE_POLICY must be strict, warn-only, auto-trim or split" "Choose an explicit supported size policy; strict is the default" "" APR_SIZE_POLICY ;;
     esac
     if ! is_valid_workflow_name "$workflow"; then
         validation_add_finding error usage_error "Invalid workflow name" "Use letters, digits, dots, hyphens and underscores" "" workflow
@@ -4204,7 +4452,11 @@ validate_workflow_local() {
                     manifest="$APR_SIZE_MANIFEST"; prompt="$APR_SIZE_PROMPT"
                     size_policy="$APR_SIZE_PLAN"; bundle_budget="$APR_SIZE_BUDGET"
                     if [[ "$template_result" -ne 0 || -z "$prompt" ]]; then
-                        validation_add_finding error validation_failed "Cannot assemble selected prompt within the size policy" "Check the template and selected sources; auto-trim preserves instructions and explicit EXCERPT limits" "$config" prompt '{"kind":"size_policy"}'
+                        if [[ "$size_mode" == split ]]; then
+                            validation_add_finding error validation_failed "Cannot fit the full review into two messages" "Check UTF-8 sources, the instructions and README for part 1, and the remaining specification and implementation for part 2. Adjust the message budgets or select auto-trim." "$config" prompt '{"kind":"split_unavailable"}'
+                        else
+                            validation_add_finding error validation_failed "Cannot assemble selected prompt within the size policy" "Check the template and selected sources; auto-trim preserves instructions and explicit EXCERPT limits" "$config" prompt '{"kind":"size_policy"}'
+                        fi
                     elif ! prompt_quality_check "$prompt" "$config" "assembled prompt"; then
                         validation_add_finding error validation_failed "$PROMPT_QC_REASON (assembled prompt)" "Remove unexpanded placeholders" "$config" prompt
                     fi
@@ -4214,7 +4466,7 @@ validate_workflow_local() {
                         # newlines. Attached document bytes remain in the manifest.
                         prompt_bytes=$(printf '%s' "$prompt" | LC_ALL=C wc -c) || return "$EXIT_CONFIG_ERROR"
                         prompt_bytes="${prompt_bytes//[[:space:]]/}"
-                        if ((prompt_bytes > max_prompt_bytes)); then
+                        if [[ "$size_mode" != split ]] && ((prompt_bytes > max_prompt_bytes)); then
                             validation_add_finding "$budget_severity" validation_failed "Assembled prompt is ${prompt_bytes} bytes, exceeding the ${max_prompt_bytes}-byte APR prompt budget" "Shorten the template or use EXCERPT for large FILE includes; intentionally override with APR_MAX_PROMPT_BYTES" "$config" prompt \
                                 "$(jq -nc --argjson bytes "$prompt_bytes" --argjson limit "$max_prompt_bytes" '{kind:"prompt_budget",prompt_bytes:$bytes,max_prompt_bytes:$limit}')"
                         fi
@@ -4225,7 +4477,7 @@ validate_workflow_local() {
                         # browser payload or a guarantee of provider acceptance.
                         local bundle_bytes bundle_details
                         bundle_bytes=$(jq -r .total_bytes <<< "$bundle_budget") || return "$EXIT_CONFIG_ERROR"
-                        if ((bundle_bytes > max_bundle_bytes)); then
+                        if [[ "$size_mode" != split ]] && ((bundle_bytes > max_bundle_bytes)); then
                             bundle_details=$(jq -c '.+{kind:"bundle_budget"}' <<< "$bundle_budget") || return "$EXIT_CONFIG_ERROR"
                             validation_add_finding "$budget_severity" validation_failed "Review bundle is budgeted at ${bundle_bytes} bytes, exceeding the ${max_bundle_bytes}-byte APR bundle budget (prompt, selected documents and framing reserve)" "Shorten the selected documents or omit optional implementation context; intentionally override with APR_MAX_BUNDLE_BYTES" "$config" documents \
                                 "$bundle_details" || return "$EXIT_CONFIG_ERROR"
@@ -4303,6 +4555,7 @@ render_local_validation() {
             "Bundle budget: \(.total_bytes)/\(.max_bytes) bytes (prompt \(.prompt_bytes), attachments \(.attachment_bytes), framing reserve \(.framing_reserve_bytes))",
             (.per_file_bytes[] | "  \(.role): \(.bytes) bytes")
         ' <<< "$result")
+        jq -r '.resolved.size_policy.split.parts[]? | "Split message \(.part): \(.bytes) bytes, sha256=\(.sha256)"' <<< "$result" >&2
     fi
 }
 
@@ -4721,7 +4974,7 @@ queue_validate_events() {
                     ((keys-["verify_composer","require_ack","mode","max_prompt_bytes","max_bundle_bytes"])|length==0) and
                     ((has("verify_composer")|not) or .verify_composer==true) and
                     ((has("require_ack")|not) or .require_ack==true) and
-                    ((has("mode")|not) or (.mode|IN("strict","warn-only","auto-trim"))) and
+                    ((has("mode")|not) or (.mode|IN("strict","warn-only","auto-trim","split"))) and
                     ((has("max_prompt_bytes")|not) or (.max_prompt_bytes|byte_limit)) and
                     ((has("max_bundle_bytes")|not) or (.max_bundle_bytes|byte_limit)))) and
                 ((has("request_sha256")|not) or (.request_sha256|digest)) and
@@ -4729,7 +4982,7 @@ queue_validate_events() {
                     (.sources_sha256|digest) and (.prompt_sha256|digest) and (.redacted|type=="boolean"))) and
                 ((has("deferred_policy")|not) or (.deferred_policy |
                     (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
-                    (.mode|IN("strict","warn-only","auto-trim")) and
+                    (.mode|IN("strict","warn-only","auto-trim","split")) and
                     (.max_prompt_bytes|natural and .>0 and .<1000000000) and
                     (.max_bundle_bytes|natural and .>0 and .<1000000000)))
              elif .event=="start" then (.runner_id|type=="string" and length>0) and (.started_at|stamp) and
@@ -4746,7 +4999,7 @@ queue_validate_events() {
                 (.strict_lint|type=="boolean") and (.redact|type=="boolean") and
                 (.accepted_inputs | (.sources_sha256|digest) and (.prompt_sha256|digest) and (.redacted|type=="boolean")) and
                 (.deferred_policy | (.verify_composer|type=="boolean") and (.require_ack|type=="boolean") and
-                    (.mode|IN("strict","warn-only","auto-trim")) and
+                    (.mode|IN("strict","warn-only","auto-trim","split")) and
                     (.max_prompt_bytes|natural and .>0 and .<1000000000) and
                     (.max_bundle_bytes|natural and .>0 and .<1000000000))
              elif .event=="reuse" then .ok==true and .code=="ok" and .exit_code==0 and
@@ -5383,10 +5636,19 @@ apr_completed_run_data() {
     hash=$(document_sha256_stdin < "$CONFIG_DIR/workflows/$workflow.yaml") || return "$EXIT_CONFIG_ERROR"
     remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
     pool=$(oracle_remote_pool_hosts) || return 1
+    if jq -e '.inputs.size_policy.split!=null' "$private" >/dev/null; then
+        apr_replay_data "$private" false >/dev/null || return 1
+        jq -e --arg hash "$(jq -r .sha256 <<< "$metadata")" '
+            .trust.split | .phase=="completed" and .ack_matched==true and .answer_sha256==$hash and
+            (.part1.id|type=="string" and length>0) and (.part2.id|type=="string" and length>0) and
+            .part1.id!=.part2.id and (.part1.conversation_id|type=="string" and length>0) and
+            .part1.conversation_id==.part2.conversation_id' "$private" >/dev/null || return 1
+    fi
     jq -e --argjson current "$(jq -c .resolved <<< "$validation")" --arg output "$output" --arg verify "${APR_VERIFY_COMPOSER:-0}" \
         --arg config "$hash" --arg remote "$remote" --argjson pool "$pool" --argjson metadata "$metadata" '
         .trust.composer_transcript.status!="mismatch" and
-        ($verify!="1" or (.trust.composer_preview.status=="matched" and
+        ($verify!="1" or (.inputs.size_policy.split!=null and .trust.split_composer.status=="matched" and
+            .trust.split_composer.parts==.inputs.size_policy.split.parts) or (.trust.composer_preview.status=="matched" and
             (.trust.composer_preview.composer_bytes|type=="number") and
             .trust.composer_preview.composer_bytes<=$current.bundle_budget.max_bytes)) and
         .inputs.manifest==$current.manifest and .inputs.prompt_hash==$current.prompt_hash and
@@ -5426,6 +5688,8 @@ apr_active_run_data() {
         . as $record | {workflow,round,run_id,ledger_path:$ledger,busy:true,status:$status,
          kind:(if $status=="running" then "session_already_running" else "run_unresolved" end),
          attach_target:("run:"+.workflow+":"+.run_id),result_target:("run:"+.workflow+":"+.run_id),pid:(.owner_pid // null)}
+         + (if $record.inputs.size_policy.split!=null then
+                {split_plan:$record.inputs.size_policy.split,split:$record.trust.split,split_composer:$record.trust.split_composer} else {} end)
          + (if $record.state=="started" and $record.retry_guard.status=="uncertain" then {submission_hold:$record.retry_guard} else {} end)
     ' <<< "$record"
 }
@@ -5586,7 +5850,7 @@ queue_retry_refused_run() (
              finished_at,execution,code:.outcome.code,exit_code:.outcome.exit_code},
          accepted_inputs:$proof,strict_lint:(.validation.strict==true),
          redact:any(.inputs.manifest.files[];.redaction!=null),
-         deferred_policy:{verify_composer:(.trust.composer_preview.status=="matched"),
+         deferred_policy:{verify_composer:(.trust.composer_preview.status=="matched" or .trust.split_composer.status=="matched"),
              require_ack:(.inputs.ack_requested==true),mode:.inputs.size_policy.mode,
              max_prompt_bytes:.inputs.size_policy.max_prompt_bytes,max_bundle_bytes:.inputs.size_policy.max_bundle_bytes}}
     ' "$private") || return "$EXIT_CONFIG_ERROR"
@@ -5791,8 +6055,8 @@ queue_manual_payload() {
         case "${!key-0}" in 0|1) ;; *) print_error "$key must be 0 or 1"; return "$EXIT_CONFIG_ERROR" ;; esac
     done
     case "${APR_SIZE_POLICY-strict}" in
-        strict|warn-only|auto-trim) ;;
-        *) print_error "APR_SIZE_POLICY must be strict, warn-only or auto-trim"; return "$EXIT_CONFIG_ERROR" ;;
+        strict|warn-only|auto-trim|split) ;;
+        *) print_error "APR_SIZE_POLICY must be strict, warn-only, auto-trim or split"; return "$EXIT_CONFIG_ERROR" ;;
     esac
     for key in APR_MAX_PROMPT_BYTES APR_MAX_BUNDLE_BYTES; do
         [[ -n "${!key+x}" ]] || continue
@@ -5971,11 +6235,52 @@ ledger_validate() {
                     (.value|natural and .>0)))) and
                 (if (.redaction.counts|length)==0 then .redaction.original_sha256==(.trim.original_sha256 // .sha256)
                     and .redaction.original_bytes==(.trim.original_bytes // .bytes) else true end));
+        def split_plan($manifest;$limit):
+            . as $s | ($manifest.files|map({key:.role,value:.})|from_entries) as $files |
+            type=="object" and .version==1 and (.bundle_id|digest) and
+            .ack==("APR_WAITING_FOR_PART_2 "+.bundle_id) and .limit_bytes==$limit and
+            (.spec_split_bytes|natural and .<=$files.spec.bytes) and
+            [.parts[].part]==[1,2] and
+            [.parts[0].sections[].role]==["readme","spec"] and
+            [.parts[1].sections[].role]==(if $files.implementation.included then ["spec","implementation"] else ["spec"] end) and
+            all(.parts[]; . as $p | (.bytes|natural and .>0 and .<=$limit) and
+                (.sha256|digest) and (has("text")|not) and
+                all(.sections[]; (.offset|natural and .>0) and (.bytes|natural) and
+                    .offset+.bytes<=$p.bytes and
+                    .source_offset==(if .role=="spec" and $p.part==2 then $s.spec_split_bytes else 0 end) and
+                    .bytes==(if .role=="spec" and $p.part==1 then $s.spec_split_bytes
+                        else $files[.role].bytes-.source_offset end)) and
+                (.sections|length<2 or .[0].offset+.[0].bytes<.[1].offset));
+        def split_evidence:
+            type=="object" and (.id|type=="string" and length>0) and
+            (.conversation_id|type=="string" and test("^[A-Za-z0-9-]+$")) and
+            (.writeOutputPath|type=="string" and startswith("/")) and (.createdAt|type=="string");
+        def split_execution:
+            . as $record | .inputs.size_policy.split as $plan | .trust.split as $proof |
+            if $plan==null then $proof==null
+            elif $proof==null then .state!="finished" and .execution.attempts_count==0
+            else $proof | (.phase|IN("part2_starting","answer_rejected","completed")) as $second |
+                .version==1 and (.phase|IN("part1_starting","ack_rejected","part1_acknowledged",
+                    "part2_starting","answer_rejected","completed")) and
+                ($record.execution.attempts_count==(if $second then 2 else 1 end)) and
+                $record.execution.retries_count==0 and (.ack_matched==(.phase|IN("part1_acknowledged","part2_starting","answer_rejected","completed"))) and
+                (if .phase=="part1_starting" then .part1==null else (.part1|split_evidence) end) and
+                (if (.phase|IN("answer_rejected","completed")) then (.part2|split_evidence) and
+                    .part1.conversation_id==.part2.conversation_id and .part1.id!=.part2.id
+                 else .part2==null end) and
+                (if .phase=="completed" then (.answer_sha256|digest) else .answer_sha256==null end) and
+                (.invocations|type=="array" and [.[].turn]==(if $second then [1,2] else [1] end) and
+                    all(.[]; (.prompt_transport|IN("argv","stdin")) and
+                        (.oracle_args|type=="array" and all(.[];type=="string")))) and
+                ($record.state!="finished" or (.phase=="completed" and .answer_sha256==$record.output_observation.sha256))
+            end;
         def size_plan($manifest):
             . as $plan | type=="object" and .schema_version=="1.0.0" and
-            (.mode|IN("strict","warn-only","auto-trim")) and
+            (.mode|IN("strict","warn-only","auto-trim","split")) and
             (.max_prompt_bytes|natural and .>0 and .<1000000000) and
             (.max_bundle_bytes|natural and .>0 and .<1000000000) and
+            (if .split==null then true else .mode=="split" and
+                (.split|split_plan($manifest;([$plan.max_prompt_bytes,$plan.max_bundle_bytes]|min))) end) and
             (.mode=="auto-trim" or all($manifest.files[];.trim==null)) and
             .source_manifest==($manifest | .files|=map(
                 if .trim==null then . else .bytes=.trim.original_bytes | .sha256=.trim.original_sha256 | del(.trim) end)) and
@@ -6032,6 +6337,9 @@ ledger_validate() {
         (.inputs | type=="object" and has("status") and has("files") and has("manifest") and has("prompt_hash")) and
         (.inputs.status | IN("pending","complete","failed")) and
         (.inputs as $inputs | .trust.composer_preview | composer($inputs)) and
+        (.trust.split_composer==null or (.inputs.size_policy.split!=null and (.trust.split_composer as $report |
+            ($report.status=="matched" and $report.parts==.inputs.size_policy.split.parts) or
+            ($report.status=="unverifiable" and $report.reason=="split_composer_mismatch" and ($report.part|IN(1,2)))))) and
         (if .trust.composer_transcript!=null then
             (.trust.composer_preview.composer_sha256|digest) and
             (.trust.composer_transcript | if (.status|IN("matched","mismatch")) then
@@ -6063,6 +6371,11 @@ ledger_validate() {
         (.inputs.prompt_hash | .==null or digest) and
         (if .inputs.size_policy!=null then
             (.inputs.manifest as $manifest | .inputs.size_policy | size_plan($manifest)) and
+            (if .inputs.status=="complete" and .inputs.size_policy.mode=="split" then
+                .inputs.size_policy as $size | .validation.bundle_budget as $budget |
+                ($budget.prompt_bytes|natural) and ($budget.total_bytes|natural) and
+                (($size.split!=null)==($budget.prompt_bytes>$size.max_prompt_bytes or $budget.total_bytes>$size.max_bundle_bytes))
+             else true end) and
             .inputs.size_policy==.validation.size_policy
          else all(.inputs.files[];.trim==null) end) and
         (if .inputs.template_expansion != null then
@@ -6102,6 +6415,7 @@ ledger_validate() {
         (.execution | type=="object") and
         (all([.execution.attempts_count,.execution.retries_count,.execution.busy_wait_count,.execution.busy_wait_total_ms][];natural)) and
         (.execution.retry_reasons | type=="array" and all(.[];type=="string")) and
+        split_execution and
         (if .admission_refusals!=null then
             .execution.attempts_count as $attempts |
             (.admission_refusals|type=="array" and
@@ -6321,7 +6635,7 @@ ledger_redact_args() {
     while [[ "$#" -gt 0 ]]; do
         argument="$1"; shift
         case "$argument" in
-            --engine|-m|--file|--slug|--write-output|--browser-thinking-time|--heartbeat|--browser-attachments)
+            --engine|-m|--file|--slug|--followup|--write-output|--browser-thinking-time|--heartbeat|--browser-attachments|--browser-archive)
                 [[ "$#" -gt 0 ]] || return "$EXIT_CONFIG_ERROR"
                 value="$1"; shift ;;
             -p|--remote-token)
@@ -6331,7 +6645,7 @@ ledger_redact_args() {
                 [[ "$#" -gt 0 ]] || return "$EXIT_CONFIG_ERROR"
                 authority=$(ledger_remote_authority "$1"); shift
                 value="$authority" ;;
-            --files-report|--notify|--browser-manual-login|--browser-keep-browser)
+            --files-report|--notify|--browser-manual-login|--browser-keep-browser|--wait)
                 value="" ;;
             *) argument='[redacted argument]'; value="" ;;
         esac
@@ -6492,6 +6806,51 @@ apr_verify_composer() {
 
 APR_COMPOSER_REPORT=null
 
+apr_replay_split_parts() {
+    local dir="$1" plan="$2" include="$3" number row path
+    [[ -d "$dir" && ! -L "$dir" && -f "$dir/plan.json" && ! -L "$dir/plan.json" ]] || return "$EXIT_CONFIG_ERROR"
+    jq -se --argjson plan "$plan" 'length==1 and .[0]==$plan and [$plan.parts[].part]==[1,2]' \
+        "$dir/plan.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    for number in 1 2; do
+        path="$dir/part$number.txt"
+        [[ -f "$path" && ! -L "$path" ]] || return "$EXIT_CONFIG_ERROR"
+        row=$(jq -ce --argjson n "$number" '.parts[] | select(.part==$n)' <<< "$plan") || return "$EXIT_CONFIG_ERROR"
+        apr_replay_observe_file "$path" "$row" "$include" || return $?
+    done | jq -sce 'select(length==2)' || return "$EXIT_CONFIG_ERROR"
+}
+
+# Packed messages have no exterior whitespace or attachments. Check the exact
+# browser composer text for both turns before starting the first session.
+apr_verify_split_composer() {
+    local model="$1" dir="$APR_SPLIT_PACK_DIR" part source prompt candidate report parts
+    local oracle_prompt_stdin=false
+    parts=$(jq -ce .parts "$dir/plan.json") || return "$EXIT_CONFIG_ERROR"
+    report=$(jq -nc --argjson parts "$parts" '{status:"matched",parts:$parts}') || return "$EXIT_CONFIG_ERROR"
+    for part in 1 2; do
+        source="$dir/part$part.txt"
+        prompt=$(cat "$source" && printf '.') || return "$EXIT_CONFIG_ERROR"
+        prompt=${prompt%.}
+        if ! oracle_select_prompt_transport "$prompt" || ! (
+            NO_COLOR=1 FORCE_COLOR=0 oracle_exec_review --dry-run json --engine browser -m "$model" \
+                --browser-attachments never -p "$prompt"
+        ) 2>/dev/null | awk '/^Preview JSON\r?$/ {found=1; next} found { print }' |
+            jq -se --rawfile expected "$source" 'length==1 and (.[0] | .engine=="browser" and
+                .attachments==[] and .bundled==null and .inlineFileCount==0 and .composerText==$expected)' >/dev/null; then
+            report=$(jq -nc --argjson part "$part" '{status:"unverifiable",reason:"split_composer_mismatch",part:$part}') || return "$EXIT_CONFIG_ERROR"
+            break
+        fi
+    done
+    APR_COMPOSER_REPORT="$report"
+    candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-split-composer.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson report "$report" '.trust.split_composer=$report' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+    if ! jq -e '.status=="matched"' <<< "$report" >/dev/null; then
+        print_error "Oracle could not verify the browser composer for split turn $part before submission"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+}
+
 apr_capture_replay_bundle() {
     local config="$1" manifest="$2" prompt="$3" expected="$4" root="$APR_LEDGER_DIR/inputs"
     local captured field value resolved='{}' role source copy_source basename target row metadata documents='[]' prompt_metadata config_metadata bundle
@@ -6569,6 +6928,17 @@ apr_capture_replay_bundle() {
         '{enabled:($enabled=="true"),count:length,directives:.}' "$APR_TEMPLATE_TRACE_FILE") || return "$EXIT_CONFIG_ERROR"
     printf '%s' "$prompt" > "$root/prompt.txt" || return "$EXIT_CONFIG_ERROR"
     prompt_metadata=$(document_file_metadata "$root/prompt.txt" readme required) || return $?
+    if jq -e '.split!=null' <<< "$size_policy" >/dev/null; then
+        local spec_file impl_file='' split_dir="$root/split"
+        spec_file="${APR_REPLAY_FILE_ARGS[${#APR_REPLAY_FILE_ARGS[@]}-1]}"
+        [[ "$effective" != true ]] || impl_file="${APR_REPLAY_FILE_ARGS[3]}"
+        mkdir "$split_dir" || return "$EXIT_CONFIG_ERROR"
+        apr_split_pack "$split_dir" "$manifest" "$root/prompt.txt" "${APR_REPLAY_FILE_ARGS[1]}" "$spec_file" "$impl_file" \
+            "$(jq -r .max_prompt_bytes <<< "$size_policy")" "$(jq -r .max_bundle_bytes <<< "$size_policy")" \
+            "$(jq -r .sha256 <<< "$prompt_metadata")" || return "$EXIT_CONFIG_ERROR"
+        apr_replay_split_parts "$split_dir" "$(jq -c .split <<< "$size_policy")" false >/dev/null || return $?
+        APR_SPLIT_PACK_DIR="$split_dir"
+    fi
     config_metadata=$(document_file_metadata "$captured" readme required) || return $?
     bundle=$(jq -nc --arg id "$APR_LEDGER_RUN_ID" --arg workflow "$APR_RUN_WORKFLOW" --arg round "$APR_RUN_ROUND" \
         --argjson manifest "$manifest" --argjson documents "$documents" --argjson config "$config_metadata" \
@@ -6588,7 +6958,11 @@ apr_capture_replay_bundle() {
     ledger_bind_inputs "$manifest" "$prompt" "$resolved" || return $?
     queue_match_input_proof "$APR_LEDGER_RECORD" || return $?
     if [[ "${APR_VERIFY_COMPOSER:-0}" == 1 ]]; then
-        apr_verify_composer "$prompt" "$(jq -r .model <<< "$resolved")" || return $?
+        if [[ -n "${APR_SPLIT_PACK_DIR:-}" ]]; then
+            apr_verify_split_composer "$(jq -r .model <<< "$resolved")" || return $?
+        else
+            apr_verify_composer "$prompt" "$(jq -r .model <<< "$resolved")" || return $?
+        fi
     fi
 }
 
@@ -6649,12 +7023,17 @@ apr_replay_data() {
         if [[ "$path" == prompt ]]; then prompt=$(apr_replay_observe_file "$run_dir/$snapshot" "$row" "$include_bytes") || return $?
         else apr_replay_observe_file "$run_dir/$snapshot" "$row" false > /dev/null || return $?; fi
     done
+    local split_parts=null
+    if jq -e '.size_policy.split!=null' <<< "$bundle" >/dev/null; then
+        split_parts=$(apr_replay_split_parts "$run_dir/inputs/split" "$(jq -c .size_policy.split <<< "$bundle")" "$include_bytes") || return $?
+    fi
     config=$(jq -c '.config.resolved|{readme,spec,implementation,model,thinking_time,output_dir,impl_every_n}' <<< "$bundle")
-    printf '%s\n%s\n' "$files" "$prompt" | jq -sc --arg wf "$workflow" --arg id "$id" --argjson round "$(jq .round <<< "$record")" \
+    printf '%s\n%s\n%s\n' "$files" "$prompt" "$split_parts" | jq -sc --arg wf "$workflow" --arg id "$id" --argjson round "$(jq .round <<< "$record")" \
         --argjson expansion "$(jq -c '.template_expansion // null' <<< "$bundle")" \
         --argjson config "$config" --argjson manifest "$(jq -c .manifest <<< "$bundle")" \
         --argjson routing "$(jq -c '.invocation.remote_pool // null' <<< "$record")" --argjson size_policy "$(jq -c '.size_policy // null' <<< "$bundle")" \
         '{schema_version:"1.0.0",workflow:$wf,round:$round,run_id:$id,manifest:$manifest,resolved_config:$config,prompt:.[1],files:.[0],remote_pool:$routing,size_policy:$size_policy}+
+          (if .[2]==null then {} else {split_parts:.[2]} end) +
           (if $expansion==null then {} else {template_expansion:$expansion} end)'
 }
 
@@ -7043,7 +7422,8 @@ ledger_bind_invocation() {
     jq -ce --arg model "$model" --arg thinking "$thinking" --arg authority "$authority" \
         --argjson invocation "$invocation" --argjson routing "$APR_REMOTE_ROUTING" '
         select(.inputs.status=="complete") |
-        .invocation=($invocation+{engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
+        .invocation=($invocation+(if .inputs.size_policy.split!=null then {protocol:"split"} else {} end)+
+            {engine:"browser",model:$model,thinking_time:(if $thinking=="" then null else $thinking end),
             remote_host:(if $authority=="" then null else $authority end)} +
             (if $routing==null then {} else {remote_pool:$routing} end))' "$APR_LEDGER_RECORD" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     ledger_publish "$candidate" || return $?
@@ -7323,6 +7703,9 @@ apr_run_finish() {
     [[ "$failure_exit" -ne 0 ]] || failure_exit=1
     if [[ "$result" -eq "$EXIT_BUSY_ERROR" ]]; then code=busy; failure_exit=$EXIT_BUSY_ERROR; fi
     if [[ "$ORACLE_FAILURE_KIND" == busy ]]; then code=busy; failure_exit=$EXIT_BUSY_ERROR; fi
+    if [[ "$ORACLE_FAILURE_KIND" == split_validation_failed ]]; then code=validation_failed; failure_exit=$EXIT_CONFIG_ERROR; fi
+    if [[ "$ORACLE_FAILURE_KIND" == split_setup_failed ]]; then code=config_error; fi
+    if [[ "$ORACLE_FAILURE_KIND" == split_unsupported ]]; then code=not_implemented; fi
     ledger_write_finish_error "$code" "$failure_exit" "$APR_RUN_OUTPUT" "$native" || return $?
     ln "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR/terminal.meta.json" || return "$EXIT_CONFIG_ERROR"
     APR_RUN_ACTIVE=false
@@ -7694,6 +8077,7 @@ metrics_execution_records() {
              composer_preview:(.trust.composer_preview | if .==null then null else
                 with_entries(select(.key|IN("status","reason","role","composer_bytes","inline_file_count","max_bundle_bytes"))) end),
              composer_transcript:(.trust.composer_transcript // null),
+             split:(.trust.split | if .==null then null else {phase,ack_matched,answer_sha256} end),
              ack_requested:.inputs.ack_requested,
              ack:(.trust.ack | if .==null then null else {ack_present,ack_complete,ack_matches_manifest} end),
              size_policy:(.inputs.size_policy // .validation.size_policy // null)}}' <<< "$record" || return 1
@@ -9169,6 +9553,28 @@ EOF
 # Run Revision Round
 # -----------------------------------------------------------------------------
 
+# Regenerate exactly what validation approved before disclosing a preview.
+apr_split_approved_preview() {
+    local validation="$1" manifest="$2" prompt="$3" size packed
+    size=$(jq -ce '.resolved.size_policy|select(.split!=null)' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    packed=$(apr_split_preview_plan "$manifest" "$prompt" "$(jq -r .max_prompt_bytes <<< "$size")" \
+        "$(jq -r .max_bundle_bytes <<< "$size")" true) || return "$EXIT_CONFIG_ERROR"
+    if ! jq -e --argjson size "$size" 'del(.parts[].text)==$size.split' <<< "$packed" >/dev/null; then
+        print_error "The split review changed after validation"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    printf '%s\n' "$packed"
+}
+
+# Escape terminal controls and apply the interactive preview limit per message.
+apr_confirm_text() {
+    jq -Rr --argjson max "$1" '
+        if $max==0 or input_line_number<=$max then
+            if test("[[:cntrl:]]") then @json else . end
+        elif input_line_number==($max+1) then "… (set APR_CONFIRM_LINES=0 for the full preview)"
+        else empty end'
+}
+
 apr_confirm_launch() {
     local workflow="$1" round="$2" slug="$3" model="$4" thinking="$5" manifest="$6" prompt="$7"
     local lines="${APR_CONFIRM_LINES:-40}" hash bytes route pool approved=false stamp
@@ -9196,11 +9602,15 @@ apr_confirm_launch() {
 
     # Zero requests the entire prompt. Escape terminal controls only in the
     # preview. Retained input capture verifies this prompt and manifest again.
-    printf '%s' "$prompt" | jq -Rr --argjson max "$lines" '
-        if $max==0 or input_line_number<=$max then
-            if test("[[:cntrl:]]") then @json else . end
-        elif input_line_number==($max+1) then "… (set APR_CONFIRM_LINES=0 for the full preview)"
-        else empty end' >&2 || return "$EXIT_CONFIG_ERROR"
+    local split="${8:-null}" part
+    if [[ "$split" == null ]]; then
+        printf '%s' "$prompt" | apr_confirm_text "$lines" >&2 || return "$EXIT_CONFIG_ERROR"
+    else
+        for part in 0 1; do
+            jq -r --argjson n "$part" '.parts[$n] | "Message \(.part): \(.bytes) bytes, sha256=\(.sha256)"' <<< "$split" >&2 || return "$EXIT_CONFIG_ERROR"
+            jq -j --argjson n "$part" '.parts[$n].text' <<< "$split" | apr_confirm_text "$lines" >&2 || return "$EXIT_CONFIG_ERROR"
+        done
+    fi
     if [[ "$GUM_AVAILABLE" == true ]]; then
         if gum confirm --default=false "Start this review?"; then approved=true; fi
     elif confirm "Start this review?"; then
@@ -9210,6 +9620,10 @@ apr_confirm_launch() {
     APR_LAUNCH_DECISION=$(jq -nc --arg wf "$workflow" --argjson round "$round" --arg hash "$hash" \
         --argjson accepted "$approved" --arg at "$stamp" \
         '{workflow:$wf,round:$round,confirm_enabled:true,user_confirmed:$accepted,at:$at,prompt_sha256:$hash}') || return "$EXIT_CONFIG_ERROR"
+    if [[ "$split" != null ]]; then
+        APR_LAUNCH_DECISION=$(jq -c --argjson decision "$APR_LAUNCH_DECISION" \
+            '$decision + {split_parts:[.parts[]|{part,bytes,sha256}]}' <<< "$split") || return "$EXIT_CONFIG_ERROR"
+    fi
     if [[ "$approved" != true ]]; then
         # There is no run ledger on decline. Store only the decision metadata
         # separately so a declined forced rerun preserves the earlier result.
@@ -9224,6 +9638,7 @@ apr_confirm_launch() {
 }
 
 run_round() (
+    local APR_SPLIT_PACK_DIR=''
     local round_num="$1"
     while [[ "${#round_num}" -gt 1 && "$round_num" == 0* ]]; do round_num="${round_num#0}";done
     if ! is_non_negative_int "$round_num" || [[ "${#round_num}" -gt 9 ]];then
@@ -9521,11 +9936,39 @@ run_round() (
         return 1
     fi
 
+    local split_preview=null
+    if [[ "$size_mode" == split && ( "$confirm_run" == true || "$dry_run" == true || "$render" == true ) ]] &&
+            jq -e '.resolved.size_policy.split!=null' <<< "$APR_RUN_VALIDATION" >/dev/null; then
+        split_preview=$(apr_split_approved_preview "$APR_RUN_VALIDATION" "$manifest" "$prompt") || {
+            apr_emit_error_code_tag attachment_mismatch; return "$EXIT_CONFIG_ERROR"
+        }
+        if [[ "$dry_run" == true || "$render" == true ]]; then
+            if [[ "$dry_run" == true ]]; then
+                print_info "Would send two inline review messages to one conversation"
+                jq -r '.parts[]|"Message \(.part): \(.bytes) bytes, sha256=\(.sha256)",.text' <<< "$split_preview" >&2
+            else
+                if [[ "$copy" == true ]]; then
+                    local -a copier
+                    if command -v pbcopy >/dev/null; then copier=(pbcopy)
+                    elif command -v xclip >/dev/null; then copier=(xclip -selection clipboard)
+                    elif command -v xsel >/dev/null; then copier=(xsel --clipboard --input)
+                    else
+                        print_error "No clipboard tool available. Use --render to export both messages as JSON."
+                        apr_emit_error_code_tag dependency_missing; return "$EXIT_DEPENDENCY_ERROR"
+                    fi
+                    printf '%s' "$split_preview" | "${copier[@]}" || return "$EXIT_CONFIG_ERROR"
+                    print_success "Copied the JSON export of both messages to the clipboard"
+                fi
+                printf '%s\n' "$split_preview"
+            fi
+            return 0
+        fi
+    fi
     if [[ "$confirm_run" == true ]]; then
         # Waiting at the terminal owns no run. An interrupt or decline must
         # leave previous execution evidence in place.
         APR_RUN_ACTIVE=false
-        apr_confirm_launch "$workflow" "$round_num" "$slug" "$model" "$thinking_time" "$manifest" "$prompt" || return $?
+        apr_confirm_launch "$workflow" "$round_num" "$slug" "$model" "$thinking_time" "$manifest" "$prompt" "$split_preview" || return $?
         [[ "$resume" == true ]] || APR_RUN_ACTIVE=true
     fi
 
@@ -9537,6 +9980,13 @@ run_round() (
     fi
 
     if [[ "$show_manifest" != true ]]; then
+        if [[ "$dry_run" != true && "$render" != true ]] &&
+            jq -e '.resolved.size_policy.split!=null' <<< "$APR_RUN_VALIDATION" >/dev/null && ! oracle_split_supported "$model"; then
+            print_error "Two-turn review requires Oracle browser follow-up support. Upgrade Oracle or select auto-trim."
+            apr_emit_error_code_tag not_implemented
+            APR_RUN_ERROR_CODE=not_implemented
+            return "$(apr_exit_code_for_code not_implemented)"
+        fi
         if [[ "$dry_run" != "true" && "$render" != "true" ]]; then
             oracle_detect_features full "$thinking_time" || true
             if [[ -n "$ORACLE_THINKING_TIME_ERROR" ]]; then
@@ -9585,7 +10035,8 @@ run_round() (
     fi
 
     local oracle_prompt_stdin=false
-    if [[ "$dry_run" != true ]] && ! oracle_select_prompt_transport "$prompt"; then
+    if [[ "$dry_run" != true ]] && ! jq -e '.resolved.size_policy.split!=null' <<< "$APR_RUN_VALIDATION" >/dev/null &&
+        ! oracle_select_prompt_transport "$prompt"; then
         APR_RUN_ERROR_CODE=dependency_missing
         apr_emit_error_code_tag dependency_missing
         return "$EXIT_DEPENDENCY_ERROR"
@@ -9682,6 +10133,7 @@ run_round() (
         return "$replay_result"
     fi
     file_args=("${APR_REPLAY_FILE_ARGS[@]}")
+    [[ -z "$APR_SPLIT_PACK_DIR" ]] || file_args=()
 
     local remote_result=0
     apr_prepare_remote_pool || remote_result=$?
@@ -9696,7 +10148,7 @@ run_round() (
     local oracle_args=(
         --engine browser
         -m "$model"
-        "${file_args[@]}"
+        ${file_args[@]+"${file_args[@]}"}
         --browser-attachments never  # Paste inline, never upload as files
         --slug "$slug"
         --write-output "$APR_RUN_OUTPUT"
@@ -10700,6 +11152,8 @@ apr_run_status_data() {
          composer_transcript:(.trust.composer_transcript // null),
          execution:(.execution|{attempts_count,retries_count,busy_wait_count,busy_wait_total_ms,retry_reasons}),
          outcome:(.outcome|{ok,code,exit_code,oracle_exit_code,output_path}),output_verified:$verified}
+         + (if $record.inputs.size_policy.split!=null then
+                {split_plan:$record.inputs.size_policy.split,split:$record.trust.split,split_composer:$record.trust.split_composer} else {} end)
          + (if $record.state=="started" and $record.retry_guard.status=="uncertain" then {submission_hold:$record.retry_guard} else {} end)
          + (if $deferred!="" then {deferred_result_target:$deferred} else {} end)
          + (if $recovered!="" then {recovered_result_target:$recovered} else {} end)
@@ -13660,11 +14114,19 @@ robot_render() {
         {workflow,round,include_impl_requested,include_impl_effective,template_directives,manifest,
          manifest_text:($prompt|split("\n\n")[0]),prompt:$prompt,prompt_hash,prompt_bytes,max_prompt_bytes,bundle_budget,size_policy,warnings:$validation.warnings}
     ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+    if jq -e '.resolved.size_policy.split!=null' <<< "$validation" >/dev/null; then
+        local packed
+        packed=$(apr_split_approved_preview "$validation" "$manifest" "$prompt") || {
+            robot_fail attachment_mismatch '{"kind":"split_drift"}' "The approved split messages changed during preview"; return $?
+        }
+        data=$(jq -c --slurpfile packed <(printf '%s' "$packed") '.+{split_parts:$packed[0].parts}' <<< "$data") || return "$EXIT_CONFIG_ERROR"
+    fi
     robot_json true ok "$data"
 }
 
 # Robot: Run - Execute a revision round
 robot_run() (
+    local APR_SPLIT_PACK_DIR=''
     local round_num="${1:-}"
     while [[ "${#round_num}" -gt 1 && "$round_num" == 0* ]]; do round_num="${round_num#0}";done
     if ! is_non_negative_int "$round_num" || [[ "${#round_num}" -gt 9 ]];then
@@ -13845,6 +14307,10 @@ robot_run() (
         robot_fail "dependency_missing" '{"dependency":"oracle"}' "Oracle not available"
         return $?
     fi
+    if jq -e '.resolved.size_policy.split!=null' <<< "$local_validation" >/dev/null && ! oracle_split_supported "$model"; then
+        robot_fail not_implemented '{"kind":"browser_followup_unsupported"}' "Upgrade Oracle for browser follow-up support or select auto-trim"
+        return $?
+    fi
     oracle_detect_features full "$thinking_time" || true
     if [[ -n "$ORACLE_THINKING_TIME_ERROR" ]]; then
         robot_fail "dependency_missing" "$(jq -nc \
@@ -13921,7 +14387,7 @@ robot_run() (
     fi
 
     local oracle_prompt_stdin=false
-    if ! oracle_select_prompt_transport "$prompt"; then
+    if ! jq -e '.resolved.size_policy.split!=null' <<< "$local_validation" >/dev/null && ! oracle_select_prompt_transport "$prompt"; then
         robot_fail dependency_missing '{"dependency":"oracle","kind":"prompt_stdin_unsupported"}' \
             "Upgrade Oracle for -p - stdin support or shorten the assembled prompt"
         return $?
@@ -13976,7 +14442,9 @@ robot_run() (
         robot_queue_receipt
         return $?
     fi
-    local oracle_args=(--engine browser -m "$model" "${APR_REPLAY_FILE_ARGS[@]}" --browser-attachments never --slug "$slug" \
+    local -a file_args=("${APR_REPLAY_FILE_ARGS[@]}")
+    [[ -z "$APR_SPLIT_PACK_DIR" ]] || file_args=()
+    local oracle_args=(--engine browser -m "$model" ${file_args[@]+"${file_args[@]}"} --browser-attachments never --slug "$slug" \
         --write-output "$APR_RUN_OUTPUT" --heartbeat 30)
 
     [[ "$ORACLE_SUPPORTS_NOTIFY" == "true" ]] && oracle_args+=(--notify)
