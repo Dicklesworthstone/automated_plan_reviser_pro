@@ -1159,6 +1159,14 @@ same evidence as `submission_hold` while the run remains held. Automatic
 inspect a candidate with `apr attach <session-id>`; doing so does not clear the
 hold or authorize another submission.
 
+Oracle can exit successfully after a browser disconnect or an assistant timeout.
+If the session is still running, APR holds the round even when the private output
+looks complete. An errored browser session with a submitted-prompt flag or a
+rendered prompt fingerprint also holds the round. Its `error_after_submission`
+evidence identifies the original attempt. Use `apr recover run:<workflow>:<run-id>`
+once the conversation is available. APR publishes only a completed, identity-matched
+harvest and preserves Oracle's original exit code.
+
 If the sole original completed session was missing its conversation metadata,
 `apr recover` can harvest it after that metadata becomes available. The original
 session ID and creation timestamp must still match, as must any previously
@@ -1183,8 +1191,8 @@ particular review was accepted.
 Repairing or removing unbound metadata does not clear the retained hold or
 authorize automatic attachment or recovery. Inspect the evidence before
 intervening. Existing directories and valid metadata that proves a different
-output destination do not cause this hold, and identified error-only sessions
-retain the ordinary retry behavior. A remote-only submission that leaves no
+output destination do not cause this hold, and errored sessions without submission
+evidence retain the ordinary retry behavior after a client failure. A remote-only submission that leaves no
 observable local session artifact remains outside this detection.
 
 The same local identity check runs when an APR worker receives `SIGINT` or

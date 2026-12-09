@@ -451,9 +451,10 @@ case "${1:-}" in
                 state="$SESSION_ORACLE_FIRST_STATE"
             fi
             jq -nc --arg id "$id" --arg out "${SESSION_ORACLE_UNBOUND:-$out}" --arg created "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-                --arg status "$state" \
+                --arg status "$state" --argjson submitted "${SESSION_ORACLE_PROMPT_SUBMITTED:-null}" \
                 '{id:$id,createdAt:$created,status:$status,mode:"browser",options:{writeOutputPath:$out,slug:$id},
-                  browser:{runtime:{conversationId:("conversation-"+$id)}}}' > "$sessions/$id/meta.json"
+                  browser:{runtime:({conversationId:("conversation-"+$id)} +
+                    (if $submitted==null then {} else {promptSubmitted:$submitted} end))}}' > "$sessions/$id/meta.json"
             if [[ "${SESSION_ORACLE_CONVERSATION:-}" == missing ]]; then
                 jq 'del(.browser.runtime.conversationId)' "$sessions/$id/meta.json" > "$sessions/$id/changed.json"
                 cp "$sessions/$id/changed.json" "$sessions/$id/meta.json"
@@ -694,6 +695,88 @@ EOF
     [[ $(grep -c '^Session Oracle args: session .* --harvest' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
     grep -q 'Harvested from session apr-retry-round-2' .apr/rounds/default/round_1.md
     jq -e '.state=="finished" and .execution.attempts_count==2 and .execution.retries_count==1' .apr/rounds/default/round_1.meta.json
+}
+
+@test "submitted browser error: a positive submit marker overrides a busy diagnostic and prevents a duplicate" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0
+    export SESSION_ORACLE_NORMALIZED_SLUG=apr-submitted-error SESSION_ORACLE_STATE=error SESSION_ORACLE_PROMPT_SUBMITTED=true
+    export SESSION_ORACLE_RETRY=1 SESSION_ORACLE_BUSY_DIAGNOSTIC=1 SESSION_ORACLE_VALID_OUTPUT=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json run_id metadata
+    jq -e '.state=="started" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1 and
+        .execution.retries_count==0 and .retry_guard.reason=="error_after_submission" and
+        .retry_guard.candidates[0].submission_observed and .busy_refusal==null' "$ledger"
+    run_id=$(jq -r .run_id "$ledger")
+    capture_streams "$APR_SCRIPT" run 1 --force --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    capture_streams "$APR_SCRIPT" robot result "run:default:$run_id" --compact
+    jq -e '.data.status=="unresolved" and .data.submission_hold.reason=="error_after_submission"' <<< "$CAPTURED_STDOUT"
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$run_id/terminal.meta.json" ]]
+
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/apr-submitted-error/meta.json"
+    cp "$metadata" "$TEST_DIR/submitted-error.json"
+    jq '.browser.runtime.conversationId="replacement"' "$TEST_DIR/submitted-error.json" > "$metadata"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 ]]
+    ! grep -q -- ' --harvest --write-output ' "$TEST_DIR/session_oracle_calls"
+
+    cp "$TEST_DIR/submitted-error.json" "$metadata"
+    export SESSION_ORACLE_CAPTURE_STATE=running
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 4 && ! -e .apr/rounds/default/round_1.md ]]
+    export SESSION_ORACLE_CAPTURE_STATE=completed
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$run_id" --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    jq -e '.state=="finished" and .outcome.oracle_exit_code==7 and .execution.attempts_count==1' "$ledger"
+    grep -q 'Harvested from session apr-submitted-error' .apr/rounds/default/round_1.md
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+}
+
+@test "submitted browser error: a fingerprint and native zero block queue advancement and publication until harvest" {
+    setup_session_oracle
+    export APR_RECOVERY_WAIT_SECS=0 SESSION_ORACLE_NORMALIZED_SLUG=apr-errored-queue
+    export SESSION_ORACLE_STATE=error SESSION_ORACLE_VALID_OUTPUT=1
+    export SESSION_ORACLE_SUBMITTED_HASH=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    "$APR_SCRIPT" queue add 1 --json > "$TEST_DIR/first-request.json"
+    "$APR_SCRIPT" queue add 2 --json > "$TEST_DIR/second-request.json"
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    local ledger=.apr/rounds/default/round_1.meta.json
+    jq -e --arg hash "$SESSION_ORACLE_SUBMITTED_HASH" '.state=="started" and .outcome.oracle_exit_code==0 and
+        .retry_guard.reason=="error_after_submission" and .retry_guard.candidates[0].submitted_prompt_hash==$hash' "$ledger"
+    capture_streams "$APR_SCRIPT" robot queue run --compact
+    [[ "$CAPTURED_STATUS" -eq 12 ]]
+    "$APR_SCRIPT" queue status --json | jq -e '.counts=={queued:1,running:1,done:0,failed:0,canceled:0}'
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 1 ]]
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e .apr/rounds/default/round_2.md ]]
+    export SESSION_ORACLE_STATE=completed
+    capture_streams "$APR_SCRIPT" robot queue run --recover --compact
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.ok and .data.counts=={queued:0,running:0,done:2,failed:0,canceled:0}' <<< "$CAPTURED_STDOUT"
+    grep -q 'Harvested from session apr-errored-queue' .apr/rounds/default/round_1.md
+    jq -e '.state=="finished" and .outcome.oracle_exit_code==0 and .execution.attempts_count==1' "$ledger"
+    [[ $(grep -c -- '--engine browser' "$TEST_DIR/session_oracle_calls") -eq 2 ]]
+}
+
+@test "submitted browser error: a zero exit with a running session never publishes plausible partial bytes" {
+    setup_session_oracle
+    export SESSION_ORACLE_STATE=running SESSION_ORACLE_VALID_OUTPUT=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 12 && ! -e .apr/rounds/default/round_1.md ]]
+    jq -e '.state=="started" and .outcome.oracle_exit_code==0 and .retry_guard.status=="running"' .apr/rounds/default/round_1.meta.json
+}
+
+@test "submitted browser error: an explicit pre-submission failure still permits a transient retry" {
+    setup_session_oracle
+    export APR_MAX_RETRIES=2 APR_INITIAL_BACKOFF=0 SESSION_ORACLE_RETRY=1 SESSION_ORACLE_FIRST_STATE=error
+    export SESSION_ORACLE_CONVERSATION=missing SESSION_ORACLE_PROMPT_SUBMITTED=false SESSION_ORACLE_VALID_OUTPUT=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight
+    [[ "$CAPTURED_STATUS" -eq 0 ]]
+    jq -e '.state=="finished" and .retry_guard==null and .execution.attempts_count==2 and
+        .execution.retry_reasons==["oracle_error"]' .apr/rounds/default/round_1.meta.json
 }
 
 @test "retry: a disconnected running Oracle session blocks duplicate reviews and remains attachable" {

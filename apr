@@ -1946,7 +1946,7 @@ run_oracle_once() {
         print_error "Failed to retain or stream Oracle diagnostics"
         return 1
     fi
-    if [[ "$ORACLE_EXIT_CODE" -ne 0 ]] && oracle_hold_submitted_session; then
+    if oracle_hold_submitted_session "$ORACLE_EXIT_CODE"; then
         return "$EXIT_BUSY_ERROR"
     fi
     if [[ "$ORACLE_FAILURE_KIND" == "busy" ]]; then
@@ -2367,7 +2367,11 @@ oracle_hold_submitted_session() {
                     {session_id:.id,created_at:.createdAt,status,mode:(.mode // .options.mode),
                      conversation_ids:($conversations|map(select(type=="string"))),
                      conversation_identity_valid:all($conversations[];type=="string"),
-                     submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)}
+                     submitted_prompt_hash:(.browser.runtime.submittedPromptHash // null)} +
+                    (if .status=="error" and (.mode // .options.mode)=="browser" then
+                        {submission_observed:(.browser.runtime.promptSubmitted==true or
+                            (.browser.runtime.submittedPromptHash | type=="string" and test("^[0-9a-f]{64}\\z")))}
+                     else {} end)
                 end
             ' "$directory/meta.json" 2>/dev/null) || candidate='{"unbound_reason":"metadata_invalid"}'
             unbound_reason=$(jq -r '.unbound_reason // empty' <<< "$candidate") || return 1
@@ -2384,16 +2388,20 @@ oracle_hold_submitted_session() {
                 '$all+[{directory_name:$name,reason:$reason}]') || return 1
         fi
     done
-    # Old, provably unrelated, and error-only sessions still permit ordinary
-    # transient retries. Fresh unattributed directories require investigation.
-    jq -e --argjson unbound "$unbound" '($unbound|length)>0 or
-        any(.[];.mode=="browser" and (.status|IN("running","completed")))' <<< "$candidates" >/dev/null || return 1
+    # Oracle can return normally after a disconnect or assistant timeout.
+    # Its exact-sink running session or error with positive submission evidence
+    # takes precedence over a plausible-looking partial answer and exit zero.
+    jq -e --arg exit "${1:-}" --argjson unbound "$unbound" '
+        ($exit!="0" and ($unbound|length)>0) or any(.[];
+            .mode=="browser" and (.status=="running" or .submission_observed==true or
+                ($exit!="0" and .status=="completed")))' <<< "$candidates" >/dev/null || return 1
     [[ "$(cat "$marker")" == "$inventory" ]] || stable=false
     reason=$(jq -r --argjson stable "$stable" --argjson unbound "$unbound" '
         if $stable|not then "inventory_changed"
         elif ($unbound|length)>0 then "session_metadata_unavailable"
         elif length!=1 then "session_ambiguous"
         elif (.[0].conversation_identity_valid|not) or (.[0].conversation_ids|length)>1 then "conversation_ambiguous"
+        elif .[0].status=="error" and .[0].submission_observed then "error_after_submission"
         elif .[0].status=="completed" and (.[0].conversation_ids|length)==0 then "conversation_unavailable"
         else "identity_changed" end
     ' <<< "$candidates") || return 1
@@ -2485,11 +2493,13 @@ recovery_session_matches_guard() {
                  (.status=="completed" and
                     (.conversation_id|type=="string" and length>0) and .conversation_id==$evidence.conversation_id and
                     .submitted_prompt_hash==$evidence.submitted_prompt_hash) or
-                 (.status=="uncertain" and .reason=="conversation_unavailable" and
+                 (.status=="uncertain" and
                     (.candidates|type=="array" and length==1) and
                     .session_id==.candidates[0].session_id and .created_at==.candidates[0].created_at and
-                    (.candidates[0] | .mode=="browser" and .status=="completed" and
-                        .conversation_identity_valid==true and .conversation_ids==[] and
+                    (.reason as $reason | .candidates[0] | .mode=="browser" and .conversation_identity_valid==true and
+                        (($reason=="conversation_unavailable" and .status=="completed" and .conversation_ids==[]) or
+                         ($reason=="error_after_submission" and .status=="error" and .submission_observed==true and
+                          (.conversation_ids==[] or .conversation_ids==[$evidence.conversation_id]))) and
                         (.submitted_prompt_hash==null or .submitted_prompt_hash==$evidence.submitted_prompt_hash)))) and
                 (.session_id|type=="string" and test("^[a-zA-Z0-9][a-zA-Z0-9_-]*$")) and
                 .session_id==$evidence.id and
@@ -10974,7 +10984,7 @@ cmd_run_status() {
                     "Unbound session directory: \(.directory_name|@json) (\(.reason))"),
                 (if (.submission_hold.candidates|length)>0 then
                     "Inspect a deliberately selected candidate with: apr attach <session-id>" else empty end),
-                (if .submission_hold.reason=="conversation_unavailable" then
+                (if (.submission_hold.reason|IN("conversation_unavailable","error_after_submission")) then
                     "Once the original conversation metadata is available: apr recover \(.attach_target)"
                  elif (.submission_hold.unbound_sessions // [] | length)>0 then
                     "Unbound directories do not identify this review; repaired or disappearing metadata does not authorize automatic recovery."
