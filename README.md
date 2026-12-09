@@ -1499,6 +1499,27 @@ APR_SIZE_POLICY=auto-trim APR_MAX_BUNDLE_BYTES=180000 apr queue run --until-empt
 APR_SIZE_POLICY=warn-only apr lint 1 --json
 ```
 
+Preview a two-message review offline with `apr split 1`. It shows each
+message's byte count, SHA-256 and the exact acknowledgement expected after
+part 1. Use `apr robot split 1 --include-impl --include-bytes` to export
+both message texts in `.data.parts[].text`. The text export contains private
+review inputs. The default JSON includes hashes and byte offsets only for
+each document section.
+
+Part 1 contains the instructions, manifest, complete README and the longest
+UTF-8 specification prefix that fits. Part 2 contains the rest of the
+specification and the selected implementation document. Each standalone
+message must fit both `APR_MAX_PROMPT_BYTES` and `APR_MAX_BUNDLE_BYTES`,
+including its headings and protocol instructions. An impossible partition
+fails locally. Redaction, workflow cadence and strict lint apply to the
+selected content. To extract exact messages without adding a newline:
+
+```bash
+apr robot split 1 --include-bytes > private-split.json
+jq -j '.data.parts[0].text' private-split.json > part1.txt
+jq -j '.data.parts[1].text' private-split.json > part2.txt
+```
+
 Auto-trim reduces the selected implementation document first, then the
 specification, and README last. It preserves the longest UTF-8 prefix that
 fits at the selected step, backing off an incomplete final character. Each

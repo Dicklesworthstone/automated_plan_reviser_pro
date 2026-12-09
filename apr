@@ -13456,6 +13456,184 @@ robot_validate() {
     else robot_fail "$code" "$data" "Fix local workflow findings before running";fi
 }
 
+# Read as bytes before putting user text in a shell variable. A sentinel
+# survives command substitution so final newlines remain part of the digest.
+apr_split_read_text() {
+    local expected="$1" text hash
+    text=$(base64 | tr -d '\r\n' | jq -jRse '
+        @base64d as $t | if ($t|@base64)==. and
+        ($t|test("[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]")|not)
+        then $t+"." else error("split reviews require UTF-8 text") end' 2>/dev/null) || {
+        print_error "Split reviews require valid UTF-8 text without binary control bytes"
+        return "$EXIT_CONFIG_ERROR"
+    }
+    hash=$(printf '%s' "${text%.}" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    [[ "$hash" == "$expected" ]] || {
+        print_error "Split review input changed after its accepted digest was recorded"
+        return "$EXIT_CONFIG_ERROR"
+    }
+    printf '%s' "$text"
+}
+
+# The manifest describes the complete approved bytes. Read each source once
+# into verified text; split only the SPEC and never interpret document syntax.
+apr_split_messages() {
+    local manifest="$1" prompt="$2" max_prompt="$3" max_bundle="$4" out="$5" include_bytes="$6"
+    local retained_readme="$7" retained_spec="$8" retained_impl="$9" LC_ALL=C
+    local role row source hash text readme='' spec='' implementation='' bundle_id ack limit keep
+    local first first_end second second_end impl_header='' one_hash two_hash metadata spec_offset readme_offset
+    [[ "$max_prompt" =~ ^[0-9]{1,9}$ && "$max_bundle" =~ ^[0-9]{1,9}$ ]] || return "$EXIT_CONFIG_ERROR"
+    limit=$((10#$max_prompt < 10#$max_bundle ? 10#$max_prompt : 10#$max_bundle))
+    if ! jq -e --argjson limit "$limit" '
+        .v==1 and (.files|map(.role)|sort)==["implementation","readme","spec"] and
+        all(.files[]; (.included|type=="boolean") and (.role=="implementation" or .included) and .trim==null) and
+        all(.files[]|select(.included); (.bytes|type=="number" and .>=0 and .==floor and .<=2*$limit)
+            and (.sha256|type=="string" and test("^[a-f0-9]{64}\\z")))' <<< "$manifest" >/dev/null; then
+        print_error "The selected full documents need a valid manifest and must fit in two messages"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    for role in readme spec implementation; do
+        row=$(jq -c --arg role "$role" '.files[]|select(.role==$role and .included)' <<< "$manifest") || return "$EXIT_CONFIG_ERROR"
+        [[ -n "$row" ]] || continue
+        hash=$(jq -er .sha256 <<< "$row") || return "$EXIT_CONFIG_ERROR"
+        if [[ -z "$out" ]]; then
+            source=$(jq -jr '.path+"."' <<< "$row") || return "$EXIT_CONFIG_ERROR"
+            text=$(apr_size_document "${source%.}" "$row" | apr_split_read_text "$hash") || return "$EXIT_CONFIG_ERROR"
+        else
+            case "$role" in readme) source=$retained_readme ;; spec) source=$retained_spec ;; implementation) source=$retained_impl ;; esac
+            [[ -f "$source" && ! -L "$source" ]] || return "$EXIT_CONFIG_ERROR"
+            text=$(apr_split_read_text "$hash" < "$source") || return "$EXIT_CONFIG_ERROR"
+        fi
+        text=${text%.}
+        [[ "${#text}" == "$(jq -r .bytes <<< "$row")" ]] || return "$EXIT_CONFIG_ERROR"
+        case "$role" in readme) readme=$text ;; spec) spec=$text ;; implementation) implementation=$text; impl_header=$'\n\n--- APR IMPLEMENTATION ---\n' ;; esac
+    done
+
+    hash=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    bundle_id=$({ printf 'apr-split-v1\n%s\n%s\n' "$limit" "$hash"; jq -cS . <<< "$manifest"; } | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    ack="APR_WAITING_FOR_PART_2 $bundle_id"
+    first=$'APR_BUNDLE_PART=1/2\n'"APR_BUNDLE_ID=$bundle_id"$'\nThe review documents follow inline across two messages. After this first message, send only the waiting acknowledgement at its end. Apply the review instructions after receiving part 2.\n\n'"$prompt"$'\n\n--- APR README ---\n'
+    readme_offset=${#first}
+    first+="$readme"$'\n\n--- APR SPECIFICATION (first segment) ---\n'
+    spec_offset=${#first}
+    first_end=$'\n\nEnd of part 1. Do not provide revisions yet. Reply with exactly this one line and wait for part 2:\n'"$ack"
+    second=$'APR_BUNDLE_PART=2/2\n'"APR_BUNDLE_ID=$bundle_id"$'\n\n--- APR SPECIFICATION (continued) ---\n'
+    second_end=$'\n\nEnd of part 2. Use both parts and complete the review requested in part 1, including any requested manifest acknowledgement.'
+    keep=$((limit - spec_offset - ${#first_end}))
+    if ((keep < 0)); then
+        print_error "The instructions, complete README and waiting acknowledgement exceed the first split message budget"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    ((keep <= ${#spec})) || keep=${#spec}
+    # Move back at most three bytes to the beginning of the next code point.
+    while ((keep > 0 && keep < ${#spec})) && [[ "${spec:keep:1}" == [$'\x80'-$'\xbf'] ]]; do keep=$((keep-1)); done
+    local continuation_offset=${#second} impl_offset
+    first+="${spec:0:keep}$first_end"
+    second+="${spec:keep}$impl_header"
+    impl_offset=${#second}
+    second+="$implementation$second_end"
+    if ((${#second} > limit)); then
+        print_error "The remaining specification and implementation exceed the second split message budget"
+        return "$EXIT_CONFIG_ERROR"
+    fi
+    one_hash=$(printf '%s' "$first" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    two_hash=$(printf '%s' "$second" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    metadata=$(jq -nc --arg id "$bundle_id" --arg ack "$ack" --argjson limit "$limit" --argjson keep "$keep" \
+        --arg one "$one_hash" --arg two "$two_hash" --argjson one_bytes "${#first}" --argjson two_bytes "${#second}" \
+        --argjson readme_offset "$readme_offset" --argjson readme_bytes "${#readme}" --argjson spec_offset "$spec_offset" \
+        --argjson continuation "$continuation_offset" --argjson rest "$((${#spec} - keep))" \
+        --argjson has_impl "$([[ -n "$impl_header" ]] && printf true || printf false)" \
+        --argjson impl_offset "$impl_offset" --argjson impl_bytes "${#implementation}" '
+        {version:1,bundle_id:$id,ack:$ack,limit_bytes:$limit,spec_split_bytes:$keep,
+         parts:[{part:1,bytes:$one_bytes,sha256:$one,sections:[
+                    {role:"readme",offset:$readme_offset,source_offset:0,bytes:$readme_bytes},
+                    {role:"spec",offset:$spec_offset,source_offset:0,bytes:$keep}]},
+                {part:2,bytes:$two_bytes,sha256:$two,sections:[
+                    {role:"spec",offset:$continuation,source_offset:$keep,bytes:$rest},
+                    (if $has_impl then {role:"implementation",offset:$impl_offset,source_offset:0,bytes:$impl_bytes} else empty end)]}]}') || return "$EXIT_CONFIG_ERROR"
+    if [[ -n "$out" ]]; then
+        (umask 077; set -C
+         printf '%s' "$first" > "$out/part1.txt" && printf '%s' "$second" > "$out/part2.txt" &&
+         chmod 400 "$out/part1.txt" "$out/part2.txt" &&
+         printf '%s\n' "$metadata" > "$out/plan.json" && chmod 400 "$out/plan.json") || return "$EXIT_CONFIG_ERROR"
+    elif [[ "$include_bytes" == true ]]; then
+        jq -c --rawfile first <(printf '%s' "$first") --rawfile second <(printf '%s' "$second") \
+            '.parts[0].text=$first|.parts[1].text=$second' <<< "$metadata"
+    else
+        printf '%s\n' "$metadata"
+    fi
+}
+
+apr_split_preview_plan() {
+    local hash prompt
+    hash=$(printf '%s' "$2" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+    prompt=$(printf '%s' "$2" | apr_split_read_text "$hash") || return "$EXIT_CONFIG_ERROR"
+    apr_split_messages "$1" "${prompt%.}" "$3" "$4" '' "${5:-false}" '' '' ''
+}
+
+# Execute/replay callers supply private snapshots and the accepted prompt hash.
+# Publish the plan only after both files exist. Never replace earlier evidence.
+apr_split_pack() {
+    local out="$1" prompt file
+    [[ -d "$out" && ! -L "$out" && -f "$3" && ! -L "$3" ]] || return "$EXIT_CONFIG_ERROR"
+    for file in part1.txt part2.txt plan.json; do
+        [[ ! -e "$out/$file" && ! -L "$out/$file" ]] || return "$EXIT_CONFIG_ERROR"
+    done
+    prompt=$(apr_split_read_text "$9" < "$3") || return "$EXIT_CONFIG_ERROR"
+    apr_split_messages "$2" "${prompt%.}" "$7" "$8" "$out" false "$4" "$5" "$6"
+}
+
+# An explicit offline split preview replaces only single-turn byte-budget
+# findings. All other lint findings, including promoted warnings, still apply.
+cmd_split() {
+    local workflow="${WORKFLOW:-default}" round="${LINT_ROUND:-${1:-}}" validation='{}' code=ok hint='' data='{}'
+    local manifest include prompt digest plan
+    if [[ "$#" -gt 1 || ( -n "${LINT_ROUND:-}" && "$#" -gt 0 ) ||
+        "${APR_NO_LINT:-0}" == 1 || "${DRY_RUN:-false}" == true || "${RENDER:-false}" == true ||
+        "${SHOW_MANIFEST:-false}" == true || "${COPY:-false}" == true ]]; then
+        code=usage_error; hint="Supply a single round number for the offline split preview and keep lint enabled"
+    elif ! command -v jq >/dev/null 2>&1; then
+        code=dependency_missing; hint="Split preview requires jq"
+    else
+        validation=$(APR_SIZE_POLICY=strict validate_workflow_local "$workflow" "$round" "${INCLUDE_IMPL:-false}") || return $?
+        validation=$(jq -c '
+            .errors |= map(select(.details.kind!="prompt_budget" and .details.kind!="bundle_budget")) |
+            .valid=(.errors|length==0) | .code=(.errors[0].code // "ok")
+        ' <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+        code=$(jq -r .code <<< "$validation")
+        if [[ "$code" != ok ]]; then
+            hint="Fix local workflow findings before splitting"; data=$validation
+        else
+            manifest=$(jq -c .resolved.manifest <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+            include=$(jq -r .resolved.include_impl_effective <<< "$validation") || return "$EXIT_CONFIG_ERROR"
+            prompt=$(build_revision_prompt "$include" "$CONFIG_DIR/workflows/$workflow.yaml" "$manifest" && printf '.') || return "$EXIT_CONFIG_ERROR"
+            prompt=${prompt%.}
+            digest=$(printf '%s' "$prompt" | document_sha256_stdin) || return "$EXIT_CONFIG_ERROR"
+            if [[ "$digest" != "$(jq -r .resolved.prompt_hash <<< "$validation")" ]]; then
+                code=attachment_mismatch; hint="Workflow changed during preview; run split again"
+            elif ! plan=$(apr_split_preview_plan "$manifest" "$prompt" "${APR_MAX_PROMPT_BYTES-120000}" "${APR_MAX_BUNDLE_BYTES-200000}" "${REPLAY_INCLUDE_BYTES:-false}"); then
+                code=validation_failed; hint="Check source integrity and both split message budgets"; data='{"kind":"split_unavailable"}'
+            else
+                data=$(printf '%s' "$plan" | jq -c --argjson v "$validation" '.+($v.resolved|{workflow,round,prompt_hash,manifest})+{warnings:$v.warnings}') || return "$EXIT_CONFIG_ERROR"
+            fi
+        fi
+    fi
+    if [[ "$code" != ok ]]; then
+        if [[ "${ROBOT_MODE:-false}" == true ]]; then robot_fail "$code" "$data" "$hint"; return $?; fi
+        if [[ "${STATS_JSON:-false}" == true ]]; then printf '%s\n' "$data"
+        elif [[ "$data" == "$validation" && "$validation" != '{}' ]]; then render_local_validation "$validation"; fi
+        print_error "$hint"; apr_emit_error_code_tag "$code"; return "$(apr_exit_code_for_code "$code")"
+    fi
+    if [[ "${ROBOT_MODE:-false}" == true ]]; then robot_json true ok "$data"
+    elif [[ "${STATS_JSON:-false}" == true || "${REPLAY_INCLUDE_BYTES:-false}" == true ]]; then printf '%s\n' "$data"
+    else
+        jq -r '"Split review: \(.workflow) round \(.round), \(.limit_bytes) bytes per message",
+            (.parts[]|"Part \(.part): \(.bytes) bytes, sha256=\(.sha256)"),("Required first reply: "+.ack),
+            (.warnings[]|"Warning: "+.message)' <<< "$data" >&2
+        print_info "Use --include-bytes to export both exact messages as private JSON"
+    fi
+}
+
 # Preview the exact -p bytes with the same local checks and assembly as run.
 robot_render() {
     local workflow="${WORKFLOW:-default}" round="${LINT_ROUND:-${1:-}}" validation code manifest include prompt digest data
@@ -14299,6 +14477,7 @@ robot_help() {
             lint: "Offline local workflow validation (apr robot lint [round])",
             render: "Preview exact Oracle prompt bytes, SHA-256 and selected document manifest offline (apr robot render <round>)",
             workflow: "Offline workflow explain, or migrate [-w NAME|--all] [--yes] for validated legacy-template migration",
+            split: "Preview two lossless review messages offline (split <round>; --include-bytes exports both exact messages)",
             replay: "Validate retained input bundle offline (replay <round|record>; --include-bytes exports private prompt/doc bytes)",
             bundle: "Export a private diagnostic snapshot offline (bundle run:<workflow>:<run_id>)",
             recover: "Recover an orphaned run or salvage a failed review from its verified original session (recover run:<workflow>:<run_id>)",
@@ -14407,7 +14586,7 @@ cmd_robot() {
                 shift
                 ;;
             --include-bytes)
-                [[ "$robot_cmd" == replay ]] || { robot_fail usage_error '{}' "--include-bytes requires replay"; return $?; }
+                [[ "$robot_cmd" == replay || "$robot_cmd" == split ]] || { robot_fail usage_error '{}' "--include-bytes requires replay or split"; return $?; }
                 REPLAY_INCLUDE_BYTES=true; shift
                 ;;
             --wait|--timeout)
@@ -14497,6 +14676,9 @@ cmd_robot() {
         validate)
             robot_validate "${LINT_ROUND:-${robot_args[0]:-}}"
             ;;
+        split)
+            cmd_split "${robot_args[@]}"
+            ;;
         render)
             robot_render "${robot_args[@]}"
             ;;
@@ -14574,6 +14756,7 @@ show_help() {
         gum style --foreground 214 --bold "COMMANDS" >&2
         gum style --foreground 39 "  Core Workflow" >&2
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
+        echo "    split <round>         Preview two review messages offline (--include-bytes exports)" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Recover an orphaned or failed review from its original session" >&2
@@ -14703,6 +14886,7 @@ show_help() {
         echo -e "${BOLD}${YELLOW}COMMANDS${NC}" >&2
         echo -e "  ${CYAN}Core Workflow${NC}" >&2
         echo "    doctor               Diagnose Oracle CLI and remote availability" >&2
+        echo "    split <round>         Preview two review messages offline (--include-bytes exports)" >&2
         echo "    replay <round|meta>   Validate saved inputs offline (--include-bytes exports)" >&2
         echo "    bundle <run:...>      Export a private diagnostic snapshot offline" >&2
         echo "    recover <run:...>     Recover an orphaned or failed review from its original session" >&2
@@ -14838,7 +15022,7 @@ main() {
     # Check for updates (opt-in, non-blocking)
     if [[ "$resume_requested" != true ]]; then
         case "${1:-}" in
-            doctor|lint|queue|replay|bundle|recover|run-status|result|tail|integrate|robot|workflow) ;;
+            doctor|lint|queue|split|replay|bundle|recover|run-status|result|tail|integrate|robot|workflow) ;;
             *) check_for_updates ;;
         esac
     fi
@@ -14951,7 +15135,7 @@ main() {
                 shift
                 ;;
             --include-bytes)
-                [[ "$command" == replay ]] || { print_error "--include-bytes requires replay"; return "$EXIT_USAGE_ERROR"; }
+                [[ "$command" == replay || "$command" == split ]] || { print_error "--include-bytes requires replay or split"; return "$EXIT_USAGE_ERROR"; }
                 REPLAY_INCLUDE_BYTES=true; shift
                 ;;
             --apply|--yes)
@@ -15148,6 +15332,9 @@ main() {
     case "$command" in
         doctor)
             cmd_doctor "${positional_args[@]}"
+            ;;
+        split)
+            cmd_split "${positional_args[@]}"
             ;;
         lint)
             cmd_lint "${LINT_ROUND:-${positional_args[0]:-1}}"
