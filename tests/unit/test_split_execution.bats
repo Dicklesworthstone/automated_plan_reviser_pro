@@ -4,6 +4,9 @@ load '../helpers/test_helper.bash'
 setup() {
     setup_test_environment
     load_apr_functions
+    # Retain the production writer for lifecycle cases that must validate
+    # actual checkpoints, beyond the isolated protocol fixtures below.
+    eval "$(declare -f ledger_publish | sed '1s/ledger_publish/split_runtime_publish/')"
     cd "$TEST_PROJECT" || return
     APR_RUN_ACTIVE=true
     APR_LEDGER_DIR="$TEST_DIR/run"
@@ -42,6 +45,11 @@ setup() {
     cat > "${ORACLE_CMD[0]}" <<'ORACLE'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ "$1" == session ]]; then
+    [[ "$#" -eq 3 && "$3" == --render ]]
+    printf '%s\n' "$*" >> "$SPLIT_FIXTURE/attachments"
+    exit 0
+fi
 if [[ "$1" == --help ]]; then
     if [[ "$SPLIT_MODE" == api_only ]]; then
         printf '%s\n' '--followup <sessionId|responseId> Continue an API response.' '--browser-follow-up <prompt> Browser follow-up chain.'
@@ -134,6 +142,16 @@ split_review() {
            $args[($args|index("-p"))+1]=="[redacted]" and $args[($args|index("--slug"))+1]=="example-part2")' "$APR_LEDGER_RECORD"
     jq -e '.retry_guard.reason=="split_part2_unresolved" and .execution.attempts_count==2 and
         .trust.split.ack_matched' "$SPLIT_FIXTURE/checkpoint-part2_starting.json"
+    local first_hash second_hash ack_hash
+    first_hash=$(document_sha256_stdin < "$APR_LEDGER_DIR/split-execution/part1.inventory")
+    second_hash=$(document_sha256_stdin < "$APR_LEDGER_DIR/split-execution/part2.inventory")
+    ack_hash=$(document_sha256_stdin < "$APR_LEDGER_DIR/split-execution/part1-ack.md")
+    jq -e --arg first "$first_hash" '.trust.split.inventory_sha256=={part1:$first,part2:null} and
+        .trust.split.ack_sha256==null' "$SPLIT_FIXTURE/checkpoint-part1_starting.json"
+    jq -e --arg first "$first_hash" --arg ack "$ack_hash" '.trust.split.inventory_sha256=={part1:$first,part2:null} and
+        .trust.split.ack_sha256==$ack' "$SPLIT_FIXTURE/checkpoint-part1_acknowledged.json"
+    jq -e --arg first "$first_hash" --arg second "$second_hash" --arg ack "$ack_hash" '
+        .trust.split.inventory_sha256=={part1:$first,part2:$second} and .trust.split.ack_sha256==$ack' "$APR_LEDGER_RECORD"
     [[ ! -e "$APR_LEDGER_DIR/oracle-session-start" && -z "$(oracle_session_for_run)" ]]
 }
 
@@ -223,4 +241,112 @@ assert_split_hold() {
     [[ "$(wc -l < "$SPLIT_FIXTURE/launches")" -eq 1 && ! -e "$APR_RUN_OUTPUT" ]]
     jq -e '.trust.split.phase=="part2_parent_changed" and (.trust.split.invocations|length)==1 and
         .retry_guard.reason=="split_parent_changed" and .execution.attempts_count==1' "$APR_LEDGER_RECORD"
+}
+
+# Build the real ledger, accepted-input snapshot and split plan used by the
+# command path. The provider remains local; persistence and readers are real.
+prepare_runtime_split() {
+    ledger_publish() {
+        split_runtime_publish "$@" || return $?
+        local phase meta
+        phase=$(jq -r '.trust.split.phase // empty' "$1") || return 1
+        if [[ -n "$phase" ]]; then cp "$1" "$SPLIT_FIXTURE/checkpoint-$phase.json" || return 1; fi
+        if [[ "$SPLIT_MODE" == late_rebind && "$phase" == part2_starting ]]; then
+            meta="$ORACLE_HOME_DIR/sessions/actual-first-9/meta.json"
+            jq '.browser.runtime.conversationId="substituted"' "$meta" > "$meta.changed" && mv "$meta.changed" "$meta"
+        fi
+    }
+    setup_test_workflow default
+    cat > .apr/workflows/default.yaml <<'YAML'
+name: default
+documents:
+  readme: README.md
+  spec: SPECIFICATION.md
+  implementation: IMPLEMENTATION.md
+oracle:
+  model: gpt-model
+  thinking_time: heavy
+rounds:
+  output_dir: .apr/rounds/default
+template: |
+  Review the attached README and specification for missing requirements.
+YAML
+    awk 'BEGIN {for (i=0;i<590;i++) printf "Requirement %04d preserves every résumé byte.\n",i}' > SPECIFICATION.md
+    export APR_SIZE_POLICY=split APR_MAX_PROMPT_BYTES=16000 APR_MAX_BUNDLE_BYTES=16000 APR_ALLOW_NONPRO_MODELS=1
+    local manifest prompt resolved
+    APR_RUN_WORKFLOW=default; APR_RUN_ROUND=1
+    APR_RUN_VALIDATION=$(validate_workflow_local default 1 false)
+    jq -e '.valid and .resolved.size_policy.split!=null' <<< "$APR_RUN_VALIDATION"
+    manifest=$(jq -c .resolved.manifest <<< "$APR_RUN_VALIDATION")
+    prompt=$(build_revision_prompt false .apr/workflows/default.yaml "$manifest")
+    resolved=$(jq -c '.resolved | {readme:.readme_path,spec:.spec_path,implementation:.implementation_path,
+        model,thinking_time,output_dir,impl_every_n}' <<< "$APR_RUN_VALIDATION")
+    apr_run_begin default 1 apr-default-round-1 .apr/workflows/default.yaml .apr/rounds/default/round_1.md
+    apr_capture_replay_bundle .apr/workflows/default.yaml "$manifest" "$prompt" "$resolved"
+    ledger_bind_invocation gpt-model heavy --engine browser -m gpt-model --write-output "$APR_RUN_OUTPUT" -p "$prompt"
+    SPLIT_ACK=$(jq -r .ack "$APR_SPLIT_PACK_DIR/plan.json")
+}
+
+@test "split persists parent-change hold through the real ledger schema" {
+    prepare_runtime_split
+    export SPLIT_MODE=late_rebind
+    local code=0 mutation record
+    split_review || code=$?
+    [[ "$code" == 12 && "$APR_ATTEMPTS_COUNT" == 1 ]]
+    [[ $(wc -l < "$SPLIT_FIXTURE/launches") -eq 1 && ! -e "$APR_RUN_OUTPUT" ]]
+    ledger_validate < "$APR_LEDGER_FILE"
+    cmp "$APR_LEDGER_RECORD" "$APR_LEDGER_FILE"
+    jq -e '.state=="started" and .execution.attempts_count==1 and .trust.split.phase=="part2_parent_changed" and
+        .trust.split.ack_matched and .trust.split.part2==null and (.trust.split.invocations|length)==1 and
+        .retry_guard.reason=="split_parent_changed"' "$APR_LEDGER_FILE"
+    record=$(apr_run_status_data "run:default:$APR_LEDGER_RUN_ID")
+    jq -e '.split.phase=="part2_parent_changed" and .submission_hold.reason=="split_parent_changed"' <<< "$record"
+    for mutation in '.execution.attempts_count=2' '.trust.split.ack_matched=false' \
+        '.trust.split.inventory_sha256.part1="changed"' '.trust.split.inventory_sha256.part2=null' \
+        '.trust.split.ack_sha256=null'; do
+        run ledger_validate <<< "$(jq "$mutation" "$APR_LEDGER_FILE")"
+        [[ "$status" -ne 0 ]]
+    done
+    # Optional pins strengthen new records without invalidating old ones.
+    jq 'del(.trust.split.inventory_sha256,.trust.split.ack_sha256)' "$APR_LEDGER_FILE" | ledger_validate
+    run attach_session "run:default:$APR_LEDGER_RUN_ID"
+    [[ "$status" -eq 4 && ! -e "$SPLIT_FIXTURE/attachments" ]]
+}
+
+@test "split run references attach to the exact child and reject changed lineage or evidence" {
+    prepare_runtime_split
+    split_review
+    ledger_validate < "$APR_LEDGER_FILE"
+    attach_session "run:default:$APR_LEDGER_RUN_ID"
+    printf 'session actual-child-11 --render\n' | cmp - "$SPLIT_FIXTURE/attachments"
+    [[ $(wc -l < "$SPLIT_FIXTURE/launches") -eq 2 ]]
+
+    # A completed child can be durably pinned for recovery before harvesting.
+    jq '.trust.split.phase="part2_recovering" | .trust.split.answer_sha256=null' "$APR_LEDGER_FILE" | ledger_validate
+    run ledger_validate <<< "$(jq '.trust.split.phase="part2_recovering" | .trust.split.answer_sha256=null | .trust.split.part2=null' "$APR_LEDGER_FILE")"
+    [[ "$status" -ne 0 ]]
+
+    local metadata="$ORACLE_HOME_DIR/sessions/actual-child-11/meta.json" mutation
+    cp "$metadata" "$TEST_DIR/child.original.json"
+    for mutation in '.options.followupSessionId="unrelated"' '.browser.runtime.conversationId="another-chat"' \
+        '.browser.runtime.tabUrl="https://example.org/c/chat-123"' '.status="running"'; do
+        jq "$mutation" "$TEST_DIR/child.original.json" > "$metadata"
+        run attach_session "run:default:$APR_LEDGER_RUN_ID"
+        [[ "$status" -eq 4 && $(wc -l < "$SPLIT_FIXTURE/attachments") -eq 1 ]]
+    done
+    cp "$TEST_DIR/child.original.json" "$metadata"
+
+    # A syntactically valid ACK with different newline bytes fails its pin.
+    cp "$APR_LEDGER_DIR/split-execution/part1-ack.md" "$TEST_DIR/original-ack"
+    printf '%s\n' "$SPLIT_ACK" > "$APR_LEDGER_DIR/split-execution/part1-ack.md"
+    run attach_session "run:default:$APR_LEDGER_RUN_ID"
+    [[ "$status" -eq 4 && $(wc -l < "$SPLIT_FIXTURE/attachments") -eq 1 ]]
+    cp "$TEST_DIR/original-ack" "$APR_LEDGER_DIR/split-execution/part1-ack.md"
+
+    # Current ambiguity cannot be resolved by falling back to the parent.
+    mkdir "$ORACLE_HOME_DIR/sessions/duplicate-child"
+    jq '.id="duplicate-child"' "$metadata" > "$ORACLE_HOME_DIR/sessions/duplicate-child/meta.json"
+    run attach_session "run:default:$APR_LEDGER_RUN_ID"
+    [[ "$status" -eq 4 && $(wc -l < "$SPLIT_FIXTURE/attachments") -eq 1 ]]
+    [[ $(wc -l < "$SPLIT_FIXTURE/launches") -eq 2 ]]
 }

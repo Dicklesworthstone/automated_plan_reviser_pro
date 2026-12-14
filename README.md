@@ -1527,6 +1527,15 @@ APR sends the first message and checks for the exact acknowledgement shown in th
 
 `apr run-status` shows the protocol phase and acknowledgement. If a client disconnects or APR cannot establish the conversation identity, the run stays held for inspection. `apr replay 1 --json --include-bytes` exports the exact messages as `split_parts[].base64` from the retained run. These exports contain the selected project text.
 
+Use `apr attach run:<workflow>:<run-id>` to view a split review's existing
+conversation. APR selects the second session once that turn has been dispatched,
+checks its native parent and conversation against the acknowledged first turn,
+and verifies the retained inventory and acknowledgement bytes. Before a second
+turn is dispatched, it can select the verified first session. Changed or
+ambiguous evidence blocks attachment. Attaching never sends a follow-up prompt.
+The ledger retains a distinct `part2_parent_changed` hold when the first session
+changes before dispatch, with one producer attempt and no second submission.
+
 Auto-trim reduces the selected implementation document first, then the
 specification, and README last. It preserves the longest UTF-8 prefix that
 fits at the selected step, backing off an incomplete final character. Each

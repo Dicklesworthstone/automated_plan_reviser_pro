@@ -12,6 +12,13 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ### Fixed
 
+- **Split review attachment and checkpoints**: Stable run references now select
+  the correct split-review session using its own creation inventory, exact
+  acknowledgement and native conversation lineage. The ledger pins inventory
+  and acknowledgement bytes and accepts the parent-change hold with its actual
+  one-submission count. Attachment refuses changed or ambiguous evidence and
+  never submits another turn.
+
 - **Reconcile stale review reports**: Stats, dashboards, and exports select the
   latest retained successful review, reconstruct missing metrics from verified
   evidence, and refresh comparisons affected by reruns. Unavailable or conflicting

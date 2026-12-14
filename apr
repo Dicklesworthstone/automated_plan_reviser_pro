@@ -1917,8 +1917,10 @@ oracle_split_checkpoint() {
     candidate=$(umask 077; mktemp "${APR_LEDGER_FILE%/*}/.ledger-split.XXXXXX") || return "$EXIT_CONFIG_ERROR"
     jq -c --arg phase "$phase" --argjson first "$split_first" --argjson second "$split_second" \
         --argjson ack "$split_ack_matched" --arg hash "$split_answer_hash" --argjson invocations "$split_invocations" --arg stamp "$(iso_timestamp)" \
+        --argjson inventories "$split_inventory_sha256" --arg ack_hash "$split_ack_hash" \
         --argjson attempts "$APR_ATTEMPTS_COUNT" --argjson guard "${ORACLE_RETRY_SESSION:-null}" '
         .trust.split={version:1,phase:$phase,part1:$first,part2:$second,ack_matched:$ack,invocations:$invocations,
+            inventory_sha256:$inventories,ack_sha256:(if $ack_hash=="" then null else $ack_hash end),
             answer_sha256:(if $hash=="" then null else $hash end)} |
         .execution.attempts_count=$attempts |
         if $guard!=null then .retry_guard=$guard | .oracle_failure_kind="session_uncertain" |
@@ -1929,19 +1931,35 @@ oracle_split_checkpoint() {
     APR_LEDGER_RECORD="$candidate"
 }
 
+# Compare the actual bytes. Command substitution would discard trailing
+# newlines or NUL bytes and could turn an invalid acknowledgement into a match.
+oracle_split_ack_matches() {
+    local sink="$1" expected="$2"
+    [[ -f "$sink" && -r "$sink" && ! -L "$sink" ]] && {
+        cmp -s "$sink" <(printf '%s' "$expected") ||
+        cmp -s "$sink" <(printf '%s\n' "$expected") ||
+        cmp -s "$sink" <(printf '%s\r\n' "$expected")
+    }
+}
+
 # Resolve only an actual, newly created browser session. For a follow-up the
 # native client must also persist the specific parent ID it resumed. A slug,
-# browser tab, or coincidentally matching response is insufficient.
+# browser tab, or coincidentally matching response is insufficient. Read-only
+# attachment may also inspect a running session with the same identity checks.
 oracle_split_session() {
     local sink="$1" marker="$2" parent="$3" conversation="$4" id metadata evidence
+    local allow_running="${5:-false}" required_status=completed
+    [[ "$allow_running" == false || "$allow_running" == true ]] || return 1
+    [[ "$allow_running" != true ]] || required_status=''
     id=$(resolve_oracle_session_id "$sink" "$marker") || return 1
     [[ -n "$id" && "$id" != resp_* && "$id" != "$parent" ]] || return 1
     metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$id/meta.json"
-    evidence=$(recovery_session_evidence "$metadata" "$id" "$sink" completed) || return 1
-    jq -se --arg parent "$parent" --arg conversation "$conversation" --argjson evidence "$evidence" '
+    evidence=$(recovery_session_evidence "$metadata" "$id" "$sink" "$required_status") || return 1
+    jq -se --arg parent "$parent" --arg conversation "$conversation" --argjson evidence "$evidence" --argjson allow_running "$allow_running" '
         select(length==1) | .[0] |
         ($evidence.conversation_id) as $chat |
         def chaturl($id): test("^https://(chatgpt[.]com|chat[.]openai[.]com)(/[^?#]*)?/c/"+$id+"([/?#]|$)");
+        (.status=="completed" or ($allow_running and .status=="running")) and
         ($chat|test("^[A-Za-z0-9-]+$")) and
         # A path component alone also matches a foreign origin. Reject every
         # explicit conversation URL that disagrees with the verified chat.
@@ -1961,10 +1979,71 @@ oracle_split_session() {
     printf '%s\n' "$evidence"
 }
 
+# A split run has two separate native sessions. Select the dispatched child
+# instead of resolving the ordinary run sink or silently falling back to its
+# parent. Attachment only renders an existing session; it never sends turn 2.
+oracle_split_attach_session() {
+    local directory="$1" observation="$2" work phase first second='' saved parent conversation ack
+    local first_marker second_marker first_hash second_hash='' expected selected ack_hash=''
+    local first_running=false second_running=false
+    work="$directory/split-execution"
+    [[ -d "$work" ]] && metrics_execution_path_safe "$work" || return 1
+    phase=$(jq -er '.split.phase' <<< "$observation") || return 1
+    case "$phase" in
+        part1_starting|ack_rejected|part1_acknowledged) selected=1 ;;
+        part2_starting|part2_recovering|answer_rejected|completed) selected=2 ;;
+        *) return 1 ;;
+    esac
+    first_marker="$work/part1.inventory"
+    [[ -f "$first_marker" && -r "$first_marker" ]] && metrics_execution_path_safe "$first_marker" || return 1
+    first_hash=$(document_sha256_stdin < "$first_marker") || return 1
+    expected=$(jq -r '.split.inventory_sha256.part1 // empty' <<< "$observation") || return 1
+    [[ -z "$expected" || "$first_hash" == "$expected" ]] || return 1
+    saved=$(jq -c '.split.part1' <<< "$observation") || return 1
+    [[ "$saved" != null ]] || first_running=true
+    first=$(oracle_split_session "$work/part1-ack.md" "$first_marker" '' '' "$first_running") || return 1
+    if [[ "$saved" != null ]]; then
+        [[ "$first" == "$saved" ]] || return 1
+    else
+        [[ "$phase" == part1_starting ]] || return 1
+    fi
+    if jq -e '.split.ack_matched' <<< "$observation" >/dev/null; then
+        ack=$(jq -er '.split_plan.ack' <<< "$observation") || return 1
+        oracle_split_ack_matches "$work/part1-ack.md" "$ack" || return 1
+        ack_hash=$(document_sha256_stdin < "$work/part1-ack.md") || return 1
+        expected=$(jq -r '.split.ack_sha256 // empty' <<< "$observation") || return 1
+        [[ -z "$expected" || "$ack_hash" == "$expected" ]] || return 1
+    fi
+    if [[ "$selected" == 2 ]]; then
+        jq -e '.split.ack_matched and .split.part1!=null' <<< "$observation" >/dev/null || return 1
+        parent=$(jq -er .id <<< "$first") || return 1
+        conversation=$(jq -er .conversation_id <<< "$first") || return 1
+        second_marker="$work/part2.inventory"
+        [[ -f "$second_marker" && -r "$second_marker" ]] && metrics_execution_path_safe "$second_marker" || return 1
+        second_hash=$(document_sha256_stdin < "$second_marker") || return 1
+        expected=$(jq -r '.split.inventory_sha256.part2 // empty' <<< "$observation") || return 1
+        [[ -z "$expected" || "$second_hash" == "$expected" ]] || return 1
+        saved=$(jq -c '.split.part2' <<< "$observation") || return 1
+        [[ "$saved" != null ]] || second_running=true
+        second=$(oracle_split_session "$work/part2-answer.md" "$second_marker" "$parent" "$conversation" "$second_running") || return 1
+        [[ "$saved" == null || "$second" == "$saved" ]] || return 1
+        [[ "$(oracle_split_session "$work/part2-answer.md" "$second_marker" "$parent" "$conversation" "$second_running")" == "$second" &&
+           "$(document_sha256_stdin < "$second_marker")" == "$second_hash" ]] || return 1
+    fi
+    [[ "$(oracle_split_session "$work/part1-ack.md" "$first_marker" '' '' "$first_running")" == "$first" &&
+       "$(document_sha256_stdin < "$first_marker")" == "$first_hash" ]] || return 1
+    if [[ -n "$ack_hash" ]]; then
+        oracle_split_ack_matches "$work/part1-ack.md" "$ack" &&
+            [[ "$(document_sha256_stdin < "$work/part1-ack.md")" == "$ack_hash" ]] || return 1
+    fi
+    if [[ "$selected" == 2 ]]; then jq -er .id <<< "$second"; else jq -er .id <<< "$first"; fi
+}
+
 oracle_run_split() {
     local LC_ALL=C pack="$APR_SPLIT_PACK_DIR" work="$APR_LEDGER_DIR/split-execution" model=""
     local plan ack slug='' part source content hash sink marker session parent='' conversation='' turn_exit
     local split_first=null split_second=null split_ack_matched=false split_answer_hash='' split_invocations='[]' invocation
+    local split_inventory_sha256='{"part1":null,"part2":null}' split_ack_hash=''
     local oracle_prompt_stdin=false
     local -a prompts=() use_stdin=() common=() followup=() turn_args=()
     # A restarted worker may observe a previous pre-launch checkpoint after
@@ -2032,6 +2111,9 @@ oracle_run_split() {
         if [[ "$part" == 1 ]]; then sink="$work/part1-ack.md"; else sink="$work/part2-answer.md"; fi
         marker="$work/part$part.inventory"
         oracle_session_snapshot "$marker" || return "$EXIT_CONFIG_ERROR"
+        hash=$(document_sha256_stdin < "$marker") || return "$EXIT_CONFIG_ERROR"
+        split_inventory_sha256=$(jq -c --arg part "part$part" --arg hash "$hash" '.[$part]=$hash' \
+            <<< "$split_inventory_sha256") || return "$EXIT_CONFIG_ERROR"
         if [[ "$part" == 2 ]]; then
             followup=(--followup "$parent")
         fi
@@ -2082,11 +2164,9 @@ oracle_run_split() {
         fi
         if [[ "$part" == 1 ]]; then
             split_first=$session
-            if [[ -f "$sink" && ! -L "$sink" ]] && {
-                cmp -s "$sink" <(printf '%s' "$ack") ||
-                cmp -s "$sink" <(printf '%s\n' "$ack") ||
-                cmp -s "$sink" <(printf '%s\r\n' "$ack"); }; then
+            if oracle_split_ack_matches "$sink" "$ack"; then
                 split_ack_matched=true
+                split_ack_hash=$(document_sha256_stdin < "$sink") || return "$EXIT_CONFIG_ERROR"
             else
                 ORACLE_FAILURE_KIND=split_validation_failed; ORACLE_RETRY_SESSION=''
                 oracle_split_checkpoint ack_rejected || return "$EXIT_CONFIG_ERROR"
@@ -6259,16 +6339,23 @@ ledger_validate() {
             . as $record | .inputs.size_policy.split as $plan | .trust.split as $proof |
             if $plan==null then $proof==null
             elif $proof==null then .state!="finished" and .execution.attempts_count==0
-            else $proof | (.phase|IN("part2_starting","answer_rejected","completed")) as $second |
+            else $proof | (.phase|IN("part2_starting","part2_recovering","answer_rejected","completed")) as $second |
                 .version==1 and (.phase|IN("part1_starting","ack_rejected","part1_acknowledged",
-                    "part2_starting","answer_rejected","completed")) and
+                    "part2_starting","part2_parent_changed","part2_recovering","answer_rejected","completed")) and
                 ($record.execution.attempts_count==(if $second then 2 else 1 end)) and
-                $record.execution.retries_count==0 and (.ack_matched==(.phase|IN("part1_acknowledged","part2_starting","answer_rejected","completed"))) and
+                $record.execution.retries_count==0 and (.ack_matched==(.phase|IN("part1_acknowledged","part2_starting","part2_parent_changed","part2_recovering","answer_rejected","completed"))) and
                 (if .phase=="part1_starting" then .part1==null else (.part1|split_evidence) end) and
-                (if (.phase|IN("answer_rejected","completed")) then (.part2|split_evidence) and
+                (if (.phase|IN("part2_recovering","answer_rejected","completed")) then (.part2|split_evidence) and
                     .part1.conversation_id==.part2.conversation_id and .part1.id!=.part2.id
                  else .part2==null end) and
                 (if .phase=="completed" then (.answer_sha256|digest) else .answer_sha256==null end) and
+                (if has("inventory_sha256") then .phase as $phase | .inventory_sha256 |
+                    type=="object" and keys==["part1","part2"] and (.part1|digest) and
+                    (if $second or $phase=="part2_parent_changed" then (.part2|digest) else .part2==null end)
+                 else true end) and
+                (if has("ack_sha256") then
+                    (if .ack_matched then (.ack_sha256|digest) else .ack_sha256==null end)
+                 else true end) and
                 (.invocations|type=="array" and [.[].turn]==(if $second then [1,2] else [1] end) and
                     all(.[]; (.prompt_transport|IN("argv","stdin")) and
                         (.oracle_args|type=="array" and all(.[];type=="string")))) and
@@ -11455,7 +11542,7 @@ attach_session() {
     # Run references defer identification until attach time (e.g. slow npx
     # startup), and follow retries without treating the requested slug as ID.
     if [[ "$session" == run:* ]]; then
-        local reference="${session#run:}" workflow run_id directory observation
+        local reference="${session#run:}" workflow run_id directory observation current_observation run_reference="$session"
         workflow="${reference%%:*}"
         run_id="${reference#*:}"
         if [[ ! "$workflow" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ||
@@ -11470,12 +11557,23 @@ attach_session() {
             print_error "Cannot verify this retained run before attaching; inspect its ledger"
             return "$EXIT_CONFIG_ERROR"
         fi
-        if jq -e '.state=="started" and .submission_hold!=null' <<< "$observation" >/dev/null; then
+        if jq -e '.split_plan!=null' <<< "$observation" >/dev/null; then
+            if ! session=$(oracle_split_attach_session "$directory" "$observation"); then
+                print_error "Cannot verify the current split-review session; inspect its retained turn identities"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            current_observation=$(apr_run_status_data "$run_reference") || return "$EXIT_CONFIG_ERROR"
+            if [[ "$(jq -cS '[.split_plan,.split]' <<< "$current_observation")" != "$(jq -cS '[.split_plan,.split]' <<< "$observation")" ]]; then
+                print_error "The split review advanced while selecting its session; retry attach for the current turn"
+                return "$EXIT_BUSY_ERROR"
+            fi
+        elif jq -e '.state=="started" and .submission_hold!=null' <<< "$observation" >/dev/null; then
             print_error "Submission identity is uncertain; automatic attachment cannot choose a conversation"
             print_info "Inspect the retained candidates with: apr run-status $session"
             return "$EXIT_CONFIG_ERROR"
+        else
+            session=$(resolve_oracle_session_id "$directory/output.md" "$directory/oracle-session-start")
         fi
-        session=$(resolve_oracle_session_id "$directory/output.md" "$directory/oracle-session-start")
         [[ -n "$session" ]] || { print_error "Oracle session identity is not yet verified for this APR run"; return "$EXIT_CONFIG_ERROR"; }
     fi
     print_banner
