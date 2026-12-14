@@ -12,6 +12,14 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ### Fixed
 
+- **Verify both split-review composer transcripts**: Composer verification now
+  records each native turn's actual transcript evidence against its packed
+  message. A confirmed first-turn discrepancy stops before a second submission;
+  a second-turn discrepancy remains visible on the retained answer and blocks
+  reuse, integration, and convergence. Per-turn observations are checkpointed
+  and preserved through recovery, including offline completion. Missing or
+  malformed artifacts remain distinct from verified matches.
+
 - **Recover interrupted split reviews**: `apr recover` and `queue run --recover`
   collect the original completed second session without submitting another
   prompt. Saved input, acknowledgement, inventory, parent, and conversation

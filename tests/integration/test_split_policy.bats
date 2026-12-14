@@ -10,12 +10,46 @@ setup() {
     unset APR_REQUIRE_ACK APR_REDACT APR_NO_LINT APR_VERIFY_COMPOSER ORACLE_REMOTE_HOST ORACLE_REMOTE_POOL
     export ORACLE_HOME_DIR="$TEST_DIR/oracle-home" SPLIT_CALLS="$TEST_DIR/calls"
     export SPLIT_DISCONNECT_TURN=0 SPLIT_BLOCK_ORACLE=0 SPLIT_HARVEST_SESSION=actual-review-2 SPLIT_HARVEST_MODE=complete
+    export SPLIT_TRANSCRIPT_PART1=missing SPLIT_TRANSCRIPT_PART2=missing SPLIT_TRANSCRIPT_ON_HARVEST=0
     mkdir -p "$SPLIT_CALLS" "$TEST_DIR/bin"
     cat > "$TEST_DIR/bin/oracle" <<'ORACLE'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "${1:-}" >> "$SPLIT_CALLS/invocations"
 [[ "$SPLIT_BLOCK_ORACLE" != 1 ]] || exit 94
+# Match Oracle's sealed browser artifact envelope, including its trimmed
+# answer and descriptor-derived appendix. Preview success alone is no receipt.
+split_transcript() {
+    local number="$1" mode="$2" id dir artifact digest bytes source_url="https://chatgpt.com/c/review-chat"
+    [[ "$mode" != missing ]] || return 0
+    if [[ "$mode" == wrong_chat ]]; then source_url="https://chatgpt.com/c/another-chat"; fi
+    if [[ "$mode" == foreign_source ]]; then source_url="https://example.test/c/review-chat"; fi
+    id="actual-review-$number"
+    dir="$ORACLE_HOME_DIR/sessions/$id"
+    mkdir -p "$dir/artifacts"
+    artifact="$dir/artifacts/transcript-$number.md"
+    {
+        if [[ "$mode" == malformed ]]; then printf 'Incomplete transcript envelope\n'; fi
+        printf '# Oracle Browser Transcript\n\nConversation: %s\n\n## Prompt\n\n' "$source_url"
+        cat "$SPLIT_CALLS/$number/prompt"
+        if [[ "$mode" == changed ]]; then printf '\nAdditional instructions appeared in the submitted composer.'; fi
+        printf '\n\n## Answer\n\n'
+        jq -jRs 'sub("^[\\s\uFEFF]+";"") | sub("[\\s\uFEFF]+\\z";"")' "$SPLIT_CALLS/$number/answer.md"
+        printf '\n\n## Artifacts\n\n- local: fixture.md\n'
+    } > "$artifact"
+    if command -v sha256sum >/dev/null; then digest=$(sha256sum "$artifact")
+    else digest=$(shasum -a 256 "$artifact"); fi
+    digest=${digest%% *}
+    bytes=$(wc -c < "$artifact")
+    jq --arg path "$artifact" --arg hash "$digest" --argjson bytes "$bytes" --arg source "$source_url" '
+        .artifacts=[{kind:"file",label:"local",path:"fixture.md"},
+            {kind:"transcript",path:$path,sizeBytes:$bytes,sha256:$hash,mimeType:"text/markdown",
+             sourceUrl:$source,validation:{type:"generic",ok:true},
+             transfer:{status:"not-needed"},origin:{mode:"local"}}]
+    ' "$dir/meta.json" > "$SPLIT_CALLS/$number/transcript-metadata.json"
+    cp "$SPLIT_CALLS/$number/transcript-metadata.json" "$dir/meta.json"
+    [[ "$mode" != damaged ]] || printf 'changed after sealing' >> "$artifact"
+}
 case "${1:-}" in
     --version) echo 'oracle 0.25.0'; exit 0 ;;
     --help)
@@ -38,6 +72,7 @@ case "${1:-}" in
             jq '.createdAt="2000-01-01T00:00:00Z"' "$ORACLE_HOME_DIR/sessions/actual-review-1/meta.json" > "$SPLIT_CALLS/changed-parent.json"
             cp "$SPLIT_CALLS/changed-parent.json" "$ORACLE_HOME_DIR/sessions/actual-review-1/meta.json"
         fi
+        if [[ "$SPLIT_TRANSCRIPT_ON_HARVEST" == 1 ]]; then split_transcript "$number" "$SPLIT_TRANSCRIPT_PART2"; fi
         printf 'Session: %s\nState: completed\nCapture identity: %s\n---\n' "$2" "$identity"
         exit 0 ;;
 esac
@@ -110,6 +145,11 @@ jq -nc --arg id "$id" --arg path "$sink" --arg parent "$parent" --arg hash "$sub
      options:{browserConfig:{},writeOutputPath:$path,followupSessionId:(if $parent=="" then null else $parent end)},
      browser:{runtime:{conversationId:"review-chat",tabUrl:"https://chatgpt.com/c/review-chat",submittedPromptHash:$hash}}}' \
     > "$ORACLE_HOME_DIR/sessions/$id/meta.json"
+if [[ "$turn" == 1 ]]; then
+    split_transcript "$number" "$SPLIT_TRANSCRIPT_PART1"
+elif [[ "$turn" == 2 && "$SPLIT_TRANSCRIPT_ON_HARVEST" != 1 ]]; then
+    split_transcript "$number" "$SPLIT_TRANSCRIPT_PART2"
+fi
 [[ "$turn" == 0 || "$turn" != "$SPLIT_DISCONNECT_TURN" ]] || exit 57
 ORACLE
     chmod +x "$TEST_DIR/bin/oracle"
@@ -147,6 +187,50 @@ assert_split_replay() {
     done
     [[ $(cat "$SPLIT_CALLS/2/parent") == actual-review-1 ]]
     grep -q '^Recommendation 89 ' ".apr/rounds/default/round_$round.md"
+}
+
+assert_split_transcript_evidence() {
+    local record="$1" aggregate="$2" first="$3" second="${4:-}" part id
+    jq -e --arg aggregate "$aggregate" --arg first "$first" --arg second "$second" '
+        .trust.composer_transcript |
+        .protocol=="split" and .status==$aggregate and
+        (.parts|map(.part))==(if $second=="" then [1] else [1,2] end) and
+        (.parts|map(.status))==(if $second=="" then [$first] else [$first,$second] end)
+    ' "$record"
+    for part in 1 2; do
+        if [[ "$part" == 2 && -z "$second" ]]; then continue; fi
+        id=$(jq -er --argjson part "$part" '.trust.split["part"+($part|tostring)].id' "$record")
+        # Bind each observation to its exact native session, submitted bytes,
+        # and sealed artifact. Two independent matched previews are not proof.
+        jq -e --argjson part "$part" --slurpfile native "$ORACLE_HOME_DIR/sessions/$id/meta.json" '
+            . as $record | .trust.composer_transcript.parts[$part-1] as $proof |
+            $proof.session_id==$native[0].id and
+            $proof.expected_composer_sha256==$record.inputs.size_policy.split.parts[$part-1].sha256 and
+            (if ($proof.status=="matched" or $proof.status=="mismatch") then
+                $proof.artifact_sha256==([$native[0].artifacts[]|select(.kind=="transcript")][0].sha256) and
+                ($proof.observed_composer_sha256|type=="string" and test("^[a-f0-9]{64}$")) and
+                (($proof.status=="matched")==($proof.observed_composer_sha256==$proof.expected_composer_sha256))
+             else $proof.artifact_sha256==null and $proof.observed_composer_sha256==null end)
+        ' "$record"
+    done
+}
+
+assert_split_transcript_mismatch_refuses_use() {
+    local round="$1"
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-mismatch-use"
+    export SPLIT_BLOCK_ORACLE=1
+    capture_streams "$APR_SCRIPT" robot integrate "$round" --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot run "$round" --resume --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot stats --compact
+    expect_status 0
+    jq -e --argjson round "$round" '.data.convergence |
+        .detected==false and .reason=="composer_transcript_mismatch" and .unverified_round==$round' <<< "$CAPTURED_STDOUT"
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-mismatch-use"
+    [[ ! -e "$SPLIT_CALLS/3" ]]
 }
 
 @test "split policy: detached robot finishes, replays both sent turns, reuses offline and rejects tampering" {
@@ -470,4 +554,168 @@ assert_split_harvest_hold() {
     cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
     [[ ! -e "$SPLIT_CALLS/harvests" && ! -e "$SPLIT_CALLS/3" ]]
     assert_split_replay 1
+}
+
+@test "split transcript: both submitted turns match their preview and retained proofs work offline" {
+    write_large_spec
+    export APR_VERIFY_COMPOSER=1 SPLIT_TRANSCRIPT_PART1=matched SPLIT_TRANSCRIPT_PART2=matched
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    expect_status 0
+    local record=.apr/rounds/default/round_1.meta.json id
+    id=$(jq -er .run_id "$record")
+    assert_split_transcript_evidence "$record" matched matched matched
+    jq .trust.composer_transcript "$record" > "$TEST_DIR/verified-transcripts.json"
+    capture_streams "$APR_SCRIPT" robot run-status "run:default:$id" --compact
+    expect_status 0
+    jq -e --slurpfile proof "$TEST_DIR/verified-transcripts.json" '.data.composer_transcript==$proof[0]' <<< "$CAPTURED_STDOUT"
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-transcripts"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions-offline"
+    export SPLIT_BLOCK_ORACLE=1
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    expect_status 0
+    jq -e '.ok and .data.reused' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$id" --compact
+    expect_status 0
+    jq -e '.ok and .data.reused and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    jq -e --slurpfile proof "$TEST_DIR/verified-transcripts.json" '.trust.composer_transcript==$proof[0]' "$record"
+    assert_split_replay 1
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-transcripts"
+}
+
+@test "split transcript: a changed first submission records rejection before the second producer" {
+    write_large_spec
+    export APR_VERIFY_COMPOSER=1 SPLIT_TRANSCRIPT_PART1=changed SPLIT_TRANSCRIPT_PART2=matched
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    expect_status 4
+    local record=.apr/rounds/default/round_1.meta.json
+    jq -e '.state=="failed" and .outcome.code=="validation_failed" and
+        .execution.attempts_count==1 and .execution.retries_count==0 and
+        .trust.split.phase=="part1_transcript_rejected" and .trust.split.ack_matched and
+        .trust.split.part1.id=="actual-review-1" and .trust.split.part2==null' "$record"
+    assert_split_transcript_evidence "$record" mismatch mismatch
+    [[ -s "$SPLIT_CALLS/1/answer.md" && ! -e "$SPLIT_CALLS/2" && ! -e .apr/rounds/default/round_1.md ]]
+}
+
+@test "split transcript: a changed second submission retains the review but refuses reuse integration and convergence" {
+    write_large_spec
+    export APR_VERIFY_COMPOSER=1 SPLIT_TRANSCRIPT_PART1=matched SPLIT_TRANSCRIPT_PART2=changed
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    expect_status 0
+    local record=.apr/rounds/default/round_1.meta.json id
+    id=$(jq -er .run_id "$record")
+    assert_split_transcript_evidence "$record" mismatch matched mismatch
+    jq -e '.state=="finished" and .trust.split.phase=="completed" and .execution.attempts_count==2' "$record"
+    cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
+    capture_streams "$APR_SCRIPT" robot result "run:default:$id" --compact
+    expect_status 0
+    jq -e '.ok and .data.output_verified and .data.composer_transcript.status=="mismatch"' <<< "$CAPTURED_STDOUT"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions-offline"
+    assert_split_transcript_mismatch_refuses_use 1
+    cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
+}
+
+@test "split transcript: missing malformed and damaged artifacts never become a matched receipt" {
+    write_large_spec
+    export APR_VERIFY_COMPOSER=1
+    local scenario round=0 aggregate first second
+    for scenario in 'missing matched unavailable unavailable matched' \
+        'matched malformed unverifiable matched unverifiable' \
+        'damaged matched unverifiable unverifiable matched'; do
+        read -r SPLIT_TRANSCRIPT_PART1 SPLIT_TRANSCRIPT_PART2 aggregate first second <<< "$scenario"
+        export SPLIT_TRANSCRIPT_PART1 SPLIT_TRANSCRIPT_PART2
+        round=$((round+1))
+        capture_streams "$APR_SCRIPT" run "$round" --wait --no-preflight --no-retry
+        expect_status 0
+        assert_split_transcript_evidence ".apr/rounds/default/round_$round.meta.json" "$aggregate" "$first" "$second"
+        jq -e '.state=="finished" and .execution.attempts_count==2 and
+            .trust.composer_transcript.status!="matched"' ".apr/rounds/default/round_$round.meta.json"
+    done
+    [[ -d "$SPLIT_CALLS/6" && ! -e "$SPLIT_CALLS/7" ]]
+}
+
+@test "split transcript: foreign conversation and foreign origin never receive matched credit" {
+    write_large_spec
+    export APR_VERIFY_COMPOSER=1 SPLIT_TRANSCRIPT_PART1=matched
+    local mode round=0 number record
+    for mode in wrong_chat foreign_source; do
+        export SPLIT_TRANSCRIPT_PART2="$mode"
+        round=$((round+1))
+        number=$((round*2))
+        capture_streams "$APR_SCRIPT" run "$round" --wait --no-preflight --no-retry
+        expect_status 0
+        record=".apr/rounds/default/round_$round.meta.json"
+        assert_split_transcript_evidence "$record" unverifiable matched unverifiable
+        jq -e '.state=="finished" and .trust.split.phase=="completed" and
+            .execution.attempts_count==2' "$record"
+        # Only the artifact's claimed source changes. Both original prompts
+        # and the useful review remain intact and available for inspection.
+        cmp "$SPLIT_CALLS/preview-1" "$SPLIT_CALLS/$((number-1))/prompt"
+        cmp "$SPLIT_CALLS/preview-2" "$SPLIT_CALLS/$number/prompt"
+        cmp "$SPLIT_CALLS/$number/answer.md" ".apr/rounds/default/round_$round.md"
+    done
+    [[ -d "$SPLIT_CALLS/4" && ! -e "$SPLIT_CALLS/5" ]]
+}
+
+@test "split transcript: recovery captures the harvested second turn and preserves first-turn proof offline" {
+    export APR_VERIFY_COMPOSER=1 SPLIT_TRANSCRIPT_PART1=matched SPLIT_TRANSCRIPT_PART2=matched SPLIT_TRANSCRIPT_ON_HARVEST=1
+    start_disconnected_split
+    local record=.apr/rounds/default/round_1.meta.json
+    assert_split_transcript_evidence "$record" unavailable matched
+    jq -e '.artifacts==null' "$ORACLE_HOME_DIR/sessions/actual-review-2/meta.json"
+    # The first observation is already retained. Only the original native
+    # identity, not continued access to its old artifact, is needed to recover.
+    mv "$ORACLE_HOME_DIR/sessions/actual-review-1/artifacts" "$ORACLE_HOME_DIR/sessions/actual-review-1/artifacts-offline"
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    expect_status 0
+    jq -e '.ok and .data.recovered and .data.new_producer_attempts==0 and
+        .data.execution.attempts_count==2 and .data.execution.retries_count==0' <<< "$CAPTURED_STDOUT"
+    assert_split_transcript_evidence "$record" matched matched matched
+    jq -e --slurpfile before "$TEST_DIR/started-split.json" '
+        .trust.composer_transcript.parts[0]==$before[0].trust.composer_transcript.parts[0] and
+        .outcome.oracle_exit_code==57 and .recovery.mode=="split"' "$record"
+    jq .trust.composer_transcript "$record" > "$TEST_DIR/recovered-transcripts.json"
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-recovered-transcripts"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions-offline"
+    export SPLIT_BLOCK_ORACLE=1
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    expect_status 0
+    jq -e '.ok and .data.reused and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot run 1 --resume --compact
+    expect_status 0
+    jq -e '.ok and .data.reused' <<< "$CAPTURED_STDOUT"
+    jq -e --slurpfile proof "$TEST_DIR/recovered-transcripts.json" '.trust.composer_transcript==$proof[0]' "$record"
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-recovered-transcripts"
+    [[ $(cat "$SPLIT_CALLS/harvests") == actual-review-2 && ! -e "$SPLIT_CALLS/3" ]]
+    assert_split_replay 1
+    # A different but well-formed digest must not replace the first proof
+    # sealed into the interrupted generation's immutable recovery source.
+    jq '.trust.composer_transcript.parts[0].artifact_sha256=("0"*64)' "$record" > "$TEST_DIR/substituted-transcript.json"
+    chmod u+w "$record" "$SPLIT_RUN_DIR/terminal.meta.json"
+    cp "$TEST_DIR/substituted-transcript.json" "$record"
+    cp "$TEST_DIR/substituted-transcript.json" "$SPLIT_RUN_DIR/terminal.meta.json"
+    load_apr_functions
+    capture_streams bash -c 'source "$1"; ledger_validate < "$2"' _ "$TEST_DIR/apr_functions.bash" "$TEST_PROJECT/$record"
+    expect_status 0
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    cmp "$record" "$TEST_DIR/substituted-transcript.json"
+    cmp "$SPLIT_RUN_DIR/terminal.meta.json" "$TEST_DIR/substituted-transcript.json"
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-recovered-transcripts"
+}
+
+@test "split transcript: a mismatch discovered during harvest remains blocked after offline recovery" {
+    export APR_VERIFY_COMPOSER=1 SPLIT_TRANSCRIPT_PART1=matched SPLIT_TRANSCRIPT_PART2=changed SPLIT_TRANSCRIPT_ON_HARVEST=1
+    start_disconnected_split
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    expect_status 0
+    jq -e '.ok and .data.recovered and .data.new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    local record=.apr/rounds/default/round_1.meta.json
+    assert_split_transcript_evidence "$record" mismatch matched mismatch
+    cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
+    jq .trust.composer_transcript "$record" > "$TEST_DIR/harvested-mismatch.json"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions-offline"
+    assert_split_transcript_mismatch_refuses_use 1
+    jq -e --slurpfile proof "$TEST_DIR/harvested-mismatch.json" '.trust.composer_transcript==$proof[0]' "$record"
+    [[ $(cat "$SPLIT_CALLS/harvests") == actual-review-2 ]]
 }

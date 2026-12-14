@@ -2288,6 +2288,16 @@ integration, and resets the sequence used to recommend stopping. The review
 remains available through `apr show`. This evidence covers the prompt Oracle
 prepared. The provider’s receipt of the prompt is a separate observation.
 
+For a split review with `APR_VERIFY_COMPOSER=1`, APR checks each turn's recorded
+transcript against that turn's packed message and native session. The
+`composer_transcript` report retains the per-turn observations and an overall
+status. A confirmed first-turn mismatch records `part1_transcript_rejected` and
+stops before submitting turn two. A second-turn mismatch retains the answer for
+inspection while the same reuse, integration, and convergence guards apply.
+Missing or malformed transcript artifacts remain `unavailable` or `unverifiable`.
+Checkpointed observations survive disconnected recovery and offline publication;
+recovery preserves a recorded mismatch when live provider metadata is gone.
+
 Lint scans the assembled prompt and selected outgoing documents for common
 credential formats, including private-key headers, AWS access key IDs, API and
 GitHub tokens (classic and fine-grained), Slack tokens, and bearer authorization headers. Each warning

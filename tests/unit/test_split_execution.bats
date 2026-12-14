@@ -14,7 +14,7 @@ setup() {
     APR_LEDGER_RECORD="$APR_LEDGER_FILE"
     APR_RUN_OUTPUT="$APR_LEDGER_DIR/output.md"
     APR_SPLIT_PACK_DIR="$APR_LEDGER_DIR/inputs/split"
-    export ORACLE_HOME_DIR="$TEST_DIR/oracle" SPLIT_FIXTURE="$TEST_DIR/provider" SPLIT_MODE=success
+    export ORACLE_HOME_DIR="$TEST_DIR/oracle" SPLIT_FIXTURE="$TEST_DIR/provider" SPLIT_MODE=success SPLIT_TRANSCRIPT_MODE=absent
     mkdir -p "$APR_SPLIT_PACK_DIR" "$ORACLE_HOME_DIR/sessions" "$SPLIT_FIXTURE"
     export SPLIT_ACK="APR_WAITING_FOR_PART_2 $(printf 'a%.0s' {1..64})"
     printf 'Part 1 with spaces and UTF-8 café\n\n' > "$APR_SPLIT_PACK_DIR/part1.txt"
@@ -59,9 +59,10 @@ if [[ "$1" == --help ]]; then
     fi
     exit 0
 fi
-parent='' sink='' chat=chat-123 origin=https://chatgpt.com remote='' token='' archive='' wait_mode=false
+parent='' sink='' chat=chat-123 origin=https://chatgpt.com remote='' token='' archive='' wait_mode=false preview=false
 while (($#)); do
     case "$1" in
+        --dry-run) [[ "$2" == json ]]; preview=true; shift 2 ;;
         --followup) parent=$2; shift 2 ;;
         --wait) wait_mode=true; shift ;;
         --browser-archive) archive=$2; shift 2 ;;
@@ -73,6 +74,11 @@ while (($#)); do
         *) shift ;;
     esac
 done
+if [[ "$preview" == true ]]; then
+    printf 'Preview JSON\n'
+    jq -nc --arg prompt "$prompt" '{engine:"browser",inlineFileCount:0,attachments:[],composerText:$prompt}'
+    exit 0
+fi
 [[ "$remote" == 'remote:999' && "$token" == '--file' && "$wait_mode" == true ]]
 if [[ "$SPLIT_MODE" == old_archive ]]; then [[ -z "$archive" ]]; else [[ "$archive" == never ]]; fi
 if [[ -z "$parent" ]]; then turn=1; id=actual-first-9; else turn=2; id=actual-child-11; fi
@@ -99,6 +105,29 @@ jq -nc --arg id "$id" --arg sink "$sink" --arg chat "$chat" --arg origin "$origi
     {id:$id,createdAt:$stamp,status:"completed",mode:"browser",options:{browserConfig:{},writeOutputPath:$sink,
       followupSessionId:(if $parent=="" then null else $parent end)},browser:{runtime:{conversationId:$chat,
       tabUrl:($origin+"/c/"+$chat)}}}' > "$dir/meta.json"
+if [[ "$SPLIT_TRANSCRIPT_MODE" != absent ]]; then
+    mkdir -p "$dir/artifacts"
+    transcript="$dir/artifacts/transcript.md"
+    {
+        printf '# Oracle Browser Transcript\n\nConversation: %s/c/%s\n\n## Prompt\n\n' "$origin" "$chat"
+        if [[ "$SPLIT_TRANSCRIPT_MODE" == mismatch_first && "$turn" == 1 ]]; then
+            printf 'A different composer was recorded for the first turn.'
+        else
+            cat "$SPLIT_FIXTURE/prompt$turn"
+        fi
+        printf '\n\n## Answer\n\n'
+        jq -Rsj 'sub("^[\\s\uFEFF]+";"") | sub("[\\s\uFEFF]+\\z";"")' < "$sink"
+        printf '\n'
+    } > "$transcript"
+    if command -v sha256sum >/dev/null; then transcript_hash=$(sha256sum "$transcript")
+    else transcript_hash=$(shasum -a 256 "$transcript"); fi
+    transcript_hash=${transcript_hash%% *}
+    transcript_bytes=$(wc -c < "$transcript")
+    jq --arg path "$transcript" --arg hash "$transcript_hash" --argjson bytes "$transcript_bytes" \
+        --arg url "$origin/c/$chat" '.artifacts=[{kind:"transcript",path:$path,sha256:$hash,sizeBytes:$bytes,
+            mimeType:"text/markdown",validation:{ok:true},sourceUrl:$url}]' "$dir/meta.json" > "$dir/meta.transcript.json"
+    cp "$dir/meta.transcript.json" "$dir/meta.json"
+fi
 if [[ "$SPLIT_MODE" == ambiguous && "$turn" == 1 ]]; then
     mkdir "$ORACLE_HOME_DIR/sessions/duplicate"
     jq '.id="duplicate"' "$dir/meta.json" > "$ORACLE_HOME_DIR/sessions/duplicate/meta.json"
@@ -349,4 +378,106 @@ YAML
     run attach_session "run:default:$APR_LEDGER_RUN_ID"
     [[ "$status" -eq 4 && $(wc -l < "$SPLIT_FIXTURE/attachments") -eq 1 ]]
     [[ $(wc -l < "$SPLIT_FIXTURE/launches") -eq 2 ]]
+}
+
+prepare_runtime_transcript() {
+    prepare_runtime_split
+    apr_verify_split_composer gpt-model
+    export SPLIT_TRANSCRIPT_MODE=matched
+    split_review
+    apr_run_publish_output 0
+    ledger_write_finish_success "$APR_RUN_OUTPUT_PATH"
+    ledger_validate < "$APR_LEDGER_FILE"
+    jq -e '.trust.composer_transcript as $report | .state=="finished" and $report.protocol=="split" and
+        $report.status=="matched" and [$report.parts[].part]==[1,2] and
+        $report.parts[0].session_id==.trust.split.part1.id and
+        $report.parts[1].session_id==.trust.split.part2.id and
+        $report.parts[0].expected_composer_sha256==.inputs.size_policy.split.parts[0].sha256 and
+        $report.parts[1].expected_composer_sha256==.inputs.size_policy.split.parts[1].sha256 and
+        all($report.parts[];.status=="matched" and .observed_composer_sha256==.expected_composer_sha256)' \
+        "$APR_LEDGER_FILE"
+}
+
+assert_transcript_mutation_refused() {
+    local mutation="$1"
+    run ledger_validate <<< "$(jq "$mutation" "$APR_LEDGER_FILE")"
+    if [[ "$status" -eq 0 ]]; then
+        printf 'Ledger accepted contradictory transcript evidence: %s\n' "$mutation" >&2
+        return 1
+    fi
+}
+
+@test "split transcript schema binds each turn to its actual session and retained prompt while accepting legacy ledgers" {
+    prepare_runtime_transcript
+    local mutation
+    for mutation in '.trust.composer_transcript.parts |= reverse' \
+        '.trust.composer_transcript.parts[1].part=1' \
+        '.trust.composer_transcript.parts[0].session_id=.trust.split.part2.id' \
+        '.trust.composer_transcript.parts[1].session_id="foreign-child"' \
+        '.inputs.size_policy.split.parts[1].sha256 as $other |
+            .trust.composer_transcript.parts[0].expected_composer_sha256=$other |
+            .trust.composer_transcript.parts[0].observed_composer_sha256=$other'; do
+        assert_transcript_mutation_refused "$mutation"
+    done
+    # Older completed runs had no actual-composer report. New observation
+    # fields must not make their existing valid ledgers unreadable.
+    jq 'del(.trust.composer_transcript)' "$APR_LEDGER_FILE" | ledger_validate
+    jq '.trust.composer_transcript=null' "$APR_LEDGER_FILE" | ledger_validate
+    [[ $(wc -l < "$SPLIT_FIXTURE/launches") -eq 2 ]]
+}
+
+@test "split transcript schema rejects contradictory aggregate status and malformed proof" {
+    prepare_runtime_transcript
+    local mutation
+    for mutation in '.trust.composer_transcript.status="mismatch"' \
+        '.trust.composer_transcript.status="mismatch" | .trust.composer_transcript.parts[0].status="mismatch"' \
+        '.trust.composer_transcript.parts[0].observed_composer_sha256=("0"*64)' \
+        'del(.trust.composer_transcript.parts[1].artifact_sha256)' \
+        '.trust.composer_transcript.parts[1].artifact_sha256="not-a-digest"' \
+        '.trust.composer_transcript.parts[1].observed_composer_sha256=null' \
+        '.trust.composer_transcript.extra="unrecognized"' \
+        '.trust.composer_transcript.parts[0].extra=true' \
+        '.trust.composer_transcript.protocol="single"' \
+        '.trust.composer_transcript.parts=[] | .trust.composer_transcript.status="unavailable"' \
+        '.trust.composer_transcript.parts|=[.[0]] | .trust.composer_transcript.status="unavailable"' \
+        '.trust.split_composer={status:"unverifiable",reason:"split_composer_mismatch",part:1}'; do
+        assert_transcript_mutation_refused "$mutation"
+    done
+    # Missing and malformed provider artifacts are distinct valid states;
+    # neither may be promoted to a matched aggregate by retaining turn 1.
+    for mutation in '.trust.composer_transcript.parts[1] |= {part,session_id,expected_composer_sha256,status:"unavailable"} |
+            .trust.composer_transcript.status="unavailable"' \
+        '.trust.composer_transcript.parts[1] |= {part,session_id,expected_composer_sha256,status:"unverifiable"} |
+            .trust.composer_transcript.status="unverifiable"' \
+        '.trust.composer_transcript.parts[1].observed_composer_sha256=("0"*64) |
+            .trust.composer_transcript.parts[1].status="mismatch" | .trust.composer_transcript.status="mismatch"'; do
+        jq "$mutation" "$APR_LEDGER_FILE" | ledger_validate
+        assert_transcript_mutation_refused "$mutation | .trust.composer_transcript.status=\"matched\""
+    done
+    ledger_validate < "$APR_LEDGER_FILE"
+}
+
+@test "split transcript schema retains a first-turn mismatch without accepting an unsubmitted second turn" {
+    prepare_runtime_split
+    apr_verify_split_composer gpt-model
+    export SPLIT_TRANSCRIPT_MODE=mismatch_first
+    local code=0 mutation
+    split_review || code=$?
+    [[ "$code" == 4 && "$APR_ATTEMPTS_COUNT" == 1 && "$ORACLE_FAILURE_KIND" == split_validation_failed ]]
+    [[ $(wc -l < "$SPLIT_FIXTURE/launches") -eq 1 && ! -e "$APR_RUN_OUTPUT" ]]
+    ledger_validate < "$APR_LEDGER_FILE"
+    jq -e '.trust.split.phase=="part1_transcript_rejected" and .trust.split.ack_matched and
+        .trust.split.part2==null and .trust.split.inventory_sha256.part2==null and
+        .trust.composer_transcript.protocol=="split" and .trust.composer_transcript.status=="mismatch" and
+        [.trust.composer_transcript.parts[].part]==[1] and
+        .trust.composer_transcript.parts[0].status=="mismatch"' "$APR_LEDGER_FILE"
+    for mutation in 'del(.trust.composer_transcript)' \
+        '.trust.composer_transcript.status="matched"' \
+        '.trust.composer_transcript.parts[0].status="matched"' \
+        '.trust.split.ack_matched=false' \
+        '.trust.split.part2=.trust.split.part1' \
+        '.trust.composer_transcript.parts += [.trust.composer_transcript.parts[0] | .part=2]' \
+        '.execution.attempts_count=2'; do
+        assert_transcript_mutation_refused "$mutation"
+    done
 }

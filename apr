@@ -1918,10 +1918,12 @@ oracle_split_checkpoint() {
     jq -c --arg phase "$phase" --argjson first "$split_first" --argjson second "$split_second" \
         --argjson ack "$split_ack_matched" --arg hash "$split_answer_hash" --argjson invocations "$split_invocations" --arg stamp "$(iso_timestamp)" \
         --argjson inventories "$split_inventory_sha256" --arg ack_hash "$split_ack_hash" \
+        --argjson transcript "${split_transcript:-null}" \
         --argjson attempts "$APR_ATTEMPTS_COUNT" --argjson guard "${ORACLE_RETRY_SESSION:-null}" '
         .trust.split={version:1,phase:$phase,part1:$first,part2:$second,ack_matched:$ack,invocations:$invocations,
             inventory_sha256:$inventories,ack_sha256:(if $ack_hash=="" then null else $ack_hash end),
             answer_sha256:(if $hash=="" then null else $hash end)} |
+        (if $transcript!=null then .trust.composer_transcript=$transcript else . end) |
         .execution.attempts_count=$attempts |
         if $guard!=null then .retry_guard=$guard | .oracle_failure_kind="session_uncertain" |
             .execution_checkpoint={schema_version:"1.0.0",phase:"before_producer",at:$stamp}
@@ -1990,7 +1992,7 @@ oracle_split_attach_session() {
     [[ -d "$work" ]] && metrics_execution_path_safe "$work" || return 1
     phase=$(jq -er '.split.phase' <<< "$observation") || return 1
     case "$phase" in
-        part1_starting|ack_rejected|part1_acknowledged) selected=1 ;;
+        part1_starting|ack_rejected|part1_acknowledged|part1_transcript_rejected) selected=1 ;;
         part2_starting|part2_recovering|answer_rejected|completed) selected=2 ;;
         *) return 1 ;;
     esac
@@ -2044,6 +2046,7 @@ oracle_run_split() {
     local plan ack slug='' part source content hash sink marker session parent='' conversation='' turn_exit
     local split_first=null split_second=null split_ack_matched=false split_answer_hash='' split_invocations='[]' invocation
     local split_inventory_sha256='{"part1":null,"part2":null}' split_ack_hash=''
+    local split_transcript=null
     local oracle_prompt_stdin=false
     local -a prompts=() use_stdin=() common=() followup=() turn_args=()
     # A restarted worker may observe a previous pre-launch checkpoint after
@@ -2065,6 +2068,7 @@ oracle_run_split() {
         [.parts[].part]==[1,2] and (.limit_bytes|type=="number" and .>0) and
         all(.parts[];.bytes>0 and (.sha256|test("^[a-f0-9]{64}\\z"))))' "$pack/plan.json") || return "$EXIT_CONFIG_ERROR"
     jq -e --argjson plan "$plan" '.inputs.size_policy.split==$plan' "$APR_LEDGER_RECORD" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    split_transcript=$(jq -c '.trust.composer_transcript // null' "$APR_LEDGER_RECORD") || return "$EXIT_CONFIG_ERROR"
     ack=$(jq -r .ack <<< "$plan") || return "$EXIT_CONFIG_ERROR"
     for part in 1 2; do
         source="$pack/part$part.txt"
@@ -2175,6 +2179,19 @@ oracle_run_split() {
             fi
             parent=$(jq -er .id <<< "$session") || return "$EXIT_BUSY_ERROR"
             conversation=$(jq -er .conversation_id <<< "$session") || return "$EXIT_BUSY_ERROR"
+            split_transcript=$(apr_split_transcript_observation "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR" 1 \
+                "$sink" "$session" "$split_transcript") || return "$EXIT_BUSY_ERROR"
+            # The transcript scan must not allow changed ACK bytes or a
+            # rebound parent to authorize the next paid turn.
+            oracle_split_ack_matches "$sink" "$ack" &&
+                [[ "$(document_sha256_stdin < "$sink")" == "$split_ack_hash" &&
+                   "$(oracle_split_session "$sink" "$marker" '' '')" == "$split_first" ]] || return "$EXIT_BUSY_ERROR"
+            if jq -e '.parts[0].status=="mismatch"' <<< "$split_transcript" >/dev/null; then
+                ORACLE_FAILURE_KIND=split_validation_failed; ORACLE_RETRY_SESSION=''
+                oracle_split_checkpoint part1_transcript_rejected || return "$EXIT_CONFIG_ERROR"
+                print_error "Oracle recorded a different prompt for split turn 1. Its valid ACK is retained; turn 2 was never sent."
+                return "$EXIT_CONFIG_ERROR"
+            fi
             oracle_split_checkpoint part1_acknowledged || return "$EXIT_BUSY_ERROR"
         else
             split_second=$session
@@ -2191,6 +2208,11 @@ oracle_run_split() {
     fi
     chmod 400 "$work/answer.snapshot.md" || return "$EXIT_BUSY_ERROR"
     split_answer_hash=$(document_sha256_stdin < "$work/answer.snapshot.md") || return "$EXIT_BUSY_ERROR"
+    split_transcript=$(apr_split_transcript_observation "$APR_LEDGER_RECORD" "$APR_LEDGER_DIR" 2 \
+        "$work/answer.snapshot.md" "$split_second" "$split_transcript") || return "$EXIT_BUSY_ERROR"
+    if jq -e '.parts[1].status=="mismatch"' <<< "$split_transcript" >/dev/null; then
+        print_warning "The Oracle transcript for split turn 2 differs from its verified preview. Inspect the review before using it."
+    fi
     [[ "$(oracle_split_session "$sink" "$marker" "$parent" "$conversation")" == "$split_second" &&
        "$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '')" == "$split_first" ]] || return "$EXIT_BUSY_ERROR"
     # CAS the completion proof before exposing the verified snapshot for the
@@ -6336,16 +6358,43 @@ ledger_validate() {
             type=="object" and (.id|type=="string" and length>0) and
             (.conversation_id|type=="string" and test("^[A-Za-z0-9-]+$")) and
             (.writeOutputPath|type=="string" and startswith("/")) and (.createdAt|type=="string");
+        def split_transcript($record):
+            type=="object" and keys==["parts","protocol","status"] and .protocol=="split" and
+            $record.inputs.size_policy.split!=null and $record.trust.split_composer.status=="matched" and
+            $record.trust.split_composer.parts==$record.inputs.size_policy.split.parts and
+            (.parts|type=="array" and ([.[].part]==[1] or [.[].part]==[1,2])) and
+            ($record.trust.split.phase!="completed" or [.parts[].part]==[1,2]) and
+            all(.parts[];
+                (.session_id|type=="string" and length>0) and
+                .session_id==$record.trust.split["part"+(.part|tostring)].id and
+                (.expected_composer_sha256|digest) and
+                .expected_composer_sha256==$record.inputs.size_policy.split.parts[.part-1].sha256 and
+                (if (.status|IN("matched","mismatch")) then
+                    keys==["artifact_sha256","expected_composer_sha256","observed_composer_sha256","part","session_id","status"] and
+                    (.artifact_sha256|digest) and (.observed_composer_sha256|digest) and
+                    ((.status=="matched")==(.observed_composer_sha256==.expected_composer_sha256))
+                 else keys==["expected_composer_sha256","part","session_id","status"] and
+                    (.status|IN("unavailable","unverifiable")) end)) and
+            .status==(if any(.parts[];.status=="mismatch") then "mismatch"
+                elif any(.parts[];.status=="unverifiable") then "unverifiable"
+                elif (.parts|length)==2 and all(.parts[];.status=="matched") then "matched"
+                else "unavailable" end);
         def split_execution:
             . as $record | .inputs.size_policy.split as $plan | .trust.split as $proof |
             if $plan==null then $proof==null
             elif $proof==null then .state!="finished" and .execution.attempts_count==0
             else $proof | (.phase|IN("part2_starting","part2_recovering","answer_rejected","completed")) as $second |
-                .version==1 and (.phase|IN("part1_starting","ack_rejected","part1_acknowledged",
+                .version==1 and (.phase|IN("part1_starting","ack_rejected","part1_acknowledged","part1_transcript_rejected",
                     "part2_starting","part2_parent_changed","part2_recovering","answer_rejected","completed")) and
                 ($record.execution.attempts_count==(if $second then 2 else 1 end)) and
-                $record.execution.retries_count==0 and (.ack_matched==(.phase|IN("part1_acknowledged","part2_starting","part2_parent_changed","part2_recovering","answer_rejected","completed"))) and
+                $record.execution.retries_count==0 and (.ack_matched==(.phase|IN("part1_acknowledged","part1_transcript_rejected","part2_starting","part2_parent_changed","part2_recovering","answer_rejected","completed"))) and
                 (if .phase=="part1_starting" then .part1==null else (.part1|split_evidence) end) and
+                (if .phase=="part1_transcript_rejected" then
+                    $record.trust.composer_transcript.protocol=="split" and
+                    ($record.trust.composer_transcript.parts|length)==1 and
+                    $record.trust.composer_transcript.parts[0].status=="mismatch" and
+                    (.ack_sha256|digest) and (.inventory_sha256.part1|digest) and .inventory_sha256.part2==null
+                 else true end) and
                 (if (.phase|IN("part2_recovering","answer_rejected","completed")) then (.part2|split_evidence) and
                     .part1.conversation_id==.part2.conversation_id and .part1.id!=.part2.id
                  else .part2==null end) and
@@ -6428,7 +6477,9 @@ ledger_validate() {
         (.trust.split_composer==null or (.inputs.size_policy.split!=null and (.trust.split_composer as $report |
             ($report.status=="matched" and $report.parts==.inputs.size_policy.split.parts) or
             ($report.status=="unverifiable" and $report.reason=="split_composer_mismatch" and ($report.part|IN(1,2)))))) and
-        (if .trust.composer_transcript!=null then
+        (if .trust.composer_transcript.protocol=="split" then
+            . as $record | .trust.composer_transcript | split_transcript($record)
+         elif .trust.composer_transcript!=null then
             (.trust.composer_preview.composer_sha256|digest) and
             (.trust.composer_transcript | if (.status|IN("matched","mismatch")) then
                (keys==["artifact_sha256","observed_composer_sha256","status"]) and (.artifact_sha256|digest) and (.observed_composer_sha256|digest)
@@ -7546,15 +7597,26 @@ ledger_write_finish() {
 # Oracle's browser transcript records its composed request. The session must
 # name our private output sink and the artifact must match its descriptor.
 # --files-report supplies token accounting and cannot establish this fact.
+# Optional arguments 4 and 5 bind a split turn to its own sink and inventory;
+# argument 6 checks any declared conversation against the pinned split chat.
+# The original three-argument call retains ordinary run selection.
 apr_transcript_observation() {
     local output="$1" expected="$2" output_metadata="$3" id dir metadata artifact filename path observed actual hash bytes
-    local answer answer_bytes answer_hash
-    id=$(oracle_session_for_run) || return 1
+    local answer answer_bytes answer_hash sink="${APR_RUN_OUTPUT:-}" conversation="${6:-}"
+    if [[ "$#" -eq 3 ]]; then
+        id=$(oracle_session_for_run) || return 1
+    elif [[ ( "$#" -eq 5 || "$#" -eq 6 ) && -n "$4" && -n "$5" ]]; then
+        sink="$4"
+        id=$(resolve_oracle_session_id "$sink" "$5") || return 1
+    else
+        return 1
+    fi
+    [[ -z "$conversation" || "$conversation" =~ ^[A-Za-z0-9-]+$ ]] || return 1
     if [[ -z "$id" ]]; then printf '%s\n' '{"status":"unavailable"}'; return; fi
     dir="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$id"
     metrics_execution_path_safe "$dir/meta.json" || return 1
     dir=$(cd "$dir" && pwd -P) || return 1
-    metadata=$(jq -sce --arg id "$id" --arg sink "$APR_RUN_OUTPUT" '
+    metadata=$(jq -sce --arg id "$id" --arg sink "$sink" '
         select(length==1) | .[0] | select(.status=="completed" and .id==$id and .options.writeOutputPath==$sink
             and (.mode // .options.mode)=="browser") | (.artifacts // [])
     ' "$dir/meta.json") || return 1
@@ -7579,6 +7641,13 @@ apr_transcript_observation() {
              (if (.sourceUrl // "")!="" then "Conversation: "+.sourceUrl+"\n" else "" end)+"\n## Prompt\n\n"),
            footer:((if ($assets|length)>0 then "\n\n## Artifacts\n\n"+($assets|join("\n")) else "" end)+"\n")}
     ' <<< "$metadata") || return 1
+    if [[ -n "$conversation" ]]; then
+        jq -e --arg chat "$conversation" '
+            .sourceUrl==null or .sourceUrl=="" or
+            (.sourceUrl | type=="string" and
+                test("^https://(chatgpt[.]com|chat[.]openai[.]com)(/[^?#]*)?/c/"+$chat+"([/?#]|$)"))
+        ' <<< "$artifact" >/dev/null || return 1
+    fi
     path=$(jq -er '.path' <<< "$artifact") || return 1
     filename=${path##*/}
     [[ "$filename" =~ ^transcript(-[0-9]+)?\.md$ && "$path" == "$dir/artifacts/$filename" &&
@@ -7607,6 +7676,53 @@ apr_transcript_observation() {
     ' | document_sha256_stdin) || return 1
     jq -nc --arg hash "$hash" --arg observed "$actual" --arg expected "$expected" \
         '{status:(if $observed==$expected then "matched" else "mismatch" end),artifact_sha256:$hash,observed_composer_sha256:$observed}'
+}
+
+# Observe each explicitly bound split session against the previewed packed
+# bytes. Earlier observations are immutable: a later unavailable artifact
+# cannot erase a known mismatch or make an offline recovery less informative.
+# The caller persists this report together with its corresponding session proof.
+apr_split_transcript_observation() {
+    local record="$1" directory="$2" part="$3" output="$4" evidence="$5" prior="$6"
+    local work sink marker id conversation expected metadata observation report
+    if ! jq -e '.trust.split_composer.status=="matched"' "$record" >/dev/null; then
+        printf '%s\n' "$prior"; return 0
+    fi
+    jq -e '.==null or .protocol=="split"' <<< "$prior" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    [[ "$part" == 1 || "$part" == 2 ]] || return "$EXIT_CONFIG_ERROR"
+    if [[ "$prior" != null ]] && jq -e --argjson part "$part" \
+        'any(.parts[]; .part==$part)' <<< "$prior" >/dev/null; then
+        printf '%s\n' "$prior"; return 0
+    fi
+    jq -e --argjson part "$part" '(.parts // [] | map(.part))==
+        (if $part==1 then [] else [1] end)' <<< "$prior" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    work="$directory/split-execution"
+    metrics_execution_path_safe "$work" && [[ -d "$work" ]] || return "$EXIT_CONFIG_ERROR"
+    work=$(cd "$work" && pwd -P) || return "$EXIT_CONFIG_ERROR"
+    marker="$work/part$part.inventory"
+    if [[ "$part" == 1 ]]; then sink="$work/part1-ack.md"; else sink="$work/part2-answer.md"; fi
+    id=$(jq -er --arg sink "$sink" 'select(.writeOutputPath==$sink) | .id' <<< "$evidence") || return "$EXIT_CONFIG_ERROR"
+    conversation=$(jq -er .conversation_id <<< "$evidence") || return "$EXIT_CONFIG_ERROR"
+    expected=$(jq -er --argjson index "$((part-1))" '.inputs.size_policy.split.parts[$index].sha256' "$record") || return "$EXIT_CONFIG_ERROR"
+    [[ "$(resolve_oracle_session_id "$sink" "$marker")" == "$id" ]] || return "$EXIT_CONFIG_ERROR"
+    metadata="${ORACLE_HOME_DIR:-$HOME/.oracle}/sessions/$id/meta.json"
+    [[ "$(recovery_session_evidence "$metadata" "$id" "$sink" completed)" == "$evidence" ]] || return "$EXIT_CONFIG_ERROR"
+    observation='{"status":"unverifiable"}'
+    if report=$(apr_observe_stream "$output"); then
+        observation=$(apr_transcript_observation "$output" "$expected" "$report" "$sink" "$marker" "$conversation" 2>/dev/null) ||
+            observation='{"status":"unverifiable"}'
+    fi
+    [[ "$(resolve_oracle_session_id "$sink" "$marker")" == "$id" &&
+       "$(recovery_session_evidence "$metadata" "$id" "$sink" completed)" == "$evidence" ]] || return "$EXIT_CONFIG_ERROR"
+    jq -nc --argjson prior "$prior" --argjson part "$part" --arg id "$id" --arg expected "$expected" \
+        --argjson observation "$observation" '
+        {protocol:"split",parts:(($prior.parts // [])+
+            [$observation+{part:$part,session_id:$id,expected_composer_sha256:$expected}])} |
+        .status=(if any(.parts[];.status=="mismatch") then "mismatch"
+            elif any(.parts[];.status=="unverifiable") then "unverifiable"
+            elif (.parts|length)==2 and all(.parts[];.status=="matched") then "matched"
+            else "unavailable" end)
+    '
 }
 
 ledger_write_finish_success() {
@@ -10561,6 +10677,12 @@ apr_split_recovery_evidence() {
                 .execution==$current[0].execution and
                 .outcome.oracle_exit_code==$current[0].outcome.oracle_exit_code and
                 (.trust.split|del(.phase,.answer_sha256))==($current[0].trust.split|del(.phase,.answer_sha256)) and
+                .trust.split_composer==$current[0].trust.split_composer and
+                (if $current[0].recovery.method=="local_snapshot" or
+                    (.trust.composer_transcript!=null and .trust.composer_transcript.protocol!="split") then
+                    .trust.composer_transcript==$current[0].trust.composer_transcript
+                 else (.trust.composer_transcript.parts // []) as $prior |
+                    ($current[0].trust.composer_transcript.parts // [])[:($prior|length)]==$prior end) and
                 (if $current[0].recovery.method=="harvest" then .trust.split.phase=="part2_recovering"
                  else .trust.split.phase=="completed" and .trust.split.answer_sha256==$current[0].trust.split.answer_sha256 end))
         ' "$attempt/source.meta.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
@@ -10594,7 +10716,7 @@ apr_split_recover_output() {
     local allow_harvest="$1" directory="$APR_LEDGER_DIR" record="$APR_LEDGER_RECORD"
     local work="$APR_LEDGER_DIR/split-execution" phase first second parent conversation candidate
     local source attempt metadata source_hash evidence_hash transcript_hash='' method=local_snapshot
-    local session result=0 capture remote hosts
+    local session result=0 capture remote hosts composer_transcript
     apr_split_recovery_context "$record" "$directory" || {
         print_error "Split recovery requires an intact acknowledged first turn and a submitted second turn"
         return "$EXIT_CONFIG_ERROR"
@@ -10603,6 +10725,7 @@ apr_split_recover_output() {
         APR_RUN_SELECTED_OUTPUT=$(apr_split_recovery_evidence "$record" "$directory") || return $?
         return 0
     fi
+    composer_transcript=$(jq -c '.trust.composer_transcript // null' "$record") || return "$EXIT_CONFIG_ERROR"
     phase=$(jq -r .trust.split.phase "$record") || return "$EXIT_CONFIG_ERROR"
     if [[ "$phase" == completed ]]; then
         source=$(apr_split_recovery_evidence "$record" "$directory") || return $?
@@ -10618,13 +10741,20 @@ apr_split_recover_output() {
             print_error "The original split follow-up is not uniquely completed in its acknowledged conversation"
             return "$EXIT_CONFIG_ERROR"
         }
+        composer_transcript=$(apr_split_transcript_observation "$record" "$directory" 1 \
+            "$work/part1-ack.md" "$first" "$composer_transcript") || return "$EXIT_CONFIG_ERROR"
         if [[ "$phase" == part2_recovering ]]; then
             jq -e --argjson second "$second" '.trust.split.part2==$second' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
-        else
+        fi
+        if [[ "$phase" != part2_recovering ||
+              "$composer_transcript" != "$(jq -c '.trust.composer_transcript // null' "$record")" ]]; then
             # Pin the child before any harvest. A failed capture cannot permit
-            # a later retry to substitute another child of the same parent.
+            # a later retry to substitute another child of the same parent or
+            # erase a transcript observation made about the acknowledged turn.
             candidate=$(umask 077; mktemp "$directory/split-observed.XXXXXX") || return "$EXIT_CONFIG_ERROR"
-            jq -c --argjson second "$second" '.trust.split.phase="part2_recovering" | .trust.split.part2=$second' \
+            jq -c --argjson second "$second" --argjson transcript "$composer_transcript" '
+                .trust.split.phase="part2_recovering" | .trust.split.part2=$second |
+                if $transcript!=null then .trust.composer_transcript=$transcript else . end' \
                 "$record" > "$candidate" || return "$EXIT_CONFIG_ERROR"
             apr_split_recovery_context "$record" "$directory" || return $?
             ledger_publish "$candidate" || return $?
@@ -10689,6 +10819,12 @@ apr_split_recover_output() {
     metadata=$(document_file_metadata "$attempt/output.md" readme required) || return "$EXIT_CONFIG_ERROR"
     if [[ "$method" == local_snapshot ]]; then
         jq -e --argjson metadata "$metadata" '.trust.split.answer_sha256==$metadata.sha256' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    else
+        composer_transcript=$(apr_split_transcript_observation "$record" "$directory" 2 \
+            "$attempt/output.md" "$second" "$composer_transcript") || return "$EXIT_CONFIG_ERROR"
+        if jq -e '.status=="mismatch"' <<< "$composer_transcript" >/dev/null; then
+            print_warning "A recovered split transcript differs from its verified preview. Inspect the review before using it."
+        fi
     fi
     apr_replay_data "$record" >/dev/null && apr_split_recovery_context "$record" "$directory" || return "$EXIT_CONFIG_ERROR"
     cmp -s "$record" "$attempt/source.meta.json" && cmp -s "$APR_LEDGER_FILE" "$record" || return "$EXIT_BUSY_ERROR"
@@ -10703,7 +10839,8 @@ apr_split_recover_output() {
          source_record_sha256:$source,session_evidence_sha256:$evidence,
          harvest_transcript_sha256:(if $transcript=="" then null else $transcript end)}') || return "$EXIT_CONFIG_ERROR"
     candidate=$(umask 077; mktemp "$directory/split-completed.XXXXXX") || return "$EXIT_CONFIG_ERROR"
-    jq -c --argjson recovery "$capture" '.recovery=$recovery |
+    jq -c --argjson recovery "$capture" --argjson transcript "$composer_transcript" '.recovery=$recovery |
+        (if $transcript!=null then .trust.composer_transcript=$transcript else . end) |
         .trust.split.phase="completed" | .trust.split.answer_sha256=$recovery.output_sha256 |
         del(.retry_guard) | .oracle_failure_kind=null' "$record" > "$candidate" || return "$EXIT_CONFIG_ERROR"
     apr_split_recovery_evidence "$candidate" "$directory" >/dev/null || return $?
