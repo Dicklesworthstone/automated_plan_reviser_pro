@@ -12,6 +12,15 @@ Repository: <https://github.com/Dicklesworthstone/automated_plan_reviser_pro>
 
 ### Fixed
 
+- **Recover interrupted split reviews**: `apr recover` and `queue run --recover`
+  collect the original completed second session without submitting another
+  prompt. Saved input, acknowledgement, inventory, parent, and conversation
+  evidence must agree; the child is pinned before collection so failed harvests
+  cannot switch sessions. A verified completed checkpoint can finish publishing
+  offline, including during queue restart. Recovery preserves native producer
+  exits and execution counters, retains its capture proof, and supports ordinary
+  result collection, replay, and repeated offline recovery.
+
 - **Split review attachment and checkpoints**: Stable run references now select
   the correct split-review session using its own creation inventory, exact
   acknowledgement and native conversation lineage. The ledger pins inventory

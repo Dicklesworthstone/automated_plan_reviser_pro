@@ -5593,7 +5593,8 @@ queue_observe_run() {
             # record remains busy instead of spinning or launching new work.
             if [[ "$file" != "$private" && -f "$private" && ! -L "$private" ]]; then continue; fi
             if [[ "$file" == "$CONFIG_DIR/rounds/$workflow/round_${round}.meta.json" ]] &&
-                { [[ "$allow_harvest" == true ]] || jq -e '.recovery.mode=="orphan" and .recovery.status=="recovered"' <<< "$record" >/dev/null; }; then
+                { [[ "$allow_harvest" == true ]] || jq -e '(.recovery.mode=="orphan" and .recovery.status=="recovered") or
+                    .trust.split.phase=="completed"' <<< "$record" >/dev/null; }; then
                 # Recover only this exact queue-bound generation under its own
                 # round lock. A prepared capture can finish entirely offline.
                 apr_recover_orphan "run:$workflow:$run_id" "$id" "$allow_harvest" >/dev/null || return $?
@@ -10478,6 +10479,243 @@ show_status() {
     "${ORACLE_CMD[@]}" status --hours "$STATUS_HOURS"
 }
 
+# Validate the retained two-turn protocol independently of Oracle's live
+# session directory. Completed checkpoints survive provider metadata pruning;
+# unfinished turns additionally need pinned creation inventories.
+apr_split_recovery_context() {
+    local record="$1" directory="$2" work="$2/split-execution" phase ack hash part expected
+    ledger_validate < "$record" || return "$EXIT_CONFIG_ERROR"
+    metrics_execution_path_safe "$work" && [[ -d "$work" ]] || return "$EXIT_CONFIG_ERROR"
+    jq -e --arg work "$work" '
+        def values($flag): . as $args |
+            [range(0;length) | select($args[.]==$flag) | $args[.+1]];
+        .trust.split as $s |
+        .inputs.status=="complete" and .inputs.size_policy.split!=null and
+        .invocation.protocol=="split" and .execution.attempts_count==2 and
+        ($s.phase|IN("part2_starting","part2_recovering","completed")) and $s.ack_matched and
+        ($s.part1.id|test("^[A-Za-z0-9][A-Za-z0-9_-]*$")) and
+        $s.part1.writeOutputPath==($work+"/part1-ack.md") and
+        ($s.invocations[0].oracle_args | values("--write-output")==[$work+"/part1-ack.md"] and values("--followup")==[]) and
+        ($s.invocations[1].oracle_args | values("--write-output")==[$work+"/part2-answer.md"] and values("--followup")==[$s.part1.id]) and
+        (if $s.phase=="part2_starting" then $s.part2==null else
+            ($s.part2.id|test("^[A-Za-z0-9][A-Za-z0-9_-]*$")) and
+            $s.part2.writeOutputPath==($work+"/part2-answer.md") and
+            $s.part2.id!=$s.part1.id and $s.part2.conversation_id==$s.part1.conversation_id end) and
+        ($s.phase=="completed" or ($s.inventory_sha256.part1!=null and
+            $s.inventory_sha256.part2!=null and $s.ack_sha256!=null))
+    ' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    phase=$(jq -r .trust.split.phase "$record") || return "$EXIT_CONFIG_ERROR"
+    ack=$(jq -er .inputs.size_policy.split.ack "$record") || return "$EXIT_CONFIG_ERROR"
+    metrics_execution_path_safe "$work/part1-ack.md" &&
+        oracle_split_ack_matches "$work/part1-ack.md" "$ack" || return "$EXIT_CONFIG_ERROR"
+    expected=$(jq -r '.trust.split.ack_sha256 // empty' "$record") || return "$EXIT_CONFIG_ERROR"
+    hash=$(document_sha256_stdin < "$work/part1-ack.md") || return "$EXIT_CONFIG_ERROR"
+    [[ -z "$expected" || "$hash" == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    for part in part1 part2; do
+        expected=$(jq -r --arg part "$part" '.trust.split.inventory_sha256[$part] // empty' "$record") || return "$EXIT_CONFIG_ERROR"
+        # Older completed checkpoints retained both verified identities and
+        # the answer digest, but did not yet pin inventory bytes.
+        if [[ -z "$expected" && "$phase" == completed ]]; then continue; fi
+        metrics_execution_path_safe "$work/$part.inventory" &&
+            [[ -f "$work/$part.inventory" && -r "$work/$part.inventory" ]] || return "$EXIT_CONFIG_ERROR"
+        hash=$(document_sha256_stdin < "$work/$part.inventory") || return "$EXIT_CONFIG_ERROR"
+        [[ -n "$expected" && "$hash" == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+    done
+}
+
+# Return only a verified private completed answer. Recovered captures retain
+# their immutable source record and, for a harvest, its completion receipt.
+# Reading this proof never contacts Oracle or requires live session metadata.
+apr_split_recovery_evidence() {
+    local record="$1" directory="$2" work="$2/split-execution" source attempt method expected metadata session
+    apr_split_recovery_context "$record" "$directory" || return $?
+    jq -e '.trust.split.phase=="completed"' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    if jq -e '.recovery==null' "$record" >/dev/null; then
+        source="$work/answer.snapshot.md"
+    else
+        jq -e '.recovery.mode=="split" and .recovery.status=="recovered" and
+            (.recovery.method|IN("local_snapshot","harvest")) and
+            .recovery.session_id==.trust.split.part2.id and
+            .recovery.output_sha256==.trust.split.answer_sha256 and
+            .recovery.producer_exit_unobserved==(.outcome.oracle_exit_code==null) and
+            (if .recovery.method=="harvest" then .recovery.oracle_exit_code==0
+             else .recovery.oracle_exit_code==null and .recovery.harvest_transcript_sha256==null end)
+        ' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        attempt=$(jq -er .recovery.attempt_path "$record") || return "$EXIT_CONFIG_ERROR"
+        [[ "$attempt" == "$directory"/split-recovery.* && "${attempt#"$directory"/}" != */* ]] &&
+            metrics_execution_path_safe "$attempt" && [[ -d "$attempt" ]] || return "$EXIT_CONFIG_ERROR"
+        source="$attempt/output.md"
+        jq -e --arg source "$source" '.recovery.output_path==$source' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        for session in source.meta.json session.before.json; do
+            metrics_execution_path_safe "$attempt/$session" &&
+                [[ -f "$attempt/$session" && -r "$attempt/$session" ]] || return "$EXIT_CONFIG_ERROR"
+        done
+        expected=$(jq -er .recovery.source_record_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+        [[ $(document_sha256_stdin < "$attempt/source.meta.json") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+        ledger_validate < "$attempt/source.meta.json" || return "$EXIT_CONFIG_ERROR"
+        jq -se --slurpfile current "$record" '
+            length==1 and (.[0] | .state=="started" and .run_id==$current[0].run_id and
+                .workflow==$current[0].workflow and .round==$current[0].round and
+                .inputs==$current[0].inputs and .config==$current[0].config and
+                .invocation==$current[0].invocation and .replay==$current[0].replay and
+                .execution==$current[0].execution and
+                .outcome.oracle_exit_code==$current[0].outcome.oracle_exit_code and
+                (.trust.split|del(.phase,.answer_sha256))==($current[0].trust.split|del(.phase,.answer_sha256)) and
+                (if $current[0].recovery.method=="harvest" then .trust.split.phase=="part2_recovering"
+                 else .trust.split.phase=="completed" and .trust.split.answer_sha256==$current[0].trust.split.answer_sha256 end))
+        ' "$attempt/source.meta.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        expected=$(jq -er .recovery.session_evidence_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+        [[ $(document_sha256_stdin < "$attempt/session.before.json") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+        jq -se --slurpfile current "$record" 'length==1 and .[0]==$current[0].trust.split.part2' \
+            "$attempt/session.before.json" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        method=$(jq -r .recovery.method "$record") || return "$EXIT_CONFIG_ERROR"
+        if [[ "$method" == harvest ]]; then
+            metrics_execution_path_safe "$attempt/oracle.stdout.log" &&
+                [[ -f "$attempt/oracle.stdout.log" && -r "$attempt/oracle.stdout.log" ]] || return "$EXIT_CONFIG_ERROR"
+            session=$(jq -r .trust.split.part2.id "$record") || return "$EXIT_CONFIG_ERROR"
+            recovery_harvest_confirmed "$attempt/oracle.stdout.log" "$session" || return "$EXIT_CONFIG_ERROR"
+            expected=$(jq -er .recovery.harvest_transcript_sha256 "$record") || return "$EXIT_CONFIG_ERROR"
+            [[ $(document_sha256_stdin < "$attempt/oracle.stdout.log") == "$expected" ]] || return "$EXIT_CONFIG_ERROR"
+        fi
+    fi
+    metrics_execution_path_safe "$source" && [[ -f "$source" && -r "$source" ]] &&
+        validate_output_file "$source" || return "$EXIT_CONFIG_ERROR"
+    metadata=$(document_file_metadata "$source" readme required) || return "$EXIT_CONFIG_ERROR"
+    jq -e --argjson metadata "$metadata" '.trust.split.answer_sha256==$metadata.sha256 and
+        (.recovery==null or (.recovery.output_sha256==$metadata.sha256 and .recovery.output_bytes==$metadata.bytes))
+    ' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    printf '%s\n' "$source"
+}
+
+# Called only under the orphan's round lock, after checking its dead owner,
+# canonical generation and replay bundle. Never send or continue either prompt:
+# this path only captures a previously submitted, completed second turn.
+apr_split_recover_output() {
+    local allow_harvest="$1" directory="$APR_LEDGER_DIR" record="$APR_LEDGER_RECORD"
+    local work="$APR_LEDGER_DIR/split-execution" phase first second parent conversation candidate
+    local source attempt metadata source_hash evidence_hash transcript_hash='' method=local_snapshot
+    local session result=0 capture remote hosts
+    apr_split_recovery_context "$record" "$directory" || {
+        print_error "Split recovery requires an intact acknowledged first turn and a submitted second turn"
+        return "$EXIT_CONFIG_ERROR"
+    }
+    if jq -e '.recovery.mode=="split"' "$record" >/dev/null; then
+        APR_RUN_SELECTED_OUTPUT=$(apr_split_recovery_evidence "$record" "$directory") || return $?
+        return 0
+    fi
+    phase=$(jq -r .trust.split.phase "$record") || return "$EXIT_CONFIG_ERROR"
+    if [[ "$phase" == completed ]]; then
+        source=$(apr_split_recovery_evidence "$record" "$directory") || return $?
+        second=$(jq -c .trust.split.part2 "$record") || return "$EXIT_CONFIG_ERROR"
+    else
+        [[ "$allow_harvest" == true ]] || return "$EXIT_BUSY_ERROR"
+        method=harvest
+        first=$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '') || return "$EXIT_CONFIG_ERROR"
+        jq -e --argjson first "$first" '.trust.split.part1==$first' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        parent=$(jq -er .id <<< "$first") || return "$EXIT_CONFIG_ERROR"
+        conversation=$(jq -er .conversation_id <<< "$first") || return "$EXIT_CONFIG_ERROR"
+        second=$(oracle_split_session "$work/part2-answer.md" "$work/part2.inventory" "$parent" "$conversation") || {
+            print_error "The original split follow-up is not uniquely completed in its acknowledged conversation"
+            return "$EXIT_CONFIG_ERROR"
+        }
+        if [[ "$phase" == part2_recovering ]]; then
+            jq -e --argjson second "$second" '.trust.split.part2==$second' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+        else
+            # Pin the child before any harvest. A failed capture cannot permit
+            # a later retry to substitute another child of the same parent.
+            candidate=$(umask 077; mktemp "$directory/split-observed.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+            jq -c --argjson second "$second" '.trust.split.phase="part2_recovering" | .trust.split.part2=$second' \
+                "$record" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+            apr_split_recovery_context "$record" "$directory" || return $?
+            ledger_publish "$candidate" || return $?
+            APR_LEDGER_RECORD="$candidate"; record="$candidate"
+        fi
+        # Restore the recorded server only. Recovery never probes a pool or
+        # selects a different server from the one that accepted these turns.
+        if [[ -z "${ORACLE_REMOTE_HOST:-}" && -n "${ORACLE_REMOTE_POOL:-}" ]] &&
+            jq -e '.invocation.remote_pool.selected_host!=null' "$record" >/dev/null; then
+            hosts=$(oracle_remote_pool_hosts) || return "$EXIT_CONFIG_ERROR"
+            if [[ -z "${ORACLE_REMOTE_TOKEN:-}" || "$ORACLE_REMOTE_TOKEN" == *[[:cntrl:]]* ]]; then
+                print_error "Restore ORACLE_REMOTE_TOKEN for the original split-review pool before harvesting"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            if ! ORACLE_REMOTE_HOST=$(jq -er --argjson hosts "$hosts" '.invocation |
+                select(.remote_pool.hosts==$hosts and .remote_pool.selected_host==.remote_host) |
+                .remote_host as $host | select($hosts|index($host)!=null) | $host' "$record"); then
+                print_error "Restore the original ordered Oracle pool or explicitly select the original host"
+                return "$EXIT_CONFIG_ERROR"
+            fi
+            export ORACLE_REMOTE_HOST
+        fi
+        remote=$(ledger_remote_authority "${ORACLE_REMOTE_HOST:-}")
+        [[ "$remote" == "$(jq -r '.invocation.remote_host // ""' "$record")" ]] || {
+            print_error "Restore this split review's original ORACLE_REMOTE_HOST before harvesting"
+            return "$EXIT_CONFIG_ERROR"
+        }
+        check_oracle || return "$EXIT_DEPENDENCY_ERROR"
+    fi
+    session=$(jq -er .id <<< "$second") || return "$EXIT_CONFIG_ERROR"
+    attempt=$(umask 077; mktemp -d "$directory/split-recovery.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    cp "$record" "$attempt/source.meta.json" &&
+        printf '%s\n' "$second" > "$attempt/session.before.json" || return "$EXIT_CONFIG_ERROR"
+    if [[ "$method" == harvest ]]; then
+        # Discovery may take time. Recheck all bound inputs and identities at
+        # the external-operation boundary and again after the capture.
+        apr_replay_data "$record" >/dev/null && apr_split_recovery_context "$record" "$directory" || return "$EXIT_CONFIG_ERROR"
+        [[ "$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '')" == "$first" &&
+           "$(oracle_split_session "$work/part2-answer.md" "$work/part2.inventory" "$parent" "$conversation")" == "$second" ]] || return "$EXIT_CONFIG_ERROR"
+        cmp -s "$APR_LEDGER_FILE" "$record" || return "$EXIT_BUSY_ERROR"
+        print_info "Harvesting verified split follow-up $session; neither review prompt is submitted again"
+        "${ORACLE_CMD[@]}" session "$session" --harvest --write-output "$attempt/harvest.md" \
+            > "$attempt/oracle.stdout.log" 2> "$attempt/oracle.stderr.log" || result=$?
+        if [[ "$result" -ne 0 ]]; then
+            print_error "Split harvest failed (exit $result); the original child remains pinned and diagnostics are in $attempt"
+            return "$EXIT_CONFIG_ERROR"
+        fi
+        recovery_harvest_confirmed "$attempt/oracle.stdout.log" "$session" || {
+            print_error "Oracle did not confirm a completed, identity-matched split harvest"
+            return "$EXIT_CONFIG_ERROR"
+        }
+        [[ "$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '')" == "$first" &&
+           "$(oracle_split_session "$work/part2-answer.md" "$work/part2.inventory" "$parent" "$conversation")" == "$second" ]] || return "$EXIT_CONFIG_ERROR"
+        source="$attempt/harvest.md"
+        transcript_hash=$(document_sha256_stdin < "$attempt/oracle.stdout.log") || return "$EXIT_CONFIG_ERROR"
+        chmod 400 "$attempt/oracle.stdout.log" || return "$EXIT_CONFIG_ERROR"
+    fi
+    metrics_execution_path_safe "$source" && [[ -f "$source" && -r "$source" ]] || return "$EXIT_CONFIG_ERROR"
+    (umask 077; set -C; cat "$source" > "$attempt/output.md") &&
+        chmod 400 "$attempt/output.md" "$attempt/source.meta.json" "$attempt/session.before.json" || return "$EXIT_CONFIG_ERROR"
+    validate_output_file "$attempt/output.md" || return "$EXIT_CONFIG_ERROR"
+    metadata=$(document_file_metadata "$attempt/output.md" readme required) || return "$EXIT_CONFIG_ERROR"
+    if [[ "$method" == local_snapshot ]]; then
+        jq -e --argjson metadata "$metadata" '.trust.split.answer_sha256==$metadata.sha256' "$record" >/dev/null || return "$EXIT_CONFIG_ERROR"
+    fi
+    apr_replay_data "$record" >/dev/null && apr_split_recovery_context "$record" "$directory" || return "$EXIT_CONFIG_ERROR"
+    cmp -s "$record" "$attempt/source.meta.json" && cmp -s "$APR_LEDGER_FILE" "$record" || return "$EXIT_BUSY_ERROR"
+    source_hash=$(document_sha256_stdin < "$attempt/source.meta.json") || return "$EXIT_CONFIG_ERROR"
+    evidence_hash=$(document_sha256_stdin < "$attempt/session.before.json") || return "$EXIT_CONFIG_ERROR"
+    capture=$(jq -nc --arg session "$session" --arg attempt "$attempt" --arg method "$method" \
+        --arg source "$source_hash" --arg evidence "$evidence_hash" --arg transcript "$transcript_hash" \
+        --argjson output "$metadata" --argjson native "$(jq -c .outcome.oracle_exit_code "$record")" '
+        {mode:"split",status:"recovered",method:$method,session_id:$session,attempt_path:$attempt,
+         output_path:($attempt+"/output.md"),output_sha256:$output.sha256,output_bytes:$output.bytes,
+         oracle_exit_code:(if $method=="harvest" then 0 else null end),producer_exit_unobserved:($native==null),
+         source_record_sha256:$source,session_evidence_sha256:$evidence,
+         harvest_transcript_sha256:(if $transcript=="" then null else $transcript end)}') || return "$EXIT_CONFIG_ERROR"
+    candidate=$(umask 077; mktemp "$directory/split-completed.XXXXXX") || return "$EXIT_CONFIG_ERROR"
+    jq -c --argjson recovery "$capture" '.recovery=$recovery |
+        .trust.split.phase="completed" | .trust.split.answer_sha256=$recovery.output_sha256 |
+        del(.retry_guard) | .oracle_failure_kind=null' "$record" > "$candidate" || return "$EXIT_CONFIG_ERROR"
+    apr_split_recovery_evidence "$candidate" "$directory" >/dev/null || return $?
+    if [[ "$method" == harvest ]]; then
+        [[ "$(oracle_split_session "$work/part1-ack.md" "$work/part1.inventory" '' '')" == "$first" &&
+           "$(oracle_split_session "$work/part2-answer.md" "$work/part2.inventory" "$parent" "$conversation")" == "$second" ]] || return "$EXIT_CONFIG_ERROR"
+    fi
+    ledger_publish "$candidate" || return $?
+    APR_LEDGER_RECORD="$candidate"
+    APR_RUN_SELECTED_OUTPUT=$(apr_split_recovery_evidence "$candidate" "$directory") || return $?
+}
+
 # Verify the retained capture without consulting Oracle. This also makes a
 # crash during recovery publication restartable without another harvest.
 apr_orphan_recovery_evidence() {
@@ -10532,7 +10770,7 @@ apr_orphan_recovery_evidence() {
 apr_recovered_run_data() {
     local record="$1" canonical="$2" private="$3" reused="$4"
     jq -c --arg canonical "$canonical" --arg private "$private" --argjson reused "$reused" '
-        {workflow,round,run_id,status:"completed",recovered:(.recovery.mode=="orphan"),reused:$reused,
+        {workflow,round,run_id,status:"completed",recovered:(.recovery.mode|IN("orphan","split")),reused:$reused,
          output_file:.outcome.output_path,ledger_path:$canonical,run_record_path:$private,
          attach_target:("run:"+.workflow+":"+.run_id),result_target:("run:"+.workflow+":"+.run_id),session_id:(.recovery.session_id // null),
          new_producer_attempts:0,execution,recovery:(.recovery // null)}
@@ -10621,6 +10859,8 @@ apr_recover_orphan() (
         ' "$snapshot" >/dev/null || return "$EXIT_CONFIG_ERROR"
         if jq -e '.recovery.mode=="orphan"' "$snapshot" >/dev/null; then
             apr_orphan_recovery_evidence "$snapshot" "$directory" || return $?
+        elif jq -e '.recovery.mode=="split"' "$snapshot" >/dev/null; then
+            apr_split_recovery_evidence "$snapshot" "$directory" >/dev/null || return $?
         fi
         apr_recovery_restore_metrics "$snapshot" "$replay" ||
             print_warning "Recovered review is complete; analytics could not be restored from its ledger"
@@ -10651,7 +10891,16 @@ apr_recover_orphan() (
     APR_RUN_OUTPUT="$directory/output.md"; APR_RUN_OUTPUT_PATH="$output"; APR_RUN_PRIOR_OUTPUT=''
     APR_RUN_ACTIVE=false
 
-    if jq -e '.recovery.mode=="orphan"' "$snapshot" >/dev/null; then
+    if jq -e '.inputs.size_policy.split!=null' "$snapshot" >/dev/null; then
+        # No public answer can belong to an unfinished split protocol. A
+        # completed retained checkpoint is checked against the output below.
+        if [[ -e "$output" ]] && ! jq -e '.trust.split.phase=="completed"' "$snapshot" >/dev/null; then
+            print_error "The round output conflicts with this incomplete split review; retained it without harvesting"
+            return "$EXIT_BUSY_ERROR"
+        fi
+        apr_split_recover_output "$allow_harvest" || return $?
+        source="$APR_RUN_SELECTED_OUTPUT"
+    elif jq -e '.recovery.mode=="orphan"' "$snapshot" >/dev/null; then
         # A prior recovery may have died after retaining a verified capture.
         # Validate its receipt and continue offline instead of asking again.
         apr_orphan_recovery_evidence "$snapshot" "$directory" || return $?
@@ -10755,7 +11004,11 @@ apr_recover_orphan() (
         APR_LEDGER_RECORD="$candidate"
     fi
 
-    apr_orphan_recovery_evidence "$APR_LEDGER_RECORD" "$directory" || return $?
+    if jq -e '.recovery.mode=="split"' "$APR_LEDGER_RECORD" >/dev/null; then
+        apr_split_recovery_evidence "$APR_LEDGER_RECORD" "$directory" >/dev/null || return $?
+    else
+        apr_orphan_recovery_evidence "$APR_LEDGER_RECORD" "$directory" || return $?
+    fi
     cmp -s "$canonical" "$APR_LEDGER_RECORD" || return "$EXIT_BUSY_ERROR"
     [[ ! -L "$output" && ! -L "${output%/*}" ]] || return "$EXIT_BUSY_ERROR"
     APR_RUN_SELECTED_OUTPUT="$source"

@@ -1536,6 +1536,24 @@ ambiguous evidence blocks attachment. Attaching never sends a follow-up prompt.
 The ledger retains a distinct `part2_parent_changed` hold when the first session
 changes before dispatch, with one producer attempt and no second submission.
 
+If APR stops after submitting the second turn, use
+`apr recover run:<workflow>:<run-id>` or `apr queue run --recover`. Recovery
+verifies the saved inputs, exact first-turn acknowledgement, session inventories,
+and the second session's native parent and conversation. It collects only that
+completed second session; neither prompt is submitted again. Before collecting,
+APR records a `part2_recovering` checkpoint that pins the child's identity, so a
+failed collection cannot select a different child on a later retry. The original
+producer exit and two-attempt count remain recorded separately from collection.
+
+If both turns already completed and APR retained the verified answer before
+publication stopped, recovery finishes from that private snapshot without Oracle
+or live session metadata. A queue restart can also finish this publication
+offline. Repeated recovery verifies the retained result and does not contact
+Oracle. Changed or ambiguous evidence, an incomplete second turn, and a hold
+before the second submission remain unresolved; recovery never invents the
+missing turn. Older interrupted runs without pinned inventories must remain held,
+but older completed checkpoints can still publish their verified saved answer.
+
 Auto-trim reduces the selected implementation document first, then the
 specification, and README last. It preserves the longest UTF-8 prefix that
 fits at the selected step, backing off an incomplete final character. Each

@@ -9,11 +9,13 @@ setup() {
     export APR_MAX_RETRIES=2 APR_BUSY_WAIT_SECONDS=0 APR_RECOVERY_WAIT_SECS=0 APR_NO_NPX=1
     unset APR_REQUIRE_ACK APR_REDACT APR_NO_LINT APR_VERIFY_COMPOSER ORACLE_REMOTE_HOST ORACLE_REMOTE_POOL
     export ORACLE_HOME_DIR="$TEST_DIR/oracle-home" SPLIT_CALLS="$TEST_DIR/calls"
+    export SPLIT_DISCONNECT_TURN=0 SPLIT_BLOCK_ORACLE=0 SPLIT_HARVEST_SESSION=actual-review-2 SPLIT_HARVEST_MODE=complete
     mkdir -p "$SPLIT_CALLS" "$TEST_DIR/bin"
     cat > "$TEST_DIR/bin/oracle" <<'ORACLE'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "${1:-}" >> "$SPLIT_CALLS/invocations"
+[[ "$SPLIT_BLOCK_ORACLE" != 1 ]] || exit 94
 case "${1:-}" in
     --version) echo 'oracle 0.25.0'; exit 0 ;;
     --help)
@@ -25,7 +27,19 @@ case "${1:-}" in
         fi
         exit 0 ;;
     status) exit 0 ;;
-    session) exit 41 ;;
+    session)
+        [[ "$#" -eq 5 && "$2" == "$SPLIT_HARVEST_SESSION" && "$3" == --harvest && "$4" == --write-output ]] || exit 41
+        printf '%s\n' "$2" >> "$SPLIT_CALLS/harvests"
+        number=${2##*-}
+        cp "$SPLIT_CALLS/$number/answer.md" "$5"
+        identity=matched
+        if [[ "$SPLIT_HARVEST_MODE" == unverified ]]; then identity=unverified; fi
+        if [[ "$SPLIT_HARVEST_MODE" == changed_parent ]]; then
+            jq '.createdAt="2000-01-01T00:00:00Z"' "$ORACLE_HOME_DIR/sessions/actual-review-1/meta.json" > "$SPLIT_CALLS/changed-parent.json"
+            cp "$SPLIT_CALLS/changed-parent.json" "$ORACLE_HOME_DIR/sessions/actual-review-1/meta.json"
+        fi
+        printf 'Session: %s\nState: completed\nCapture identity: %s\n---\n' "$2" "$identity"
+        exit 0 ;;
 esac
 prompt='' sink='' parent='' attachments='' archive='' render=false preview=false
 file_count=0
@@ -65,9 +79,11 @@ printf '%s' "$prompt" > "$call/prompt"
 printf '%s\n' "$parent" > "$call/parent"
 printf '%s\n' "$file_count" > "$call/file-count"
 id=actual-review-$number
+turn=0
 mkdir -p "$ORACLE_HOME_DIR/sessions/$id"
 case "$prompt" in
     APR_BUNDLE_PART=1/2*)
+        turn=1
         [[ "$archive" == never && "$attachments" == never && "$file_count" -eq 0 && -z "$parent" ]]
         acknowledgement=$(sed -nE '/^APR_WAITING_FOR_PART_2 [0-9a-f]{64}$/p' "$call/prompt")
         [[ -n "$acknowledgement" ]]
@@ -78,17 +94,23 @@ case "$prompt" in
         fi ;;
     *)
         if [[ "$prompt" == APR_BUNDLE_PART=2/2* ]]; then
+            turn=2
             [[ "$archive" == never && "$attachments" == never && "$file_count" -eq 0 && "$parent" == "actual-review-$((number-1))" ]]
         else
             [[ "$file_count" -ge 2 && -z "$parent" ]]
         fi
         for ((line=0;line<90;line++)); do echo "Recommendation $line for the complete specification."; done > "$sink" ;;
 esac
-jq -nc --arg id "$id" --arg path "$sink" --arg parent "$parent" --arg now "$(date -u +%FT%TZ)" '
+cp "$sink" "$call/answer.md"
+if command -v sha256sum >/dev/null; then submitted_hash=$(sha256sum "$call/prompt")
+else submitted_hash=$(shasum -a 256 "$call/prompt"); fi
+submitted_hash=${submitted_hash%% *}
+jq -nc --arg id "$id" --arg path "$sink" --arg parent "$parent" --arg hash "$submitted_hash" --arg now "$(date -u +%FT%TZ)" '
     {id:$id,createdAt:$now,mode:"browser",status:"completed",
      options:{browserConfig:{},writeOutputPath:$path,followupSessionId:(if $parent=="" then null else $parent end)},
-     browser:{runtime:{conversationId:"review-chat",tabUrl:"https://chatgpt.com/c/review-chat"}}}' \
+     browser:{runtime:{conversationId:"review-chat",tabUrl:"https://chatgpt.com/c/review-chat",submittedPromptHash:$hash}}}' \
     > "$ORACLE_HOME_DIR/sessions/$id/meta.json"
+[[ "$turn" == 0 || "$turn" != "$SPLIT_DISCONNECT_TURN" ]] || exit 57
 ORACLE
     chmod +x "$TEST_DIR/bin/oracle"
     export PATH="$TEST_DIR/bin:$PATH"
@@ -218,4 +240,234 @@ assert_split_replay() {
     [[ ! -d "$SPLIT_CALLS/1" && ! -e .apr/rounds/default/round_1.md ]]
     jq -e '.state=="failed" and .trust.split_composer.status=="unverifiable" and
         .execution.attempts_count==0' .apr/rounds/default/round_1.meta.json
+}
+
+# Complete both remote turns, then lose the local client before it can bind
+# the second session. Recovery must collect that paid answer, never resubmit.
+start_disconnected_split() {
+    write_large_spec
+    export SPLIT_DISCONNECT_TURN=2
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    expect_status 12
+    SPLIT_RUN_ID=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    SPLIT_RUN_DIR="$TEST_PROJECT/.apr/runs/default/$SPLIT_RUN_ID"
+    SPLIT_RUN_REFERENCE="run:default:$SPLIT_RUN_ID"
+    jq -e '.state=="started" and .trust.split.phase=="part2_starting" and
+        .trust.split.ack_matched and .execution.attempts_count==2 and
+        .execution.retries_count==0 and .outcome.oracle_exit_code==57' \
+        .apr/rounds/default/round_1.meta.json
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/started-split.json"
+    cp "$ORACLE_HOME_DIR/sessions/actual-review-2/meta.json" "$TEST_DIR/original-split-child.json"
+    [[ ! -e "$SPLIT_RUN_DIR/oracle-session-start" && ! -e .apr/rounds/default/round_1.md ]]
+    [[ -s "$SPLIT_CALLS/2/answer.md" && ! -e "$SPLIT_CALLS/3" ]]
+}
+
+assert_split_recovery_refused() {
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/started-split.json"
+    [[ ! -e "$SPLIT_CALLS/harvests" && ! -e "$SPLIT_CALLS/3" ]]
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e "$SPLIT_RUN_DIR/terminal.meta.json" ]]
+}
+
+assert_split_harvest_hold() {
+    # A failed harvest may retain the verified child's identity so a retry
+    # cannot replace the conversation. It must not claim a completed review.
+    jq -e --slurpfile before "$TEST_DIR/started-split.json" --slurpfile child "$TEST_DIR/original-split-child.json" '
+        .state=="started" and .outcome.ok!=true and .trust.split.phase=="part2_recovering" and
+        .inputs==$before[0].inputs and .config==$before[0].config and .replay==$before[0].replay and
+        .execution==$before[0].execution and .outcome.oracle_exit_code==$before[0].outcome.oracle_exit_code and
+        .trust.split.part1==$before[0].trust.split.part1 and
+        .trust.split.part2==($child[0] | {id,createdAt,writeOutputPath:.options.writeOutputPath,
+            conversation_id:.browser.runtime.conversationId,submitted_prompt_hash:.browser.runtime.submittedPromptHash})' \
+        .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e "$SPLIT_RUN_DIR/terminal.meta.json" && ! -e "$SPLIT_CALLS/3" ]]
+}
+
+@test "split recovery: harvests only the completed second turn and repeated recovery works offline" {
+    start_disconnected_split
+    # Recovery belongs to the submitted generation, not today's source files.
+    printf 'The specification has changed after the paid review.\n' > SPECIFICATION.md
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    expect_status 0
+    jq -e --arg id "$SPLIT_RUN_ID" '.ok and .data.recovered and (.data.reused|not) and
+        .data.run_id==$id and .data.new_producer_attempts==0 and
+        .data.execution.attempts_count==2 and .data.execution.retries_count==0' <<< "$CAPTURED_STDOUT"
+    cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
+    cmp "$SPLIT_RUN_DIR/terminal.meta.json" .apr/rounds/default/round_1.meta.json
+    jq -e --slurpfile before "$TEST_DIR/started-split.json" '
+        .state=="finished" and .trust.split.phase=="completed" and .recovery.mode=="split" and
+        .outcome.oracle_exit_code==57 and .recovery.oracle_exit_code==0 and
+        .inputs==$before[0].inputs and .execution==$before[0].execution and .replay==$before[0].replay' \
+        "$SPLIT_RUN_DIR/terminal.meta.json"
+    [[ $(cat "$SPLIT_CALLS/harvests") == actual-review-2 && ! -e "$SPLIT_CALLS/3" ]]
+    capture_streams "$APR_SCRIPT" robot result "$SPLIT_RUN_REFERENCE" --compact
+    expect_status 0
+    jq -e '.ok and .data.status=="completed" and .data.output_verified and .data.terminal' <<< "$CAPTURED_STDOUT"
+    assert_split_replay 1
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-recovery"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions-offline"
+    export SPLIT_BLOCK_ORACLE=1
+    capture_streams "$APR_SCRIPT" recover "$SPLIT_RUN_REFERENCE" --json
+    expect_status 0
+    jq -e '.status=="completed" and .recovered and .reused and .new_producer_attempts==0' <<< "$CAPTURED_STDOUT"
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-recovery"
+    cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
+}
+
+@test "split recovery: refuses changed parent identity, wrong child lineage and a different conversation before harvest" {
+    start_disconnected_split
+    local parent="$ORACLE_HOME_DIR/sessions/actual-review-1/meta.json"
+    local child="$ORACLE_HOME_DIR/sessions/actual-review-2/meta.json" filter
+    cp "$parent" "$TEST_DIR/parent-original.json"
+    cp "$child" "$TEST_DIR/child-original.json"
+    jq '.createdAt="2000-01-01T00:00:00Z"' "$parent" > "$TEST_DIR/parent-changed.json"
+    cp "$TEST_DIR/parent-changed.json" "$parent"
+    assert_split_recovery_refused
+    cp "$TEST_DIR/parent-original.json" "$parent"
+    for filter in '.options.followupSessionId="unrelated-parent"' \
+        '.browser.runtime.conversationId="another-chat" | .browser.runtime.tabUrl="https://chatgpt.com/c/another-chat"' \
+        '.id="another-session"'; do
+        jq "$filter" "$TEST_DIR/child-original.json" > "$TEST_DIR/child-changed.json"
+        cp "$TEST_DIR/child-changed.json" "$child"
+        assert_split_recovery_refused
+    done
+    cp "$TEST_DIR/child-original.json" "$child"
+}
+
+@test "split recovery: refuses ambiguous second-session evidence without choosing an answer" {
+    start_disconnected_split
+    mkdir "$ORACLE_HOME_DIR/sessions/competing-child"
+    jq '.id="competing-child"' "$ORACLE_HOME_DIR/sessions/actual-review-2/meta.json" \
+        > "$ORACLE_HOME_DIR/sessions/competing-child/meta.json"
+    assert_split_recovery_refused
+}
+
+@test "split recovery: changed first acknowledgement cannot authorize collecting the second answer" {
+    start_disconnected_split
+    printf 'The waiting acknowledgement changed.\n' >> "$SPLIT_RUN_DIR/split-execution/part1-ack.md"
+    assert_split_recovery_refused
+}
+
+@test "split recovery: changed retained message bytes refuse before provider discovery or harvest" {
+    start_disconnected_split
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-changed-inputs"
+    chmod u+w "$SPLIT_RUN_DIR/inputs/split/part2.txt"
+    printf X | dd of="$SPLIT_RUN_DIR/inputs/split/part2.txt" bs=1 conv=notrunc 2>/dev/null
+    assert_split_recovery_refused
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-changed-inputs"
+}
+
+@test "split recovery: unverified harvest and parent drift during collection preserve the held generation" {
+    start_disconnected_split
+    local mode
+    for mode in unverified changed_parent; do
+        export SPLIT_HARVEST_MODE="$mode"
+        capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+        [[ "$CAPTURED_STATUS" -ne 0 ]]
+        jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+        assert_split_harvest_hold
+    done
+    [[ $(wc -l < "$SPLIT_CALLS/harvests") -eq 2 ]]
+    [[ $(sort -u "$SPLIT_CALLS/harvests") == actual-review-2 ]]
+}
+
+@test "split recovery: a failed harvest pins its child and refuses substituted evidence before a retry" {
+    start_disconnected_split
+    export SPLIT_HARVEST_MODE=unverified
+    capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    assert_split_harvest_hold
+    [[ $(cat "$SPLIT_CALLS/harvests") == actual-review-2 ]]
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/bound-split-child.json"
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-substituted-child"
+    local child="$ORACLE_HOME_DIR/sessions/actual-review-2/meta.json" filter
+    export SPLIT_HARVEST_MODE=complete
+    for filter in '.createdAt="2000-01-01T00:00:00Z"' '.browser.runtime.submittedPromptHash=("0"*64)'; do
+        jq "$filter" "$TEST_DIR/original-split-child.json" > "$TEST_DIR/substituted-child.json"
+        cp "$TEST_DIR/substituted-child.json" "$child"
+        capture_streams "$APR_SCRIPT" robot recover "$SPLIT_RUN_REFERENCE" --compact
+        [[ "$CAPTURED_STATUS" -ne 0 ]]
+        jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+        assert_split_harvest_hold
+        cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/bound-split-child.json"
+        cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-substituted-child"
+        [[ $(wc -l < "$SPLIT_CALLS/harvests") -eq 1 ]]
+    done
+}
+
+@test "split recovery: a first-turn disconnect stays held without launching its unsent second turn" {
+    write_large_spec
+    export SPLIT_DISCONNECT_TURN=1
+    capture_streams "$APR_SCRIPT" run 1 --wait --no-preflight --no-retry
+    expect_status 12
+    local id
+    id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    cp .apr/rounds/default/round_1.meta.json "$TEST_DIR/first-turn-held.json"
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-first-turn-recovery"
+    capture_streams "$APR_SCRIPT" robot recover "run:default:$id" --compact
+    [[ "$CAPTURED_STATUS" -ne 0 ]]
+    jq -e '.ok==false' <<< "$CAPTURED_STDOUT"
+    cmp .apr/rounds/default/round_1.meta.json "$TEST_DIR/first-turn-held.json"
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-first-turn-recovery"
+    jq -e '.state=="started" and .trust.split.phase=="part1_starting" and
+        .execution.attempts_count==1' .apr/rounds/default/round_1.meta.json
+    [[ ! -e "$SPLIT_CALLS/2" && ! -e "$SPLIT_CALLS/harvests" && ! -e .apr/rounds/default/round_1.md ]]
+}
+
+@test "split recovery: queue recover settles the original request without a third producer" {
+    write_large_spec
+    export SPLIT_DISCONNECT_TURN=2
+    capture_streams "$APR_SCRIPT" robot queue add 1 --compact
+    expect_status 0
+    local entry
+    entry=$(jq -er '.data.entry_id' <<< "$CAPTURED_STDOUT")
+    capture_streams "$APR_SCRIPT" robot queue run --once --compact
+    expect_status 12
+    jq -e '.state=="started" and .trust.split.phase=="part2_starting" and
+        .execution.attempts_count==2' .apr/rounds/default/round_1.meta.json
+    capture_streams "$APR_SCRIPT" robot queue run --recover --once --compact
+    expect_status 0
+    jq -e '.ok and .data.counts.done==1 and .data.counts.failed==0 and .data.counts.running==0' <<< "$CAPTURED_STDOUT"
+    capture_streams "$APR_SCRIPT" robot result "queue:default:$entry" --compact
+    expect_status 0
+    jq -e '.ok and .data.status=="completed" and .data.output_verified' <<< "$CAPTURED_STDOUT"
+    [[ $(cat "$SPLIT_CALLS/harvests") == actual-review-2 && ! -e "$SPLIT_CALLS/3" ]]
+    assert_split_replay 1
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-completed-queue"
+    export SPLIT_BLOCK_ORACLE=1
+    capture_streams "$APR_SCRIPT" robot queue run --recover --once --compact
+    expect_status 0
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-completed-queue"
+}
+
+@test "split recovery: a completed protocol interrupted before answer publication finishes offline" {
+    write_large_spec
+    load_apr_functions
+    # Stop at the publication boundary after the real protocol, checkpoints,
+    # session checks and private answer snapshot have all completed.
+    capture_streams bash -c '
+        source "$1"
+        apr_run_publish_output() { trap - EXIT INT TERM; exit 73; }
+        main run 1 --wait --no-preflight --no-retry
+    ' _ "$TEST_DIR/apr_functions.bash"
+    expect_status 73
+    local id
+    id=$(jq -er .run_id .apr/rounds/default/round_1.meta.json)
+    jq -e '.state=="started" and .trust.split.phase=="completed" and
+        .execution.attempts_count==2' .apr/rounds/default/round_1.meta.json
+    [[ ! -e .apr/rounds/default/round_1.md && ! -e ".apr/runs/default/$id/terminal.meta.json" ]]
+    cp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-publication"
+    mv "$ORACLE_HOME_DIR/sessions" "$ORACLE_HOME_DIR/sessions-offline"
+    export SPLIT_BLOCK_ORACLE=1
+    capture_streams "$APR_SCRIPT" recover "run:default:$id" --json
+    expect_status 0
+    jq -e '.status=="completed" and .recovered and .new_producer_attempts==0 and
+        .execution.attempts_count==2 and .execution.retries_count==0' <<< "$CAPTURED_STDOUT"
+    cmp "$SPLIT_CALLS/invocations" "$TEST_DIR/before-offline-publication"
+    cmp "$SPLIT_CALLS/2/answer.md" .apr/rounds/default/round_1.md
+    [[ ! -e "$SPLIT_CALLS/harvests" && ! -e "$SPLIT_CALLS/3" ]]
+    assert_split_replay 1
 }
